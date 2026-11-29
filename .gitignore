@@ -1,0 +1,10 @@
+.env
+*.env.local
+__pycache__/
+*.pyc
+node_modules/
+.next/
+data/
+tools/
+*.log
+.DS_Store

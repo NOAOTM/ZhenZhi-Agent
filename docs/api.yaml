@@ -1,0 +1,83 @@
+openapi: 3.0.3
+info:
+  title: 科研助手 API
+  version: 1.0.0
+paths:
+  /ready:
+    get:
+      summary: 进程存活探针（不依赖模型）
+      responses: { "200": { description: ok } }
+  /health:
+    get:
+      summary: 深度健康检查（配置+LLM+DB）
+      responses:
+        "200": { description: status=ok }
+        "503": { description: status=degraded, llm.ok=false }
+  /api/chat:
+    post:
+      summary: 聊天（SSE 流式）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [module, message]
+              properties:
+                module: { type: string, enum: [agent, figure, polish, translate] }
+                message: { type: string, maxLength: 12000 }
+                conversation_id: { type: string, nullable: true }
+                reasoning_level: { type: string, enum: [instant, light, standard, deep, research, ultra] }
+      responses:
+        "200":
+          description: |
+            text/event-stream，事件 data JSON：
+            {type:"meta", conversation_id, model, status}
+            {type:"reasoning", delta} {type:"content", delta}
+            {type:"done", model, status, degraded_reason?}
+            {type:"error", message}
+  /api/structured:
+    post:
+      summary: 结构化抽取（fast 模型 + JSON Schema 强制）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task, text]
+              properties:
+                task: { type: string, enum: [extract, classify, format] }
+                text: { type: string }
+                schema: { type: object, nullable: true }
+      responses:
+        "200": { description: "{data, model, status}" }
+        "502": { description: 模型输出无法修复为合法 JSON }
+  /api/conversations:
+    get:
+      summary: 最近对话列表（?module= 可选）
+      parameters: [{ name: module, in: query, schema: { type: string } }]
+      responses: { "200": { description: "[{id,module,title,updated_at}]" } }
+  /api/conversations/{id}:
+    get:
+      summary: 对话详情（含消息）
+      responses: { "200": { description: "{id,module,title,messages:[{role,content,reasoning,model,status}]}" } }
+    delete:
+      summary: 删除对话
+      responses: { "200": { description: ok } }
+  /api/prefs:
+    get:
+      summary: 读取研究偏好
+      responses: { "200": { description: prefs } }
+    put:
+      summary: 保存研究偏好
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                research_mode: { type: string, enum: [quick, deep, broad] }
+                language: { type: string, enum: [zh, en, bilingual] }
+                citation: { type: string, enum: [gbt7714, apa7, nature, vancouver] }
+                show_process: { type: boolean }
+                allow_web: { type: boolean }
+      responses: { "200": { description: 保存后的 prefs } }

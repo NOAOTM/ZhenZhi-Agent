@@ -1,0 +1,2 @@
+# family | style | file (relative to the site root) | scripts | licence | licence file
+Noto Sans CJK SC | Regular | fonts/NotoSansCJK-Regular.ttc | Hans,Hant,Latn,Cyrl | OFL-1.1 | fonts/LICENSE-Noto.txt

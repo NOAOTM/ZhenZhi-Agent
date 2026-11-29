@@ -1,0 +1,97 @@
+import logging
+import sys
+
+from pydantic import ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger("keyan.config")
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    backend_runtime: str = "python"
+    llm_mode: str = "ollama"
+    db_mode: str = "sqlite"
+
+    ollama_base_url: str = ""
+    ollama_api_key: str = ""
+    ollama_model: str = ""
+    ollama_model_fast: str = ""
+    ollama_keep_alive: str = "24h"
+    ollama_keep_alive_big: str = "5m"
+    ollama_num_ctx: int = 4096
+    ollama_num_parallel: int = 1
+    ollama_max_loaded_models: int = 1
+    ollama_flash_attention: int = 1
+    ollama_kv_cache_type: str = "q8_0"
+    ollama_temperature: float = 0.2
+    ollama_top_p: float = 0.9
+    ollama_repeat_penalty: float = 1.1
+    switch_jitter_seconds: int = 30
+
+    openai_base_url: str = ""
+    openai_api_key: str = ""
+    openai_model: str = ""
+
+    request_timeout: int = 180
+    max_retries: int = 2
+    prompt_token_budget: int = 3000
+
+    frontend_port: int = 3100
+    backend_port: int = 8100
+    cors_origins: str = "http://localhost:3100"
+    rate_limit_per_min: int = 60
+    rate_limit_llm_per_min: int = 12
+
+    sqlite_path: str = "/data/app.db"
+    postgres_dsn: str = ""
+
+    admin_username: str = "admin"
+    admin_password: str = ""
+
+    def validate_contract(self) -> None:
+        errors: list[str] = []
+        if self.backend_runtime not in ("python", "node"):
+            errors.append("BACKEND_RUNTIME 必须为 python|node")
+        if self.llm_mode not in ("mock", "ollama", "openai_compat"):
+            errors.append("LLM_MODE 必须为 mock|ollama|openai_compat")
+        if self.db_mode not in ("sqlite", "postgres"):
+            errors.append("DB_MODE 必须为 sqlite|postgres")
+        if self.llm_mode == "ollama":
+            if not self.ollama_base_url:
+                errors.append("LLM_MODE=ollama 时 OLLAMA_BASE_URL 必填")
+            if not self.ollama_model or not self.ollama_model_fast:
+                errors.append("LLM_MODE=ollama 时 OLLAMA_MODEL 与 OLLAMA_MODEL_FAST 必填")
+            if self.ollama_num_ctx > 4096:
+                errors.append("OLLAMA_NUM_CTX 不得超过 4096（6GB 显存红线）")
+            if self.ollama_num_parallel > 1:
+                errors.append("OLLAMA_NUM_PARALLEL 不得超过 1（6GB 显存红线）")
+            if self.ollama_max_loaded_models > 1:
+                errors.append("OLLAMA_MAX_LOADED_MODELS 不得超过 1（6GB 显存红线）")
+            if self.ollama_kv_cache_type != "q8_0":
+                errors.append("OLLAMA_KV_CACHE_TYPE 必须为 q8_0（6GB 显存红线）")
+            if self.ollama_flash_attention != 1:
+                errors.append("OLLAMA_FLASH_ATTENTION 必须为 1（6GB 显存红线）")
+        if self.llm_mode == "openai_compat" and not self.openai_api_key:
+            errors.append("LLM_MODE=openai_compat 时 OPENAI_API_KEY 必填")
+        if self.db_mode == "postgres" and not self.postgres_dsn:
+            errors.append("DB_MODE=postgres 时 POSTGRES_DSN 必填")
+        if not self.admin_password or len(self.admin_password) < 8:
+            errors.append("ADMIN_PASSWORD 必填且至少 8 位（预置管理员密码，见 .env.example）")
+        if self.request_timeout <= 0 or self.max_retries < 0:
+            errors.append("REQUEST_TIMEOUT 必须为正、MAX_RETRIES 不得为负")
+        if errors:
+            for e in errors:
+                logger.error("配置错误: %s", e)
+            raise ValueError("; ".join(errors))
+
+
+def load_settings() -> Settings:
+    try:
+        s = Settings()
+        s.validate_contract()
+        return s
+    except (ValidationError, ValueError) as exc:
+        print(f"[启动失败] 配置校验未通过:\n{exc}", file=sys.stderr)
+        sys.exit(1)

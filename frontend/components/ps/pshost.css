@@ -1,0 +1,56 @@
+.pshost-root {
+  height: calc(100vh - var(--header-h));
+  min-height: 560px;
+  display: flex;
+  flex-direction: column;
+  background: #262626;
+}
+.pshost-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  background: #1d1d1f;
+  border-bottom: 1px solid #3a3a3c;
+  color: #d0d0d0;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.pshost-title { font-weight: 600; color: #f0f0f0; }
+.pshost-tabs { display: flex; gap: 4px; }
+.pshost-tab {
+  border: 1px solid #3a3a3c;
+  background: none;
+  color: #b8b8b8;
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.pshost-tab.on { background: #2f7bf5; border-color: #2f7bf5; color: #fff; }
+.pshost-renderer { display: flex; align-items: center; gap: 6px; }
+.pshost-renderer select {
+  background: #2c2c2e;
+  color: #e0e0e0;
+  border: 1px solid #3a3a3c;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+.pshost-hint { margin-left: auto; color: #8c8c8c; }
+.pshost-frame-wrap { position: relative; flex: 1; min-height: 0; }
+.pshost-frame { width: 100%; height: 100%; border: 0; display: block; }
+.pshost-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #b8b8b8;
+  font-size: 13px;
+  background: #262626;
+  z-index: 1;
+  pointer-events: none;
+}
+.pshost-builtin { flex: 1; min-height: 0; overflow: hidden; }
+.pshost-builtin .ps-root { height: 100%; min-height: 0; }

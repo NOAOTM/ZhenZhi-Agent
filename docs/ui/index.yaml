@@ -1,0 +1,24 @@
+screenshots:
+  - file: 01-home-more-skills.png
+    purpose: 首页变体，展示「更多技能」扩展导航（文献导读/数据图表/文献库/知识前沿/我的PS/灵感前沿/美食推荐/今日课程）
+    priority: 2
+  - file: 02-agent-home.png
+    purpose: Agent 模块首页（主视觉真相源：Sidebar/Header/Hero/Composer/推荐卡/快捷chips）
+    priority: 1
+  - file: 03-figure-home.png
+    purpose: 科研绘图模块首页（蓝色系、Nature Figure 徽章与文案）
+    priority: 1
+  - file: 04-prefs.png
+    purpose: 研究偏好页（研究模式/输出语言/引用格式/过程与来源/保存）
+    priority: 1
+  - file: 05-translate-home.png
+    purpose: 论文翻译模块首页（青色系）
+    priority: 1
+  - file: 06-polish-home.png
+    purpose: 语言润色模块首页（粉色系）
+    priority: 1
+  - file: 07-reasoning-dropdown.png
+    purpose: 推理强度下拉（2列6档：极速/轻量/标准/深入/深研/极致）
+    priority: 1
+notes:
+  - 聊天对话视图、更多技能子页无参考图，按系统一致性延伸（验收 4.3 第 8 条）。

@@ -1,0 +1,72 @@
+'use client';
+
+import React from 'react';
+
+function renderInline(text: string, keyBase: string): React.ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.filter(Boolean).map((part, i) => {
+    const key = `${keyBase}-${i}`;
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={key}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return <code key={key} className="blog-md-code">{part.slice(1, -1)}</code>;
+    }
+    return <React.Fragment key={key}>{part}</React.Fragment>;
+  });
+}
+
+export default function BlogMarkdown({ text }: { text: string }) {
+  const lines = (text || '').replace(/\r\n/g, '\n').split('\n');
+  const blocks: React.ReactNode[] = [];
+  let para: string[] = [];
+  let list: { ordered: boolean; items: string[] } | null = null;
+  let key = 0;
+
+  const flushPara = () => {
+    if (para.length) {
+      const joined = para.join(' ');
+      blocks.push(<p key={`b${key++}`}>{renderInline(joined, `p${key}`)}</p>);
+      para = [];
+    }
+  };
+  const flushList = () => {
+    if (list) {
+      const items = list.items.map((it, i) => <li key={i}>{renderInline(it, `li${key}-${i}`)}</li>);
+      blocks.push(list.ordered ? <ol key={`b${key++}`}>{items}</ol> : <ul key={`b${key++}`}>{items}</ul>);
+      list = null;
+    }
+  };
+
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed) { flushPara(); flushList(); continue; }
+    const h3 = /^###\s+(.*)$/.exec(trimmed);
+    const h2 = /^##\s+(.*)$/.exec(trimmed);
+    const h1 = /^#\s+(.*)$/.exec(trimmed);
+    const ul = /^[-*]\s+(.*)$/.exec(trimmed);
+    const ol = /^\d+[.、)]\s*(.*)$/.exec(trimmed);
+    if (h3) { flushPara(); flushList(); blocks.push(<h3 key={`b${key++}`}>{renderInline(h3[1], `h${key}`)}</h3>); continue; }
+    if (h2) { flushPara(); flushList(); blocks.push(<h2 key={`b${key++}`}>{renderInline(h2[1], `h${key}`)}</h2>); continue; }
+    if (h1) { flushPara(); flushList(); blocks.push(<h2 key={`b${key++}`}>{renderInline(h1[1], `h${key}`)}</h2>); continue; }
+    if (ul) {
+      flushPara();
+      if (!list || list.ordered) { flushList(); list = { ordered: false, items: [] }; }
+      list.items.push(ul[1]);
+      continue;
+    }
+    if (ol) {
+      flushPara();
+      if (!list || !list.ordered) { flushList(); list = { ordered: true, items: [] }; }
+      list.items.push(ol[1]);
+      continue;
+    }
+    flushList();
+    para.push(trimmed);
+  }
+  flushPara();
+  flushList();
+
+  return <div className="blog-md">{blocks}</div>;
+}

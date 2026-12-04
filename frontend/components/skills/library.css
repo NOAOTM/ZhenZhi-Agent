@@ -298,18 +298,32 @@
 .journal-root .jr-btn-submit:hover { background: #eef2f9; }
 .journal-root .jr-btn-submit:disabled { opacity: .6; cursor: default; }
 
-/* preview modal */
-.journal-root .jr-preview {
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: var(--fs-xs);
-  color: var(--jr-muted);
-  max-height: 56vh;
-  overflow-y: auto;
+/* parse-info modal（正文不再返回，只展示解析信息卡） */
+.journal-root .lib-info-card {
+  display: flex; flex-direction: column; gap: var(--space-2);
   background: #fafbfd;
   border: 1px solid var(--jr-line);
   border-radius: var(--radius-sm);
   padding: var(--space-4);
+}
+.journal-root .lib-info-row {
+  display: flex; justify-content: space-between; gap: var(--space-4);
+  font-size: var(--fs-sm); padding: var(--space-1) 0;
+  border-bottom: 1px dashed var(--jr-line);
+}
+.journal-root .lib-info-row:last-of-type { border-bottom: none; }
+.journal-root .lib-info-row span { color: var(--jr-muted); flex-shrink: 0; }
+.journal-root .lib-info-row b { font-weight: 600; word-break: break-all; text-align: right; }
+.journal-root .lib-info-notice {
+  margin-top: var(--space-2); font-size: var(--fs-sm); color: var(--jr-muted);
+  background: var(--color-primary-soft); border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3); word-break: break-all;
+}
+.journal-root .lib-info-notice.is-error {
+  background: var(--color-danger-soft); color: var(--color-danger);
+}
+.journal-root .lib-info-actions {
+  margin-top: var(--space-3); display: flex; gap: var(--space-4); align-items: center;
 }
 
 @media (max-width: 900px) {

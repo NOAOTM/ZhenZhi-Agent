@@ -81,3 +81,62 @@ paths:
                 show_process: { type: boolean }
                 allow_web: { type: boolean }
       responses: { "200": { description: 保存后的 prefs } }
+
+  # ===== 任务与附件（ privacy 红线：任何响应都不返回文档正文）=====
+  /api/files:
+    post:
+      summary: 流式上传登记（multipart，≤5GB；PDF 仅解析前 30 页）
+      responses:
+        "200": { description: "meta（见下）" }
+        "413": { description: 超过大小上限 }
+        "422": { description: 文件类型不支持 }
+    get:
+      summary: 我的文件列表
+      responses:
+        "200":
+          description: |
+            meta = {id,name,size,ext,created_at,pages,pages_parsed,chars,chunks,
+                    truncated,index_status(ok|error|skipped),index_error,notice}
+            notice 形如「✅ 文件 X 已接收，共 N 页，可正常解析（本次仅解析前 30 页）」
+  /api/files/{id}/extract:
+    post:
+      summary: 重新解析并返回 meta（前端不得渲染原文，只展示解析信息卡）
+      responses: { "200": { description: meta }, "422": { description: 解析失败 } }
+  /api/files/{id}:
+    delete:
+      summary: 删除文件与索引
+      responses: { "200": { description: ok } }
+  /api/jobs:
+    post:
+      summary: 提交后台任务
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, payload]
+              properties:
+                kind: { type: string, enum: [chat, lit-guide, chart, knowledge-front, food, inspiration] }
+                payload:
+                  type: object
+                  properties:
+                    file_ids: { type: array, maxItems: 5, items: { type: string } }
+      responses:
+        "200": { description: "{id}" }
+        "422": { description: module/level/model_override/file_ids 非法 }
+  /api/jobs/{id}/events:
+    get:
+      summary: SSE 事件流（?from_seq=N 续传，支持断线重连）
+      responses:
+        "200":
+          description: |
+            在原有 meta/reasoning/content/notice/artifact/done/error/cancelled 之外新增：
+            {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
+             stepIndex, stepTotal, elapsed, message}
+            {type:"progress", currentStep, totalSteps, percent, etaSeconds}
+  /api/jobs/{id}/status:
+    get:
+      summary: 折叠后的任务快照（前端本地无 job 时用于恢复进度面板）
+      responses:
+        "200":
+          description: "{id,kind,status,steps:[…],progress,artifacts,error,elapsed_seconds,content_chars}"

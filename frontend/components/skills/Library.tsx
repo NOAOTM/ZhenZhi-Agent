@@ -45,7 +45,8 @@ export default function Library() {
   const [files, setFiles] = useState<FileMeta[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [preview, setPreview] = useState<{ name: string; text: string } | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const [info, setInfo] = useState<FileMeta | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [tab, setTab] = useState<TypeTab>('all');
   const [sort, setSort] = useState<SortKey>('new');
@@ -61,8 +62,14 @@ export default function Library() {
     if (!fileList?.length) return;
     setUploading(true);
     setError(null);
+    setHint(null);
     try {
-      for (const f of Array.from(fileList)) await uploadFile(f);
+      let lastNotice = '';
+      for (const f of Array.from(fileList)) {
+        const meta = await uploadFile(f);
+        if (meta.notice) lastNotice = meta.notice;
+      }
+      if (lastNotice) setHint(lastNotice);
       load();
     } catch (e: any) {
       setError(e?.message || '上传失败');
@@ -71,12 +78,14 @@ export default function Library() {
     }
   };
 
+  // 只展示解析信息卡（后端不再返回正文，全站不渲染文档内容）
   const onPreview = async (f: FileMeta) => {
     setBusyId(f.id);
     setError(null);
     try {
-      const r = await extractFile(f.id);
-      setPreview({ name: r.name, text: r.text });
+      const meta = await extractFile(f.id);
+      setInfo(meta);
+      setFiles(prev => prev.map(x => (x.id === meta.id ? { ...x, ...meta } : x)));
     } catch (e: any) {
       setError(e?.message || '解析失败');
     } finally {
@@ -89,7 +98,7 @@ export default function Library() {
     setError(null);
     try {
       await deleteFile(f.id);
-      if (preview?.name === f.name) setPreview(null);
+      if (info?.id === f.id) setInfo(null);
       load();
     } catch (e: any) {
       setError(e?.message || '删除失败');
@@ -208,6 +217,7 @@ export default function Library() {
       </div>
 
       {error && <div className="jr-error" role="alert">{error}</div>}
+      {hint && <div className="chat-notice" style={{ maxWidth: 960, margin: '0 auto var(--space-3)' }}>{hint}</div>}
 
       <div className="jr-body">
         <main className="jr-main">
@@ -238,7 +248,7 @@ export default function Library() {
                 <p className="jr-article-meta">
                   {f.ext} · {fmtSize(f.size)} · 上传于 {fmtDate(f.created_at)}
                 </p>
-                <p className="jr-article-abstract">上传文献 · 支持在线预览与 AI 导读</p>
+                <p className="jr-article-abstract">上传文献 · 支持解析详情与 AI 导读</p>
                 <div className="jr-article-actions">
                   <a className="jr-link" href={fileDownloadUrl(f.id)} download={f.name}>下载</a>
                   {TEXT_EXTS.includes(f.ext) && (
@@ -248,7 +258,7 @@ export default function Library() {
                       disabled={busyId === f.id}
                       onClick={() => void onPreview(f)}
                     >
-                      {busyId === f.id ? '解析中…' : '预览'}
+                      {busyId === f.id ? '解析中…' : '解析详情'}
                     </button>
                   )}
                   {['pdf', 'txt', 'md'].includes(f.ext) && (
@@ -278,7 +288,7 @@ export default function Library() {
                 <b>{fmtSize(totalSize)}</b>
               </li>
             </ul>
-            <p className="jr-card-note">≤20MB · PDF 仅支持文字版，扫描件如实报错</p>
+            <p className="jr-card-note">≤5GB · PDF 仅支持文字版，扫描件如实报错</p>
           </section>
           <section className="jr-card jr-card-submit">
             <h2 className="jr-card-title">上传你的文献</h2>
@@ -290,9 +300,36 @@ export default function Library() {
         </aside>
       </div>
 
-      {preview && (
-        <Modal title={`文本预览 · ${preview.name}`} onClose={() => setPreview(null)} wide>
-          <div className="jr-preview">{preview.text}</div>
+      {info && (
+        <Modal title={`解析信息 · ${info.name}`} onClose={() => setInfo(null)}>
+          <div className="lib-info-card">
+            <div className="lib-info-row"><span>文件名</span><b>{info.name}</b></div>
+            <div className="lib-info-row"><span>类型</span><b>{(info.ext || '—').toUpperCase()}</b></div>
+            <div className="lib-info-row"><span>大小</span><b>{fmtSize(info.size)}</b></div>
+            <div className="lib-info-row">
+              <span>总页数 / 已解析</span>
+              <b>{info.pages ?? '—'} / {info.pages_parsed ?? '—'} 页</b>
+            </div>
+            <div className="lib-info-row"><span>字符数</span><b>{info.chars != null ? info.chars.toLocaleString() : '—'}</b></div>
+            <div className="lib-info-row"><span>分块数</span><b>{info.chunks ?? '—'}</b></div>
+            <div className="lib-info-row">
+              <span>是否截断</span>
+              <b>{info.truncated ? `是（仅解析前 ${info.pages_parsed ?? '—'} 页）` : '否'}</b>
+            </div>
+            <div className="lib-info-row">
+              <span>索引状态</span>
+              <b>{info.index_status === 'ok' ? '正常' : info.index_status === 'skipped' ? '无需索引' : info.index_status === 'error' ? '解析失败' : '—'}</b>
+            </div>
+            {info.notice && <div className="lib-info-notice">{info.notice}</div>}
+            {info.index_error && <div className="lib-info-notice is-error">{info.index_error}</div>}
+            <div className="lib-info-actions">
+              <a className="jr-link" href={fileDownloadUrl(info.id)} download={info.name}>下载</a>
+              {['pdf', 'txt', 'md'].includes(info.ext) && (
+                <Link className="jr-link" href="/skill/lit-guide">导读</Link>
+              )}
+              <button className="jr-link jr-link-danger" type="button" onClick={() => void onDelete(info)}>删除</button>
+            </div>
+          </div>
         </Modal>
       )}
     </div>

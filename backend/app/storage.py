@@ -1,14 +1,27 @@
+import json
+import math
 import re
 import uuid
+import zipfile
 from pathlib import Path
+from xml.etree.ElementTree import XMLPullParser
 
 from . import db
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
-ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "png", "jpg", "jpeg", "webp"}
-MAX_UPLOAD = 20 * 1024 * 1024
+ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "docx", "png", "jpg", "jpeg", "webp"}
+TEXT_EXT = {"txt", "md", "csv", "json", "tex"}
+IMAGE_EXT = {"png", "jpg", "jpeg", "webp"}
+MAX_UPLOAD = 5 * 1024 ** 3
+PDF_MAX_PAGES = 30
+CHUNK_TOKENS = 2000
+CHUNK_OVERLAP = 150
 
 _root: Path | None = None
+
+
+class TooLarge(Exception):
+    pass
 
 
 def init(root: str | Path) -> None:
@@ -40,33 +53,373 @@ def write_artifact(job_id: str, name: str, content: str | bytes) -> str:
     return f"/api/artifacts/{job_id}/{name}"
 
 
-def save_upload(filename: str, data: bytes, user_id: str) -> dict:
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if ext not in ALLOWED_EXT:
-        raise ValueError(f"不支持的文件类型 .{ext}；支持：{'/'.join(sorted(ALLOWED_EXT))}")
-    if len(data) > MAX_UPLOAD:
-        raise ValueError("文件超过 20MB 上限")
-    if not data:
-        raise ValueError("空文件")
-    fid = uuid.uuid4().hex
-    path = files_dir() / f"{fid}.{ext}"
-    path.write_bytes(data)
-    return db.add_file(filename[:120], len(data), ext, str(path), user_id)
-
-
 def purge_artifacts(job_id: str) -> None:
     import shutil
     assert _root is not None
     shutil.rmtree(_root / "artifacts" / job_id, ignore_errors=True)
 
 
-def extract_text(path: str, ext: str) -> str:
+# ---------------------------------------------------------------- 上传（流式）
+
+def human_size(n: int) -> str:
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:g}GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:g}MB"
+    return f"{n / 1024:g}KB"
+
+
+def new_spool(filename: str) -> "Spool":
+    name = (filename or "unnamed").rsplit("/", 1)[-1]
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if ext not in ALLOWED_EXT:
+        raise ValueError(f"不支持的文件类型 .{ext}；支持：{'/'.join(sorted(ALLOWED_EXT))}")
+    return Spool(uuid.uuid4().hex, ext, name[:120])
+
+
+class Spool:
+    """分段落盘：边收边写，超限立即中断，避免大文件占用内存。"""
+
+    def __init__(self, fid: str, ext: str, name: str):
+        self.fid = fid
+        self.ext = ext
+        self.name = name
+        self.tmp = files_dir() / f"{fid}.part"
+        self._fh = self.tmp.open("wb")
+        self.size = 0
+
+    def write(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        if self.size > MAX_UPLOAD:
+            raise TooLarge(f"文件超过 {human_size(MAX_UPLOAD)} 上限，请拆分后再上传")
+        self._fh.write(chunk)
+
+    def abort(self) -> None:
+        self._close()
+        self.tmp.unlink(missing_ok=True)
+
+    def commit(self) -> Path:
+        self._close()
+        final = files_dir() / f"{self.fid}.{self.ext}"
+        self.tmp.replace(final)
+        return final
+
+    def _close(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
+
+
+# ---------------------------------------------------------------- 文本抽取
+
+def _est_tokens(s: str) -> int:
+    cjk = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", s))
+    return max(1, cjk + (len(s) - cjk) // 4)
+
+
+def _docx_text(path: str) -> str:
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    parts: list[str] = []
+    with zipfile.ZipFile(path) as z:
+        with z.open("word/document.xml") as fh:
+            pull = XMLPullParser(["start", "end"])
+            depth = 0
+            buf: list[str] = []
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                pull.feed(chunk)
+                for event, elem in pull.read_events():
+                    if event == "start" and elem.tag == ns + "p":
+                        depth += 1
+                        buf = []
+                    elif event == "end" and elem.tag == ns + "t":
+                        if depth:
+                            buf.append(elem.text or "")
+                    elif event == "end" and elem.tag == ns + "p":
+                        parts.append("".join(buf))
+                        depth = max(0, depth - 1)
+                if depth > 5000:
+                    break
+            pull.close()
+    return "\n".join(p for p in parts if p.strip())
+
+
+def read_document(path: str, ext: str) -> tuple[list[str], bool]:
+    """返回 (每页/每段文本列表, 是否被截断)。PDF 取前 PDF_MAX_PAGES 页。"""
     if ext == "pdf":
         from pypdf import PdfReader
         reader = PdfReader(path)
-        parts = [(page.extract_text() or "") for page in reader.pages]
-        text = "\n".join(parts).strip()
-        if len(text) < 40:
-            raise ValueError("PDF 解析结果为空：疑似扫描件或加密文档，请改用文字版 PDF 或粘贴文本")
-        return text
-    return Path(path).read_text(encoding="utf-8", errors="replace")
+        total = len(reader.pages)
+        cap = min(total, PDF_MAX_PAGES)
+        pages = [(reader.pages[i].extract_text() or "").strip() for i in range(cap)]
+        return [p for p in pages], total > cap
+    if ext == "docx":
+        text = _docx_text(path)
+        if len(text.strip()) < 40:
+            raise ValueError("DOCX 解析结果为空：文档可能是纯图片或受保护内容，请另存为文字版")
+        return _split_plain(text), False
+    if ext in IMAGE_EXT:
+        return [], False
+    raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    if not raw.strip():
+        raise ValueError("文件内容为空，无法解析")
+    return _split_plain(raw), False
+
+
+def _split_plain(text: str) -> list[str]:
+    """非分页文档按 ~CHUNK_TOKENS 切成「页」，保证后续分块与检索口径一致。"""
+    out: list[str] = []
+    cur: list[str] = []
+    tokens = 0
+    for line in text.splitlines(keepends=True):
+        cur.append(line)
+        tokens += _est_tokens(line)
+        if tokens >= CHUNK_TOKENS:
+            out.append("".join(cur).strip())
+            cur, tokens = [], 0
+    if cur:
+        out.append("".join(cur).strip())
+    return [p for p in out if p]
+
+
+def build_chunks(pages: list[str]) -> list[dict]:
+    """页内再按 CHUNK_TOKENS 细分，块间保留 CHUNK_OVERLAP 重叠。"""
+    chunks: list[dict] = []
+    for page_no, page in enumerate(pages, 1):
+        paras = [p for p in re.split(r"\n{2,}", page) if p.strip()] or ([page] if page.strip() else [])
+        buf = ""
+        for para in paras:
+            if buf and _est_tokens(buf) + _est_tokens(para) > CHUNK_TOKENS:
+                chunks.append({"i": len(chunks), "page": page_no,
+                               "tokens": _est_tokens(buf), "text": buf.strip()})
+                buf = _tail(buf, CHUNK_OVERLAP)
+            buf = (buf + "\n\n" + para) if buf else para
+            while _est_tokens(buf) > CHUNK_TOKENS * 2:
+                cut = len(buf) // 2
+                chunks.append({"i": len(chunks), "page": page_no,
+                               "tokens": _est_tokens(buf[:cut]), "text": buf[:cut].strip()})
+                buf = buf[cut:]
+        if buf.strip():
+            chunks.append({"i": len(chunks), "page": page_no,
+                           "tokens": _est_tokens(buf), "text": buf.strip()})
+    for n, c in enumerate(chunks):
+        c["i"] = n
+    return chunks
+
+
+def _tail(text: str, tokens: int) -> str:
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _est_tokens(text[mid:]) > tokens:
+            lo = mid + 1
+        else:
+            hi = mid
+    return text[lo:]
+
+
+def index_path(rec: dict) -> Path:
+    return Path(str(rec["path"]) + ".jsonl")
+
+
+def index_file(rec: dict, force: bool = False) -> dict:
+    """解析 + 分块落盘，只回元信息。正文永不返回给前端。"""
+    fid, ext = rec["id"], rec["ext"]
+    if ext in IMAGE_EXT:
+        db.update_file_index(fid, pages=1, chars=0, chunks=0, truncated=0,
+                             index_status="skipped", index_error="")
+        return meta_from_record({**rec, "pages": 1, "chars": 0, "chunks": 0,
+                                 "truncated": False, "index_status": "skipped",
+                                 "index_error": ""})
+    if not force:
+        if index_path(rec).is_file() and (rec.get("chunks") or 0) > 0:
+            return meta_from_record(rec)
+
+    truncated = False
+    try:
+        pages, truncated = read_document(str(rec["path"]), ext)
+        text = "\n".join(pages)
+        if len(text.strip()) < 40:
+            raise ValueError(_empty_hint(ext))
+        chunks = build_chunks(pages)
+        if not chunks:
+            raise ValueError(_empty_hint(ext))
+        tmp = index_path(rec).with_suffix(".jsonl.part")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for c in chunks:
+                fh.write(json.dumps(c, ensure_ascii=False) + "\n")
+        tmp.replace(index_path(rec))
+        total_pages = _total_pages(rec, ext, len(pages))
+        status, err = "ok", ""
+    except Exception as exc:
+        text, chunks, total_pages, truncated = "", [], 0, False
+        status, err = "error", str(exc)
+
+    parsed = min(PDF_MAX_PAGES, total_pages) if ext == "pdf" else len(chunks)
+    db.update_file_index(fid, pages=total_pages, chars=len(text), chunks=len(chunks),
+                         truncated=1 if truncated else 0, index_status=status, index_error=err)
+    return meta_from_record({**rec, "pages": total_pages, "chars": len(text),
+                             "chunks": len(chunks), "truncated": bool(truncated),
+                             "index_status": status, "index_error": err})
+
+
+def _empty_hint(ext: str) -> str:
+    if ext == "pdf":
+        return "PDF 解析结果为空：疑似扫描件或加密文档，请改用文字版 PDF 或粘贴文本"
+    return "解析结果为空：文件可能没有可读文本"
+
+
+def _total_pages(rec: dict, ext: str, parsed_pages: int) -> int:
+    if ext != "pdf":
+        return parsed_pages
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(str(rec["path"])).pages)
+    except Exception:
+        return parsed_pages
+
+
+def meta_from_record(rec: dict) -> dict:
+    ext = rec["ext"]
+    pages = rec.get("pages") or 0
+    truncated = bool(rec.get("truncated"))
+    chunks = rec.get("chunks") or 0
+    status = rec.get("index_status") or "ok"
+    err = rec.get("index_error") or ""
+    parsed = min(PDF_MAX_PAGES, pages) if ext == "pdf" else chunks
+    if status == "skipped":
+        notice = f"✅ 文件 {rec['name']} 已接收，图片文件无需解析"
+    elif status == "error":
+        notice = f"⚠️ 文件 {rec['name']} 已接收，但解析失败：{err}"
+    elif ext == "pdf":
+        tail = f"（本次仅解析前 {PDF_MAX_PAGES} 页）" if truncated else ""
+        notice = f"✅ 文件 {rec['name']} 已接收，共 {pages} 页，可正常解析{tail}"
+    else:
+        notice = f"✅ 文件 {rec['name']} 已接收，约 {parsed} 段 / {chunks} 块，可正常解析"
+    return {
+        "id": rec["id"], "name": rec["name"], "size": rec["size"], "ext": ext,
+        "created_at": rec.get("created_at"), "pages": pages, "pages_parsed": parsed,
+        "chars": rec.get("chars") or 0, "chunks": chunks, "truncated": truncated,
+        "index_status": status, "index_error": err or None, "notice": notice,
+    }
+
+
+def ensure_meta(rec: dict) -> dict:
+    """给已索引过的记录拼出对外元信息；没索引过则现场索引。"""
+    if (rec.get("chunks") or 0) > 0 or rec.get("index_status") in ("skipped", "error"):
+        return meta_from_record(rec)
+    return index_file(rec, force=True)
+
+
+# ---------------------------------------------------------------- 检索
+
+_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,}|[\u4e00-\u9fff]{2,}")
+
+
+def query_terms(q: str) -> list[str]:
+    terms: list[str] = []
+    for m in _WORD.finditer(q or ""):
+        tok = m.group()
+        if tok.isascii():
+            terms.append(tok.lower())
+        else:
+            terms.extend(tok[i:i + 2] for i in range(max(1, len(tok) - 1)))
+            if len(tok) <= 4:
+                terms.append(tok)
+    seen, out = set(), []
+    for t in terms:
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out[:64]
+
+
+def load_chunks(rec: dict) -> list[dict]:
+    p = index_path(rec)
+    if not p.is_file():
+        return []
+    out = []
+    with p.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                continue
+    return out
+
+
+def _select(chunks: list[dict], query: str, budget_tokens: int,
+            max_chunks: int = 8) -> list[dict]:
+    """IDF 加权的词法检索：稀有词更能决定相关性。"""
+    if not chunks:
+        return []
+    terms = query_terms(query)
+    if not terms:
+        return chunks[:max_chunks]
+    lows = [c.get("text", "").lower() for c in chunks]
+    n = len(chunks)
+    weight = {}
+    for t in terms:
+        df = sum(1 for low in lows if t in low)
+        base = 1.0 if len(t) > 2 else 0.6
+        weight[t] = base * math.log(1.0 + n / (1.0 + df))
+    scored = []
+    for c, low in zip(chunks, lows):
+        s = 0.0
+        for t in terms:
+            k = low.count(t)
+            if k:
+                s += weight[t] * min(k, 4)
+        if s:
+            s /= max(1.0, math.log(2.0 + c.get("tokens", 200) / 200.0))
+        scored.append((s, c))
+    scored.sort(key=lambda x: (-x[0], x[1].get("i", 0)))
+    if not scored or scored[0][0] <= 0:
+        return chunks[:max_chunks]          # 查询词与正文无交集：退回开头，别空手而归
+    picked: list[dict] = []
+    used = 0
+    for score, c in scored:
+        if not score or len(picked) >= max_chunks:
+            break
+        t = c.get("tokens", _est_tokens(c.get("text", "")))
+        if picked and used + t > budget_tokens:
+            break
+        picked.append(c)
+        used += t
+    picked.sort(key=lambda c: c.get("i", 0))
+    return picked
+
+
+def retrieve(rec: dict, query: str, budget_tokens: int = 1600) -> list[dict]:
+    return _select(load_chunks(rec), query, budget_tokens)
+
+
+def select_from_text(text: str, query: str, budget_tokens: int = 2000) -> list[dict]:
+    """粘贴文本走同一套分块 + 检索口径，不落盘。"""
+    return _select(build_chunks(_split_plain(text)), query, budget_tokens)
+
+
+def excerpts(rec: dict, query: str, budget_tokens: int = 1600) -> str:
+    meta = ensure_meta(rec)
+    if meta["index_status"] != "ok":
+        raise ValueError(meta["index_error"] or f"「{rec['name']}」无法解析")
+    picked = retrieve(rec, query, budget_tokens)
+    if not picked:
+        raise ValueError(f"「{rec['name']}」没有可检索到的正文片段")
+    unit = "页" if meta["ext"] == "pdf" else "块"
+    return "\n\n".join(
+        f"〔{rec['name']} · 第 {c.get('page', '?')} {unit}〕\n{c.get('text', '')}"
+        for c in picked)
+
+
+def read_head(path: str, limit_bytes: int) -> tuple[str, bool]:
+    """按字节上限读取（CSV 绘图用），返回 (文本, 是否被截断)。"""
+    p = Path(path)
+    cut = p.stat().st_size > limit_bytes
+    with p.open("rb") as fh:
+        raw = fh.read(limit_bytes)
+    return raw.decode("utf-8", errors="replace"), cut

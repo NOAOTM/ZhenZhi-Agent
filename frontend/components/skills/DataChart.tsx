@@ -42,6 +42,7 @@ export default function DataChart() {
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const loadFiles = useCallback(() => {
     listFiles().then(fs => setFiles(fs.filter(f => f.ext === 'csv'))).catch(() => {});
@@ -91,10 +92,12 @@ export default function DataChart() {
   const onUpload = async (file: File) => {
     setUploading(true);
     setError(null);
+    setUploadNotice(null);
     try {
       const meta = await uploadFile(file);
       setFiles(prev => [meta, ...prev]);
       pick(meta.id);
+      if (meta.notice) setUploadNotice(meta.notice);
     } catch (e: any) {
       setError(e?.message || '上传失败');
     } finally {
@@ -156,6 +159,7 @@ export default function DataChart() {
             onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }}
           />
         </label>
+        {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
 
         {cols.length > 0 && (
           <div className="chart-controls">

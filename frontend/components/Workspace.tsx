@@ -2,10 +2,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { ChatMessage, fetchConversation } from '@/lib/api';
+import { ChatMessage, FileMeta, fetchConversation } from '@/lib/api';
 import { ModuleConfig } from '@/lib/modules';
 import ChatView from './ChatView';
 import Composer from './Composer';
+import TaskProgressPanel from './TaskProgressPanel';
 import { Icon } from './Icons';
 import { useApp } from './Shell';
 import { useJobs } from './Jobs';
@@ -19,8 +20,11 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
 
   const [history, setHistory] = useState<ChatMessage[]>([]);
   const [convId, setConvId] = useState<string | null>(null);
-  const [pending, setPending] = useState<{ jobId: string; userText: string } | null>(null);
+  const [pending, setPending] = useState<{ jobId: string; userText: string; fileIds?: string[] } | null>(null);
+  /** 任务结束后仍保留进度面板，直到用户发下一条消息或切走会话 */
+  const [finishedJobId, setFinishedJobId] = useState<string | null>(null);
   const [input, setInput] = useState('');
+  const [attached, setAttached] = useState<FileMeta[]>([]);
   const [level, setLevel] = useState('standard');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -29,6 +33,8 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastNewChat = useRef(newChatSignal);
   const skipResume = useRef(false);
+  /** 自己 router.replace 写入的会话 id，用于区分「用户导航」与「任务回填 URL」 */
+  const selfNav = useRef<string | null>(null);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -40,7 +46,15 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
     let alive = true;
     skipResume.current = newChatSignal !== lastNewChat.current;
     lastNewChat.current = newChatSignal;
+    // 任务回填 ?c= 属于同一次视图，不重建（否则刚完成的面板会被立刻卸载）
+    if (!skipResume.current && cParam && selfNav.current === cParam) {
+      selfNav.current = null;
+      return () => { alive = false; };
+    }
+    selfNav.current = null;
     setPending(null);
+    setFinishedJobId(null);
+    setAttached([]);
     setError(null);
     if (cParam) {
       fetchConversation(cParam)
@@ -67,6 +81,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
   }, [cParam, newChatSignal, config.key, setActiveConvId, setModuleConv]);
 
   const pendingJob = pending ? jobs[pending.jobId] : undefined;
+  const panelJob = pendingJob || (finishedJobId ? jobs[finishedJobId] : undefined);
 
   useEffect(() => {
     if (pending || skipResume.current) return;
@@ -78,20 +93,22 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
   }, [jobs, pending, convId, config.key, cParam, newChatSignal]);
 
   useEffect(() => {
-    if (!pendingJob) return;
-    if (pendingJob.conversationId && pendingJob.conversationId !== convId) {
-      setConvId(pendingJob.conversationId);
-      setActiveConvId(pendingJob.conversationId);
-      setModuleConv(config.key, pendingJob.conversationId);
-      router.replace(`${config.path}?c=${pendingJob.conversationId}`);
+    if (!panelJob) return;
+    if (panelJob.conversationId && panelJob.conversationId !== convId) {
+      setConvId(panelJob.conversationId);
+      setActiveConvId(panelJob.conversationId);
+      setModuleConv(config.key, panelJob.conversationId);
+      selfNav.current = panelJob.conversationId;
+      router.replace(`${config.path}?c=${panelJob.conversationId}`);
     }
-  }, [pendingJob, convId, config.key, config.path, router, setActiveConvId, setModuleConv]);
+  }, [panelJob, convId, config.key, config.path, router, setActiveConvId, setModuleConv]);
 
   useEffect(() => {
     if (!pendingJob || !pending) return;
     if (pendingJob.status === 'done' || pendingJob.status === 'cancelled') {
       const cid = pendingJob.conversationId;
       if (pendingJob.status === 'cancelled') showNotice('任务已取消。');
+      setFinishedJobId(pending.jobId);
       if (cid) {
         fetchConversation(cid).then(conv => {
           setHistory(conv.messages);
@@ -109,6 +126,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
     if (!text || pendingJob?.status === 'running') return;
     setInput('');
     setError(null);
+    const fileIds = attached.map(f => f.id);
     try {
       const id = await start('chat', {
         module: config.key,
@@ -116,12 +134,15 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
         conversation_id: convId,
         reasoning_level: level,
         model_override: modelOverride === 'auto' ? null : modelOverride,
+        file_ids: fileIds,
       });
-      setPending({ jobId: id, userText: text });
+      setAttached([]);
+      setFinishedJobId(null);
+      setPending({ jobId: id, userText: text, fileIds });
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
     }
-  }, [input, pendingJob, config.key, convId, level, modelOverride, start]);
+  }, [input, pendingJob, attached, config.key, convId, level, modelOverride, start]);
 
   const retry = useCallback(async () => {
     if (!pending) return;
@@ -134,8 +155,9 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
         conversation_id: convId,
         reasoning_level: level,
         model_override: modelOverride === 'auto' ? null : modelOverride,
+        file_ids: pending.fileIds || [],
       });
-      setPending({ jobId: id, userText: text });
+      setPending({ jobId: id, userText: text, fileIds: pending.fileIds });
     } catch (e: any) {
       setError(e?.message || '重试失败');
     }
@@ -180,6 +202,8 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
       onRecRefresh={() => setRecSeed(s => s + 1)}
       onRecClose={() => setRecsVisible(false)}
       onNotice={showNotice}
+      attached={attached}
+      onAttachedChange={setAttached}
       compact={compact}
     />
   );
@@ -217,7 +241,15 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
           {streaming && pending && (
             <div className="chat-notice" style={{ maxWidth: 'var(--composer-max-w)', margin: '0 auto', width: '100%' }}>
               任务运行中，切换板块不会中断。
-              <button className="btn-secondary" type="button" onClick={() => void cancel(pending.jobId)}>取消任务</button>
+            </div>
+          )}
+          {panelJob && (
+            <div style={{ maxWidth: 'var(--composer-max-w)', margin: '0 auto', width: '100%' }}>
+              <TaskProgressPanel
+                job={panelJob}
+                onCancel={pending ? () => void cancel(pending.jobId) : undefined}
+                artifactNames={panelJob.artifacts.map(a => ({ name: a.name, url: a.url }))}
+              />
             </div>
           )}
           <div className="chat-composer">{composer(true)}</div>

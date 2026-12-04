@@ -3,12 +3,14 @@ import csv
 import io
 import json
 import logging
+import time
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, storage
+from . import db, diagrams, storage
 from .auth import current_user
 from .llm.base import LLMError
 from .routes.prompts import build_system_prompt
@@ -22,7 +24,7 @@ OVERRIDES = {None, "fast", "big"}
 
 SKILL_SYSTEM = {
     "lit-guide": (
-        "你是文献导读专家。仅依据用户提供的文献文本输出 Markdown 导读，结构为："
+        "你是文献导读专家。仅依据用户提供的文献摘录输出 Markdown 导读，结构为："
         "一句话总结、研究背景、方法、关键技术、结果、展望、与相关研究的关联性。"
         "不得编造文本中不存在的数据或结论；文本信息不足的项写明「原文未提及」。"),
     "knowledge-front": (
@@ -80,6 +82,17 @@ STRUCTURED = {
         "保留原文观点与结构，可按主题拆分段落；不得编造具体论文的作者/年份/DOI。"),
 }
 
+STEP_PLANS = {
+    "chat": [("attach", "检索附件"), ("reason", "模型推理"), ("audit", "按需配图")],
+    "lit-guide": [("index", "解析文献"), ("retrieve", "按需检索"),
+                  ("reason", "生成导读"), ("audit", "按需配图"), ("export", "导出产物")],
+    "knowledge-front": [("reason", "模型推理"), ("format", "结构化补全"), ("audit", "按需配图"),
+                        ("export", "导出产物")],
+    "food": [("reason", "模型推理"), ("format", "结构化补全"), ("export", "导出产物")],
+    "inspiration": [("reason", "模型推理"), ("audit", "按需配图"), ("export", "导出产物")],
+    "chart": [("load", "读取数据"), ("plot", "绘制图表"), ("export", "导出产物")],
+}
+
 
 def _fence_obj(content: str, key: str):
     idx = content.find("```json")
@@ -110,9 +123,115 @@ def emit(jid: str, ev: dict) -> None:
     db.add_job_event(jid, ev)
 
 
+class StepTracker:
+    """把任务拆成有序步骤，向前端推 step / progress 事件（折叠面板的数据源）。"""
+
+    GUESS = {"reason": 45.0, "format": 18.0, "audit": 8.0, "retrieve": 2.0,
+             "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0}
+
+    def __init__(self, jid: str, kind: str):
+        self.jid = jid
+        self.plan = STEP_PLANS.get(kind, [("reason", "模型推理")])
+        self.total = len(self.plan)
+        self.state = {sid: "pending" for sid, _ in self.plan}
+        self.names = dict(self.plan)
+        self.cur: str | None = None
+        self.t0 = time.monotonic()
+        self.tc = 0.0
+        self.costs: dict[str, float] = {}
+        self.last_beat = 0.0
+        for sid, name in self.plan:
+            emit(jid, self._step(sid, "pending"))
+
+    def _step(self, sid: str, status: str, elapsed: float | None = None,
+              message: str = "") -> dict:
+        return {"type": "step", "stepId": sid, "stepName": self.names.get(sid, sid),
+                "status": status, "stepIndex": [s for s, _ in self.plan].index(sid) + 1,
+                "stepTotal": self.total,
+                "elapsed": round(elapsed, 1) if elapsed is not None else None,
+                "message": message}
+
+    def _estimate(self, sid: str) -> float:
+        return self.costs.get(sid) or self.GUESS.get(sid, 3.0)
+
+    def _snapshot(self, terminal: bool = False) -> dict:
+        finished = sum(1 for st in self.state.values() if st in ("done", "skipped", "error"))
+        frac = 0.0
+        if self.cur and self.state.get(self.cur) == "running":
+            frac = min(0.9, (time.monotonic() - self.tc) / max(1.0, self._estimate(self.cur)))
+        idx = next((i for i, (sid, _) in enumerate(self.plan)
+                    if self.state[sid] == "running"), finished)
+        eta = sum(self._estimate(sid) for sid, st in self.state.items() if st == "pending")
+        if self.cur and self.state.get(self.cur) == "running":
+            eta = max(0.0, eta + self._estimate(self.cur) - (time.monotonic() - self.tc))
+        percent = 100 if terminal else int(min(99, round(100 * (finished + frac) / self.total)))
+        return {"type": "progress", "currentStep": min(self.total, idx + 1),
+                "totalSteps": self.total, "percent": percent,
+                "etaSeconds": 0 if terminal else max(0, int(round(eta)))}
+
+    def _push(self, terminal: bool = False) -> None:
+        emit(self.jid, self._snapshot(terminal))
+
+    def start(self, sid: str, message: str = "") -> None:
+        if sid not in self.state:
+            return
+        if self.cur and self.state.get(self.cur) == "running":
+            self.finish(self.cur)
+        self.cur = sid
+        self.tc = time.monotonic()
+        self.state[sid] = "running"
+        emit(self.jid, self._step(sid, "running", message=message))
+        self._push()
+
+    def finish(self, sid: str, message: str = "") -> None:
+        if sid not in self.state or self.state[sid] in ("done", "skipped", "error"):
+            return
+        cost = max(0.0, time.monotonic() - self.tc) if self.cur == sid else 0.0
+        self.costs[sid] = cost
+        self.state[sid] = "done"
+        if self.cur == sid:
+            self.cur = None
+        emit(self.jid, self._step(sid, "done", cost, message))
+        self._push()
+
+    def skip(self, sid: str, message: str = "") -> None:
+        if sid not in self.state or self.state[sid] in ("done", "skipped", "error"):
+            return
+        cost = max(0.0, time.monotonic() - self.tc) if self.cur == sid else 0.0
+        self.state[sid] = "skipped"
+        self.costs.setdefault(sid, 0.0)
+        if self.cur == sid:
+            self.cur = None
+        emit(self.jid, self._step(sid, "skipped", cost, message))
+        self._push()
+
+    def fail(self, sid: str, message: str = "") -> None:
+        if sid not in self.state:
+            return
+        cost = max(0.0, time.monotonic() - self.tc) if self.cur == sid else 0.0
+        self.state[sid] = "error"
+        if self.cur == sid:
+            self.cur = None
+        emit(self.jid, self._step(sid, "error", cost, message))
+        self._push()
+
+    def beat(self) -> None:
+        if time.monotonic() - self.last_beat < 4:
+            return
+        self.last_beat = time.monotonic()
+        self._push()
+
+    def close(self, terminal: bool = False) -> None:
+        for sid, st in list(self.state.items()):
+            if st == "pending":
+                self.skip(sid, "未执行")
+        self._push(terminal)
+
+
 async def _stream_llm(jid: str, service, task: str, messages: list[dict],
                       level: str, override: str | None,
-                      collect_reasoning: bool = True) -> tuple[str, str, str, str]:
+                      collect_reasoning: bool = True,
+                      tr: StepTracker | None = None) -> tuple[str, str, str, str]:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     model, status = "", "ok"
@@ -120,6 +239,8 @@ async def _stream_llm(jid: str, service, task: str, messages: list[dict],
         if db.cancel_requested(jid):
             emit(jid, {"type": "cancelled"})
             break
+        if tr:
+            tr.beat()
         t = ev.get("type")
         if t == "reasoning":
             reasoning_parts.append(ev["delta"])
@@ -134,6 +255,33 @@ async def _stream_llm(jid: str, service, task: str, messages: list[dict],
                 status = ev.get("status", "ok")
             emit(jid, ev)
     return "".join(content_parts), "".join(reasoning_parts), model, status
+
+
+async def _attach_block(uid: str, file_ids: list[str], query: str,
+                        budget: int, tr: StepTracker) -> tuple[str, list[str], list[str]]:
+    """只取与问题相关的片段：正文不进前端，也不整篇塞进 prompt。"""
+    tr.start("attach")
+    blocks: list[str] = []
+    names: list[str] = []
+    notes: list[str] = []
+    for fid in file_ids[:5]:
+        f = db.get_file(fid)
+        if not f or f["user_id"] != uid:
+            notes.append("有附件已被删除，已跳过")
+            continue
+        try:
+            text = await run_in_threadpool(storage.excerpts, f, query, budget)
+        except ValueError as exc:
+            notes.append(f"「{f['name']}」未能检索：{exc}")
+            continue
+        blocks.append(text)
+        names.append(f"{f['name']}（{f.get('pages') or 1} 页）")
+    if not blocks:
+        tr.skip("attach", "无可用附件")
+        return "", notes, []
+    tr.finish("attach", f"已检索 {len(blocks)} 个附件的相关片段")
+    head = "以下是用户上传文档中与本次问题相关的摘录（节选，非全文）："
+    return head + "\n\n" + "\n\n".join(blocks), notes, names
 
 
 async def run_chat(jid: str, p: dict, service) -> None:
@@ -153,33 +301,93 @@ async def run_chat(jid: str, p: dict, service) -> None:
     if not cid:
         cid = db.create_conversation(module, message.splitlines()[0], uid)
     history = db.history_for_llm(cid) if p.get("conversation_id") else []
+    tr = StepTracker(jid, "chat")
+
+    file_ids = [x for x in (p.get("file_ids") or []) if isinstance(x, str)]
+    excerpt, notes, names = await _attach_block(uid, file_ids, message, 1400, tr)
+
+    user_text = message + (f"\n\n{excerpt}" if excerpt else "")
     messages = [{"role": "system", "content": build_system_prompt(module, uid)}]
     messages += history
-    messages.append({"role": "user", "content": message})
-    db.add_message(cid, "user", message)
+    messages.append({"role": "user", "content": user_text})
+    shown = message + (f"\n\n📎 已按问题检索附件片段：{'、'.join(names)}" if names else "")
+    db.add_message(cid, "user", shown)
     emit(jid, {"type": "meta", "conversation_id": cid})
+    for n in notes:
+        emit(jid, {"type": "notice", "message": n})
+
+    tr.start("reason")
     content, reasoning, model, status = await _stream_llm(
         jid, service, "chat", messages, level, override,
-        collect_reasoning=bool(prefs.get("show_process", True)))
+        collect_reasoning=bool(prefs.get("show_process", True)), tr=tr)
+    tr.finish("reason", f"{len(content)} 字")
+    if content and not db.cancel_requested(jid):
+        extra = await diagrams.audit(service, module=module, question=message, answer=content)
+        if extra:
+            tr.start("audit", "已补充示意图")
+            content += extra
+            emit(jid, {"type": "content", "delta": extra})
+        else:
+            tr.start("audit", "无需配图")
+        tr.finish("audit")
+    else:
+        tr.skip("audit", "无内容")
     if content:
         db.add_message(cid, "assistant", content, reasoning, model, status)
     if db.cancel_requested(jid):
+        tr.close()
         return
+    tr.close(terminal=True)
     emit(jid, {"type": "done", "conversation_id": cid, "model": model, "status": status})
 
 
+async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
+    if p.get("file_id"):
+        f = db.get_file(p["file_id"])
+        if not f or f["user_id"] != uid:
+            raise ValueError("文件不存在或已被删除")
+        tr.start("index")
+        try:
+            meta = await run_in_threadpool(storage.index_file, f, True)
+        except Exception as exc:
+            tr.fail("index", str(exc))
+            raise ValueError(f"文件解析失败：{exc}")
+        if meta["index_status"] != "ok":
+            tr.fail("index", meta["index_error"] or "解析失败")
+            raise ValueError(meta["index_error"] or "文件解析失败，请改用文字版 PDF 或粘贴文本")
+        tr.finish("index", meta["notice"].replace("✅ ", ""))
+        tr.start("retrieve")
+        query = (p.get("question") or p.get("topic") or
+                 "研究背景 方法 关键技术 实验结果 结论 局限性").strip()
+        picked = await run_in_threadpool(storage.retrieve, f, query, 2600)
+        if not picked:
+            tr.fail("retrieve", "没有检索到可用片段")
+            raise ValueError("文献没有可检索到的正文片段")
+        loc = "页" if f["ext"] == "pdf" else "块"
+        tr.finish("retrieve", f"取用 {len(picked)} 段（共 {meta['chunks']} 段）")
+        head = (f"文献《{f['name']}》共 {meta['pages']} {loc}，本次按问题节选 "
+                f"{len(picked)} 段相关原文（非全文）：")
+        body = "\n\n".join(f"〔第 {c.get('page', '?')} {loc}〕\n{c.get('text', '')}" for c in picked)
+        return head + "\n\n" + body
+    text = (p.get("text") or "").strip()
+    if len(text) < 40:
+        raise ValueError("文献文本过短（<40 字），无法导读；请上传文字版 PDF 或粘贴全文")
+    tr.skip("index", "使用粘贴文本")
+    tr.start("retrieve")
+    picked = await run_in_threadpool(
+        storage.select_from_text, text, (p.get("question") or "研究背景 方法 结果 结论"), 2600)
+    tr.finish("retrieve", f"取用 {len(picked)} 段")
+    return "用户粘贴的文献原文（按相关性节选）：\n\n" + "\n\n".join(
+        f"〔片段 {i + 1}〕\n{c['text']}" for i, c in enumerate(picked))
+
+
 async def run_doc(jid: str, p: dict, service, kind: str) -> None:
+    uid = db.get_job(jid)["user_id"]
+    tr = StepTracker(jid, kind)
     if kind == "lit-guide":
-        if p.get("file_id"):
-            f = db.get_file(p["file_id"])
-            if not f:
-                raise ValueError("文件不存在或已被删除")
-            text = storage.extract_text(f["path"], f["ext"])
-        else:
-            text = (p.get("text") or "").strip()
-        if len(text) < 40:
-            raise ValueError("文献文本过短（<40 字），无法导读；请上传文字版 PDF 或粘贴全文")
-        user = f"文献文本：\n{text[:12000]}"
+        context = await _lit_context(jid, uid, p, tr)
+        question = (p.get("question") or "").strip()
+        user = context + (f"\n\n请重点回答：{question}" if question else "")
         task = "reason"
     else:
         topic = (p.get("topic") or "").strip()
@@ -191,30 +399,54 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
     level = p.get("level", "deep")
     messages = [{"role": "system", "content": SKILL_SYSTEM[kind]},
                 {"role": "user", "content": user}]
+    tr.start("reason")
     content, reasoning, model, status = await _stream_llm(
-        jid, service, task, messages, level, p.get("model_override"))
+        jid, service, task, messages, level, p.get("model_override"), tr=tr)
+    tr.finish("reason", f"{len(content)} 字")
     if db.cancel_requested(jid):
+        tr.close()
         return
     if not content:
+        tr.fail("reason", "模型未返回内容")
         raise ValueError("模型未返回内容")
+
     spec = STRUCTURED.get(kind)
-    if spec and _fence_obj(content, spec[0]) is None:
+    if spec:
         key, schema, extract = spec
-        emit(jid, {"type": "notice",
-                   "message": "模型未输出结构化列表，正在用格式化模型按 schema 补全 JSON"})
-        res = await service.chat(
-            "format",
-            [{"role": "system", "content": extract},
-             {"role": "user", "content": content[:8000]}],
-            schema=schema, level="instant")
-        obj = res.get("data")
-        if not isinstance(obj, dict) or not isinstance(obj.get(key), list) or not obj[key]:
-            raise ValueError("模型返回格式异常：结构化补全后仍无合法列表，请重试或换模型")
-        add = "\n```json\n" + json.dumps(obj, ensure_ascii=False) + "\n```"
-        content += add
-        emit(jid, {"type": "content", "delta": add})
-    url = storage.write_artifact(jid, f"{kind}.md", content)
-    emit(jid, {"type": "artifact", "kind": "md", "name": f"{kind}.md", "url": url})
+        tr.start("format")
+        if _fence_obj(content, spec[0]) is None:
+            emit(jid, {"type": "notice",
+                       "message": "模型未输出结构化列表，正在用格式化模型按 schema 补全 JSON"})
+            res = await service.chat(
+                "format",
+                [{"role": "system", "content": extract},
+                 {"role": "user", "content": content[:8000]}],
+                schema=schema, level="instant")
+            obj = res.get("data")
+            if not isinstance(obj, dict) or not isinstance(obj.get(key), list) or not obj[key]:
+                tr.fail("format", "结构化补全失败")
+                raise ValueError("模型返回格式异常：结构化补全后仍无合法列表，请重试或换模型")
+            add = "\n```json\n" + json.dumps(obj, ensure_ascii=False) + "\n```"
+            content += add
+            emit(jid, {"type": "content", "delta": add})
+            tr.finish("format", "已按 schema 补全")
+        else:
+            tr.finish("format", "模型已直接输出结构化 JSON")
+    if "audit" in tr.state and kind != "food":
+        tr.start("audit")
+        extra_block = await diagrams.audit(service, module="agent", question=user, answer=content)
+        if extra_block:
+            content += extra_block
+            emit(jid, {"type": "content", "delta": extra_block})
+            tr.finish("audit", "已补充示意图")
+        else:
+            tr.finish("audit", "模型已自带图示，无需补充")
+    if "export" in tr.state:
+        tr.start("export")
+        url = storage.write_artifact(jid, f"{kind}.md", content)
+        emit(jid, {"type": "artifact", "kind": "md", "name": f"{kind}.md", "url": url})
+        tr.finish("export", f"{kind}.md")
+    tr.close(terminal=True)
     emit(jid, {"type": "done", "model": model, "status": status})
 
 
@@ -226,15 +458,21 @@ def _num(v: str) -> float | None:
 
 
 async def run_chart(jid: str, p: dict, service) -> None:
+    tr = StepTracker(jid, "chart")
+    tr.start("load")
     f = db.get_file(p.get("file_id", ""))
     if not f:
+        tr.fail("load", "未找到数据文件")
         raise ValueError("请先上传 CSV 数据文件")
     if f["ext"] != "csv":
+        tr.fail("load", "仅支持 CSV")
         raise ValueError("数据图表仅支持 CSV 文件")
-    text = storage.extract_text(f["path"], "csv")
+    text, cut = storage.read_head(str(f["path"]), 8 * 1024 * 1024)
     rows = list(csv.DictReader(io.StringIO(text)))
     if not rows:
+        tr.fail("load", "CSV 无数据行")
         raise ValueError("CSV 无数据行")
+    tr.finish("load", f"{len(rows)} 行" + ("（超大文件已截断前 8MB）" if cut else ""))
     cols = list(rows[0].keys())
     x_col = p.get("x_col") or cols[0]
     y_col = p.get("y_col") or (cols[1] if len(cols) > 1 else cols[0])
@@ -249,37 +487,47 @@ async def run_chart(jid: str, p: dict, service) -> None:
         raise ValueError(f"列「{y_col}」含非数值，无法绘图")
     xs_raw = [r[x_col] for r in rows]
     xs_num = [_num(v) for v in xs_raw]
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
-    plt.rcParams["axes.unicode_minus"] = False
-    palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
-    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
-    title = p.get("title") or f["name"]
-    if kind == "pie":
-        ax.pie(ys, labels=xs_raw, autopct="%1.1f%%",
-               colors=palette[:len(ys)], wedgeprops={"linewidth": 1, "edgecolor": "white"})
-        ax.set_title(title)
-    else:
-        xs = xs_num if all(v is not None for v in xs_num) else list(range(len(rows)))
-        if kind == "line":
-            ax.plot(xs, ys, marker="o", ms=4, lw=1.6, color=palette[0])
-        elif kind == "bar":
-            ax.bar([str(v) for v in xs_raw], ys, color=palette[1], width=0.62)
+    tr.start("plot")
+
+    def _draw() -> bytes:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
+        plt.rcParams["axes.unicode_minus"] = False
+        palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
+        fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
+        title = p.get("title") or f["name"]
+        if kind == "pie":
+            ax.pie(ys, labels=xs_raw, autopct="%1.1f%%",
+                   colors=palette[:len(ys)], wedgeprops={"linewidth": 1, "edgecolor": "white"})
+            ax.set_title(title)
         else:
-            ax.scatter(xs, ys, s=28, color=palette[2], alpha=0.85)
-        ax.set_xlabel(x_col)
-        ax.set_ylabel(y_col)
-        ax.set_title(title)
-        ax.spines[["top", "right"]].set_visible(False)
-        ax.grid(alpha=0.3, lw=0.6)
-    fig.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png")
-    plt.close(fig)
-    url = storage.write_artifact(jid, "chart.png", buf.getvalue())
+            xs = xs_num if all(v is not None for v in xs_num) else list(range(len(rows)))
+            if kind == "line":
+                ax.plot(xs, ys, marker="o", ms=4, lw=1.6, color=palette[0])
+            elif kind == "bar":
+                ax.bar([str(v) for v in xs_raw], ys, color=palette[1], width=0.62)
+            else:
+                ax.scatter(xs, ys, s=28, color=palette[2], alpha=0.85)
+            ax.set_xlabel(x_col)
+            ax.set_ylabel(y_col)
+            ax.set_title(title)
+            ax.spines[["top", "right"]].set_visible(False)
+            ax.grid(alpha=0.3, lw=0.6)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png")
+        plt.close(fig)
+        return buf.getvalue()
+
+    png = await run_in_threadpool(_draw)
+    tr.finish("plot", f"{len(rows)} 个点")
+    tr.start("export")
+    url = storage.write_artifact(jid, "chart.png", png)
     emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url})
+    tr.finish("export", "chart.png")
+    tr.close(terminal=True)
     emit(jid, {"type": "done", "model": "matplotlib", "status": "ok"})
 
 
@@ -323,11 +571,15 @@ async def create_job(req: JobRequest, request: Request):
     p = req.payload
     if req.kind == "chat":
         if p.get("module") not in {"agent", "figure", "polish", "translate"}:
-            raise ValueError("module 非法")
+            raise HTTPException(422, "module 非法")
         if p.get("reasoning_level", "standard") not in LEVELS:
-            raise ValueError("reasoning_level 非法")
+            raise HTTPException(422, "reasoning_level 非法")
+        ids = p.get("file_ids")
+        if ids is not None and (not isinstance(ids, list) or len(ids) > 5
+                                or any(not isinstance(x, str) for x in ids)):
+            raise HTTPException(422, "file_ids 最多 5 个字符串")
     if p.get("model_override") not in OVERRIDES:
-        raise ValueError("model_override 须为 fast/big 或省略")
+        raise HTTPException(422, "model_override 须为 fast/big 或省略")
     jid = db.create_job(req.kind, p, u["id"])
     task = asyncio.create_task(_run(jid, req.kind, p, request.app.state.llm))
     _tasks.add(task)
@@ -345,7 +597,6 @@ def _own_job(jid: str, request: Request) -> dict:
     u = current_user(request)
     job = db.get_job(jid)
     if not job or job["user_id"] != u["id"]:
-        from fastapi import HTTPException
         raise HTTPException(404, "任务不存在")
     return job
 
@@ -353,6 +604,49 @@ def _own_job(jid: str, request: Request) -> dict:
 @router.get("/api/jobs/{jid}")
 def get_job(jid: str, request: Request):
     return _own_job(jid, request)
+
+
+@router.get("/api/jobs/{jid}/status")
+def job_status(jid: str, request: Request):
+    """把事件流折叠成一份进度快照：SSE 断开或刷新页面时用它兜底。"""
+    job = _own_job(jid, request)
+    steps: dict[str, dict] = {}
+    progress: dict | None = None
+    artifacts: list[dict] = []
+    error: str | None = None
+    content_chars = 0
+    for ev in db.job_events_from(jid, 1):
+        t = ev.get("type")
+        if t == "step":
+            steps[ev["stepId"]] = {
+                "id": ev["stepId"], "name": ev.get("stepName", ev["stepId"]),
+                "status": ev.get("status"), "stepIndex": ev.get("stepIndex"),
+                "stepTotal": ev.get("stepTotal"), "elapsed": ev.get("elapsed"),
+                "message": ev.get("message") or ""}
+        elif t == "progress":
+            progress = {"currentStep": ev.get("currentStep"), "totalSteps": ev.get("totalSteps"),
+                        "percent": ev.get("percent"), "etaSeconds": ev.get("etaSeconds")}
+        elif t == "artifact":
+            artifacts.append({"kind": ev.get("kind"), "name": ev.get("name"), "url": ev.get("url")})
+        elif t == "content":
+            content_chars += len(ev.get("delta") or "")
+        elif t == "error":
+            error = ev.get("message")
+    terminal = job["status"] != "running"
+    ended = job["updated_at"] if terminal else time.time()
+    if not progress:
+        total = max(1, len(steps))
+        done_n = sum(1 for s in steps.values() if s["status"] in ("done", "skipped", "error"))
+        progress = {"currentStep": min(total, done_n + (0 if terminal else 1)),
+                    "totalSteps": total,
+                    "percent": 100 if terminal else int(100 * done_n / total),
+                    "etaSeconds": 0 if terminal else None}
+    return {
+        "id": job["id"], "kind": job["kind"], "status": job["status"],
+        "steps": list(steps.values()), "progress": progress, "artifacts": artifacts,
+        "error": error, "elapsed_seconds": round(max(0.0, ended - job["created_at"]), 1),
+        "content_chars": content_chars,
+    }
 
 
 @router.post("/api/jobs/{jid}/cancel")

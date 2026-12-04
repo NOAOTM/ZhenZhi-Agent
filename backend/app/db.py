@@ -62,6 +62,12 @@ def init_db(path: str) -> None:
             cols = [r["name"] for r in _conn.execute(f"PRAGMA table_info({table})")]
             if "user_id" not in cols:
                 _conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+        file_cols = [r["name"] for r in _conn.execute("PRAGMA table_info(files)")]
+        for col, decl in (("pages", "INTEGER DEFAULT 0"), ("chars", "INTEGER DEFAULT 0"),
+                          ("chunks", "INTEGER DEFAULT 0"), ("truncated", "INTEGER DEFAULT 0"),
+                          ("index_status", "TEXT DEFAULT ''"), ("index_error", "TEXT DEFAULT ''")):
+            if col not in file_cols:
+                _conn.execute(f"ALTER TABLE files ADD COLUMN {col} {decl}")
         _conn.commit()
 
 
@@ -167,6 +173,7 @@ def delete_user(uid: str) -> bool:
                 _conn.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
         for r in _conn.execute("SELECT path FROM files WHERE user_id=?", (uid,)).fetchall():
             Path(r["path"]).unlink(missing_ok=True)
+            Path(str(r["path"]) + ".jsonl").unlink(missing_ok=True)
         _conn.execute("DELETE FROM files WHERE user_id=?", (uid,))
         _conn.execute("DELETE FROM user_prefs WHERE user_id=?", (uid,))
         _conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
@@ -368,20 +375,37 @@ def job_events_from(jid: str, start: int) -> list[dict]:
     return [{"seq": r["seq"], **json.loads(r["data"])} for r in rows]
 
 
+FILE_FIELDS = ("id,name,size,ext,created_at,user_id,pages,chars,chunks,truncated,"
+               "index_status,index_error")
+
+
 def add_file(name: str, size: int, ext: str, path: str, user_id: str) -> dict:
     fid = uuid.uuid4().hex
     now = time.time()
     with _lock:
-        _conn.execute("INSERT INTO files VALUES(?,?,?,?,?,?,?)",
-                      (fid, name, size, ext, path, now, user_id))
+        _conn.execute("INSERT INTO files(id,name,size,ext,path,created_at,user_id) "
+                      "VALUES(?,?,?,?,?,?,?)", (fid, name, size, ext, path, now, user_id))
         _conn.commit()
-    return {"id": fid, "name": name, "size": size, "ext": ext, "created_at": now}
+    return {"id": fid, "name": name, "size": size, "ext": ext, "created_at": now,
+            "path": path, "pages": 0, "chars": 0, "chunks": 0, "truncated": 0,
+            "index_status": "", "index_error": ""}
+
+
+def update_file_index(fid: str, **fields) -> None:
+    cols = [k for k in fields if k in ("pages", "chars", "chunks", "truncated",
+                                       "index_status", "index_error")]
+    if not cols:
+        return
+    sets = ",".join(f"{c}=?" for c in cols)
+    with _lock:
+        _conn.execute(f"UPDATE files SET {sets} WHERE id=?", [fields[c] for c in cols] + [fid])
+        _conn.commit()
 
 
 def list_files(user_id: str) -> list[dict]:
     with _lock:
         rows = _conn.execute(
-            "SELECT id,name,size,ext,created_at FROM files WHERE user_id=? "
+            f"SELECT {FILE_FIELDS} FROM files WHERE user_id=? "
             "ORDER BY created_at DESC LIMIT 200", (user_id,)
         ).fetchall()
     return [dict(r) for r in rows]
@@ -389,14 +413,18 @@ def list_files(user_id: str) -> list[dict]:
 
 def get_file(fid: str) -> dict | None:
     with _lock:
-        row = _conn.execute("SELECT * FROM files WHERE id=?", (fid,)).fetchone()
+        row = _conn.execute(f"SELECT {FILE_FIELDS},path FROM files WHERE id=?", (fid,)).fetchone()
     return dict(row) if row else None
 
 
 def delete_file(fid: str) -> bool:
     with _lock:
+        row = _conn.execute("SELECT path FROM files WHERE id=?", (fid,)).fetchone()
         cur = _conn.execute("DELETE FROM files WHERE id=?", (fid,))
         _conn.commit()
+    if row:
+        Path(row["path"]).unlink(missing_ok=True)
+        Path(str(row["path"]) + ".jsonl").unlink(missing_ok=True)
     return cur.rowcount > 0
 
 

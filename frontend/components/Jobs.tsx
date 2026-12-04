@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { API_BASE, JobArtifact, JobKind, JobStatus, fetchJobs, startJob, cancelJob, UNAUTHORIZED_EVENT } from '@/lib/api';
+import { API_BASE, JobArtifact, JobKind, JobProgress, JobStatus, JobStep, fetchJobStatus, fetchJobs, startJob, cancelJob, UNAUTHORIZED_EVENT } from '@/lib/api';
 import { useApp } from './Shell';
 
 export interface JobRuntime {
@@ -17,6 +17,11 @@ export interface JobRuntime {
   error: string | null;
   notices: string[];
   artifacts: JobArtifact[];
+  /** SSE step 事件按 stepId 覆盖合并，保留首次出现顺序 */
+  steps: JobStep[];
+  progress: JobProgress | null;
+  startedAt: number;
+  endedAt: number | null;
 }
 
 interface JobsCtx {
@@ -60,15 +65,59 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
       case 'artifact':
         patch(id, j => ({ ...j, artifacts: [...j.artifacts, { kind: ev.kind, name: ev.name, url: ev.url }] }));
         break;
+      case 'step':
+        patch(id, j => {
+          if (!ev.stepId) return j;
+          const i = j.steps.findIndex(s => s.id === ev.stepId);
+          if (i < 0) {
+            return {
+              ...j,
+              steps: [...j.steps, {
+                id: ev.stepId, name: ev.stepName || ev.stepId,
+                status: ev.status || 'pending',
+                stepIndex: ev.stepIndex ?? null, stepTotal: ev.stepTotal ?? null,
+                elapsed: ev.elapsed ?? null, message: ev.message || '',
+                startedAt: ev.status === 'running' ? Date.now() : null,
+              }],
+            };
+          }
+          const prev = j.steps[i];
+          const status: JobStep['status'] = ev.status || prev.status;
+          const merged: JobStep = {
+            ...prev,
+            name: ev.stepName || prev.name,
+            status,
+            stepIndex: ev.stepIndex ?? prev.stepIndex ?? null,
+            stepTotal: ev.stepTotal ?? prev.stepTotal ?? null,
+            elapsed: ev.elapsed ?? prev.elapsed ?? null,
+            message: ev.message || prev.message || '',
+            startedAt: status === 'running' && prev.status !== 'running' ? Date.now() : prev.startedAt ?? null,
+          };
+          const steps = j.steps.slice();
+          steps[i] = merged;
+          return { ...j, steps };
+        });
+        break;
+      case 'progress':
+        patch(id, j => ({
+          ...j,
+          progress: {
+            currentStep: ev.currentStep ?? j.progress?.currentStep ?? 0,
+            totalSteps: ev.totalSteps ?? j.progress?.totalSteps ?? 0,
+            percent: ev.percent ?? j.progress?.percent ?? 0,
+            etaSeconds: ev.etaSeconds ?? null,
+          },
+        }));
+        break;
       case 'done':
-        patch(id, j => (j.status === 'cancelled' ? j : { ...j, status: 'done', model: ev.model || j.model, llmStatus: ev.status || 'ok', conversationId: ev.conversation_id || j.conversationId }));
+        patch(id, j => (j.status === 'cancelled' ? j : { ...j, status: 'done', endedAt: Date.now(), model: ev.model || j.model, llmStatus: ev.status || 'ok', conversationId: ev.conversation_id || j.conversationId }));
         bumpConv();
         break;
       case 'error':
-        patch(id, j => (j.status === 'cancelled' ? j : { ...j, status: 'error', error: ev.message }));
+        patch(id, j => (j.status === 'cancelled' ? j : { ...j, status: 'error', endedAt: Date.now(), error: ev.message }));
         break;
       case 'cancelled':
-        patch(id, j => ({ ...j, status: 'cancelled' }));
+        patch(id, j => ({ ...j, status: 'cancelled', endedAt: j.endedAt ?? Date.now() }));
         break;
     }
   }, [patch, bumpConv]);
@@ -81,8 +130,20 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         id, kind, payload, status: 'running', content: '', reasoning: '', model: '',
         llmStatus: '', conversationId: (payload.conversation_id as string) || null,
         error: null, notices: [], artifacts: [],
+        steps: [], progress: null, startedAt: Date.now(), endedAt: null,
       },
     }));
+    // 刷新页面恢复任务时本地还没有 steps，先用 /status 快照预填充（失败忽略，SSE 事件会补齐）
+    void fetchJobStatus(id).then(st => {
+      patch(id, j => (j.steps.length > 0 ? j : {
+        ...j,
+        steps: (st.steps || []).map(s => ({ ...s, startedAt: null })),
+        progress: st.progress || j.progress,
+        error: j.error || st.error || null,
+        startedAt: typeof st.elapsed_seconds === 'number' ? Date.now() - st.elapsed_seconds * 1000 : j.startedAt,
+        endedAt: TERMINAL.includes(st.status) ? (j.endedAt ?? Date.now()) : j.endedAt,
+      }));
+    }).catch(() => {});
     let retries = 0;
     while (aliveRef.current[id]) {
       const from = (seqRef.current[id] || 0) + 1;

@@ -134,7 +134,54 @@ export type JobStatus = 'running' | 'done' | 'error' | 'cancelled';
 
 export interface JobArtifact { kind: string; name: string; url: string }
 
-export interface FileMeta { id: string; name: string; size: number; ext: string; created_at: number }
+export interface FileMeta {
+  id: string; name: string; size: number; ext: string; created_at: number;
+  /** PDF = 页数；txt/md/csv/json/tex = 页（≈每 2000 tokens 一块，等于 chunks）；图片 = 1 */
+  pages?: number | null;
+  /** 本次实际解析的页数（受解析上限约束） */
+  pages_parsed?: number | null;
+  chars?: number | null;
+  chunks?: number | null;
+  truncated?: boolean;
+  index_status?: 'ok' | 'skipped' | 'error';
+  /** index_status === 'error' 时给人看的中文原因 */
+  index_error?: string | null;
+  /** 后端返回的上传结果提示（原样展示，不截断） */
+  notice?: string;
+}
+
+export type JobStepStatus = 'pending' | 'running' | 'done' | 'error' | 'skipped';
+
+export interface JobStep {
+  id: string;
+  name: string;
+  status: JobStepStatus;
+  stepIndex?: number | null;
+  stepTotal?: number | null;
+  elapsed?: number | null;
+  message?: string;
+  /** 前端本地记录的进入 running 的时刻（status 接口不返回） */
+  startedAt?: number | null;
+}
+
+export interface JobProgress {
+  currentStep: number;
+  totalSteps: number;
+  percent: number;
+  etaSeconds?: number | null;
+}
+
+export interface JobStatusInfo {
+  id: string;
+  kind: JobKind;
+  status: JobStatus;
+  steps: JobStep[];
+  progress: JobProgress | null;
+  artifacts: JobArtifact[];
+  error: string | null;
+  elapsed_seconds?: number | null;
+  content_chars?: number | null;
+}
 
 export interface Stats {
   conversations: number; messages: number; tokens_est: number;
@@ -150,6 +197,10 @@ export interface ScheduleItem {
 
 export const artifactUrl = (path: string) => `${API_BASE}${path}`;
 
+/**
+ * 启动对话类任务时 payload 支持可选 file_ids: string[]（最多 5 个），
+ * 附件正文由后端按需检索，前端不得把文件内容塞进 message。
+ */
 export async function startJob(kind: JobKind, payload: Record<string, unknown>): Promise<string> {
   const r = await jsonOrThrow(await fetch(`${API_BASE}/api/jobs`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -160,6 +211,11 @@ export async function startJob(kind: JobKind, payload: Record<string, unknown>):
 
 export async function cancelJob(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/jobs/${id}/cancel`, { method: 'POST' }));
+}
+
+/** 任务快照：步骤列表 + 进度 + 产物，用于刷新页面后恢复进度（SSE 的兜底） */
+export async function fetchJobStatus(id: string): Promise<JobStatusInfo> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/jobs/${id}/status`, { cache: 'no-store' }));
 }
 
 export async function fetchJobs(status?: JobStatus, kind?: JobKind, limit?: number): Promise<{ id: string; kind: JobKind; status: JobStatus }[]> {
@@ -185,7 +241,8 @@ export async function deleteFile(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/files/${id}`, { method: 'DELETE' }));
 }
 
-export async function extractFile(id: string): Promise<{ text: string; chars: number; name: string }> {
+/** 重新索引并返回文件元信息（不含正文） */
+export async function extractFile(id: string): Promise<FileMeta> {
   return jsonOrThrow(await fetch(`${API_BASE}/api/files/${id}/extract`, { method: 'POST' }));
 }
 

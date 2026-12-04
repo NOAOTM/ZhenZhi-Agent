@@ -33,6 +33,20 @@ _MODE_TEXT = {
     "broad": "广度研究模式：并行探索多个方向和证据分支，给出多角度对比。",
 }
 
+DIAGRAM_POLICY = (
+    "按需自动配图：当回答涉及流程梳理、系统/方法架构、机制因果链、多方案对比，"
+    "或数学推导不少于 2 步时，必须在相应小节内主动插入图示——优先 ```mermaid "
+    "（flowchart TD / sequenceDiagram），排版受限时改用 ASCII 框图，LaTeX 语境可用 ```tikz。"
+    "图节点不超过 12 个、标签不超过 12 字，只能使用正文已出现的名词，不得为凑图编造数据。"
+    "纯代码输出、纯数值结果、一句话可答的问题不要配图。"
+)
+
+_ATTACH_POLICY = (
+    "附件规则：用户上传的文档由系统按问题检索后以摘录形式提供，你看到的是节选而非全文。"
+    "回答中不要逐段复述原文，只引用必要的句子并标注所属段落；"
+    "摘录之外的信息缺口要明说「文档节选中未出现」。"
+)
+
 
 def build_system_prompt(module: str, user_id: str) -> str:
     prefs = db.get_prefs(user_id)
@@ -43,6 +57,9 @@ def build_system_prompt(module: str, user_id: str) -> str:
         f"参考文献引用格式：{_CITE_TEXT.get(prefs['citation'], 'Nature')}。",
         _MODE_TEXT.get(prefs["research_mode"], _MODE_TEXT["deep"]),
     ]
+    if module not in ("polish", "translate"):
+        parts.append(DIAGRAM_POLICY)
+        parts.append(_ATTACH_POLICY)
     if not prefs.get("allow_web", True):
         parts.append("当前不允许联网检索：只基于已有知识与用户提供的材料回答，并明确说明未联网核验。")
     return "\n".join(parts)

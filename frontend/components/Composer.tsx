@@ -2,7 +2,7 @@
 
 import React, { useRef, useState } from 'react';
 import { ModuleConfig, RecCard } from '@/lib/modules';
-import { API_BASE, FileMeta, extractFile, uploadFile } from '@/lib/api';
+import { FileMeta, uploadFile } from '@/lib/api';
 import { Icon, TextIcon } from './Icons';
 import ReasoningDropdown from './ReasoningDropdown';
 import Pop from './Pop';
@@ -22,6 +22,9 @@ interface Props {
   onRecRefresh: () => void;
   onRecClose: () => void;
   onNotice: (msg: string) => void;
+  /** 已上传的附件元信息（正文不进前端消息，发送时由上层取 file_ids） */
+  attached: FileMeta[];
+  onAttachedChange: (files: FileMeta[]) => void;
   compact?: boolean;
 }
 
@@ -31,9 +34,23 @@ const MODEL_OPTS: { id: 'auto' | 'fast' | 'big'; label: string; desc: string }[]
   { id: 'big', label: '深度模型', desc: 'deepseek-r1:7b · 慢，适合复杂推理' },
 ];
 
+const MAX_ATTACH = 5;
+
+function fmtSize(n: number): string {
+  return n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${(n / 1024).toFixed(1)} KB`;
+}
+
+function chipMeta(f: FileMeta): string {
+  const parts = [fmtSize(f.size)];
+  if (f.pages) parts.push(`共 ${f.pages} 页`);
+  else if (f.chunks) parts.push(`${f.chunks} 块`);
+  return parts.join(' · ');
+}
+
 export default function Composer({
   config, input, setInput, level, setLevel, onSend, streaming,
-  recs, onRecClick, onRecRefresh, onRecClose, onNotice, compact,
+  recs, onRecClick, onRecRefresh, onRecClose, onNotice,
+  attached, onAttachedChange, compact,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const { modelOverride, setModelOverride } = useApp();
@@ -49,50 +66,32 @@ export default function Composer({
     }
   };
 
-  const appendText = (name: string, text: string) => {
-    const capped = text.length > 12000 ? `${text.slice(0, 12000)}\n……（内容过长，已截断至 12000 字）` : text;
-    setInput(input ? `${input}\n\n【${name}】\n${capped}` : `【${name}】\n${capped}`);
+  const addAttached = (meta: FileMeta) => {
+    if (attached.some(a => a.id === meta.id)) { onNotice('该文件已在附件中。'); return; }
+    if (attached.length >= MAX_ATTACH) { onNotice(`最多附加 ${MAX_ATTACH} 个文件。`); return; }
+    onAttachedChange([...attached, meta]);
   };
 
-  const attachMeta = async (f: FileMeta) => {
-    setAttaching(true);
-    try {
-      if (/\.(txt|md|csv|json|tex)$/i.test(f.name)) {
-        const r = await fetch(`${API_BASE}/api/files/${f.id}/download`);
-        if (!r.ok) throw new Error(`下载失败 (${r.status})`);
-        appendText(f.name, await r.text());
-      } else if (/\.pdf$/i.test(f.name)) {
-        const ex = await extractFile(f.id);
-        appendText(f.name, ex.text);
-        onNotice(`已解析 ${f.name}（${ex.chars} 字）并附加到输入框。`);
-      } else {
-        onNotice('图片文件请前往「我的PS」编辑，或「数据图表」使用 CSV；对话附件支持文本与 PDF。');
-      }
-    } catch (e: any) {
-      onNotice(e?.message || '附件解析失败');
-    } finally {
-      setAttaching(false);
-    }
-  };
-
+  // 附件只上传登记，正文绝不写入输入框（后端按需检索）
   const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (/\.(txt|md|csv|json|tex)$/i.test(file.name)) {
-      appendText(file.name, await file.text());
-      return;
-    }
+    if (attached.length >= MAX_ATTACH) { onNotice(`最多附加 ${MAX_ATTACH} 个文件。`); return; }
     setAttaching(true);
     try {
       const meta = await uploadFile(file);
-      await attachMeta(meta);
+      addAttached(meta);
     } catch (err: any) {
       onNotice(err?.message || '上传失败');
     } finally {
       setAttaching(false);
     }
   };
+
+  const removeAttached = (id: string) => onAttachedChange(attached.filter(a => a.id !== id));
+
+  const lastNotice = attached.length ? attached[attached.length - 1].notice : null;
 
   const moduleChipIcon = config.key === 'polish'
     ? <TextIcon text="Aa" />
@@ -111,17 +110,35 @@ export default function Composer({
           onKeyDown={onKeyDown}
           rows={compact ? 2 : 4}
         />
+        {attached.length > 0 && (
+          <div className="attach-area">
+            <div className="attach-chips">
+              {attached.map(f => (
+                <span key={f.id} className={`attach-chip ${f.index_status === 'error' ? 'is-error' : ''}`}>
+                  <Icon name="clip" size={12} />
+                  <span className="attach-chip-name" title={f.name}>{f.name}</span>
+                  <span className="attach-chip-meta">{chipMeta(f)}</span>
+                  <button className="attach-chip-x" type="button" aria-label={`移除 ${f.name}`}
+                          onClick={() => removeAttached(f.id)}>
+                    <Icon name="close" size={12} />
+                  </button>
+                </span>
+              ))}
+            </div>
+            {lastNotice && <div className="attach-notice">{lastNotice}</div>}
+          </div>
+        )}
         <div className="composer-toolbar">
-          <button className="tool-btn" type="button" title="附加文本 / PDF 文件" disabled={attaching}
+          <button className="tool-btn" type="button" title="上传文本 / PDF 文件作为附件" disabled={attaching}
                   onClick={() => fileRef.current?.click()}>
             <Icon name="clip" size={16} />
           </button>
           <input ref={fileRef} type="file" accept=".txt,.md,.csv,.json,.tex,.pdf" hidden onChange={onFile} />
-          <button className="tool-btn" type="button" title="从文献库选择文件" disabled={attaching}
+          <button className="tool-btn" type="button" title="从文献库选择文件作为附件" disabled={attaching}
                   onClick={() => setPickerOpen(true)}>
             <Icon name="folder" size={16} />
           </button>
-          {attaching && <span className="attach-hint">解析附件中……</span>}
+          {attaching && <span className="attach-hint">上传附件中……</span>}
           <span className="chip module-chip">{moduleChipIcon} {config.key === 'figure' ? 'Nature Figure' : config.key === 'polish' ? 'Nature Polishing' : config.navLabel}</span>
           <div className="pop-anchor" ref={modelRef}>
             <button className="chip" type="button" onClick={() => setModelOpen(o => !o)}>
@@ -177,7 +194,7 @@ export default function Composer({
           </div>
         )}
       </div>
-      {pickerOpen && <LibraryPicker onPick={f => void attachMeta(f)} onClose={() => setPickerOpen(false)} />}
+      {pickerOpen && <LibraryPicker onPick={addAttached} onClose={() => setPickerOpen(false)} />}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import { FileMeta, JobKind, artifactUrl, listFiles, uploadFile } from '@/lib/api
 import { useJobs } from '../Jobs';
 import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
+import TaskProgressPanel from '../TaskProgressPanel';
 import { Icon } from '../Icons';
 
 type SkillKind = 'lit-guide' | 'knowledge-front' | 'food' | 'inspiration';
@@ -50,6 +51,7 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (cfg.mode !== 'doc') return;
@@ -93,10 +95,12 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
   const onUpload = async (file: File) => {
     setUploading(true);
     setError(null);
+    setUploadNotice(null);
     try {
       const meta = await uploadFile(file);
       setFiles(prev => [meta, ...prev]);
       setFileId(meta.id);
+      if (meta.notice) setUploadNotice(meta.notice);
     } catch (e: any) {
       setError(e?.message || '上传失败');
     } finally {
@@ -129,7 +133,11 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
                 >
                   <Icon name="doc" size={15} />
                   <span className="picker-name">{f.name}</span>
-                  <span className="picker-meta">{(f.size / 1024).toFixed(1)} KB</span>
+                  <span className="picker-meta">
+                    {(f.size / 1024).toFixed(1)} KB
+                    {f.pages ? ` · 共 ${f.pages} 页` : ''}
+                    {f.chunks ? ` · ${f.chunks} 块` : ''}
+                  </span>
                   {fileId === f.id && <Icon name="check" size={14} />}
                 </button>
               ))}
@@ -144,6 +152,7 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
                 onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }}
               />
             </label>
+            {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
             <div className="skill-field-label">或粘贴全文{fileId ? '（已选择文件时以文件为准）' : ''}</div>
             <textarea
               className="skill-textarea"
@@ -199,6 +208,13 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
             )}
           </div>
           {running && <div className="chat-notice">任务在后台运行，切换板块不会中断；可在右上角任务中心查看。</div>}
+          {(running || job.steps.length > 0) && (
+            <TaskProgressPanel
+              job={job}
+              onCancel={running ? () => void cancel(job.id) : undefined}
+              artifactNames={job.artifacts.map(a => ({ name: a.name, url: a.url }))}
+            />
+          )}
           {job.error && <div className="chat-error">{job.error}</div>}
           {job.reasoning && (
             <details className="reasoning-box">

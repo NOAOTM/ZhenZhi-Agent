@@ -773,3 +773,72 @@ button.workspace-card { font: inherit; color: inherit; text-align: left; width: 
   .sched-grid { grid-template-columns: repeat(2, 1fr); }
   .job-row { flex-wrap: wrap; }
 }
+/* ===== Task progress panel (TaskProgressPanel) ===== */
+.tp-panel {
+  background: var(--color-surface); border: 1px solid var(--color-border);
+  border-radius: var(--radius-md); box-shadow: var(--shadow-card);
+  overflow: hidden; margin-bottom: var(--space-2);
+}
+.tp-summary {
+  display: flex; align-items: center; gap: var(--space-2); width: 100%;
+  padding: var(--space-2) var(--space-4);
+  border: none; background: none; text-align: left;
+  font-size: var(--fs-sm); color: var(--color-text);
+}
+.tp-summary:hover { background: var(--color-surface-soft); }
+.tp-dot {
+  flex-shrink: 0; width: 8px; height: 8px; border-radius: var(--radius-pill);
+  background: var(--color-text-faint);
+}
+.tp-dot.tp-running { background: var(--color-settings); animation: tp-pulse 1.4s ease-in-out infinite; }
+.tp-dot.tp-done { background: var(--color-primary); }
+.tp-dot.tp-error { background: var(--color-danger); }
+.tp-dot.tp-cancelled { background: var(--color-text-faint); }
+@keyframes tp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+.tp-kind { flex-shrink: 0; font-weight: var(--fw-semibold); }
+.tp-brief { flex: 1; min-width: 0; color: var(--color-text-secondary); display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }
+.tp-brief .tp-links { display: inline-flex; gap: var(--space-2); flex-wrap: wrap; }
+.tp-brief .tp-links a { color: var(--color-primary); text-decoration: underline; text-underline-offset: 3px; }
+.tp-caret { flex-shrink: 0; color: var(--color-text-faint); display: flex; transform: rotate(180deg); transition: all .3s ease; }
+.tp-caret.chev-open { transform: rotate(0deg); }
+.tp-body-wrap { max-height: 0; opacity: 0; overflow: hidden; transition: all .3s ease; }
+.tp-panel.tp-open .tp-body-wrap { max-height: 480px; opacity: 1; overflow-y: auto; }
+.tp-body { padding: 0 var(--space-4) var(--space-3); display: flex; flex-direction: column; gap: var(--space-1); }
+.tp-bar {
+  height: 4px; border-radius: var(--radius-pill); background: var(--color-surface-soft);
+  border: 1px solid var(--color-border); overflow: hidden; margin: var(--space-1) 0 var(--space-2);
+}
+.tp-bar i { display: block; height: 100%; background: var(--color-primary); border-radius: var(--radius-pill); transition: width .4s ease; }
+.tp-empty { font-size: var(--fs-xs); color: var(--color-text-faint); }
+.tp-step { display: flex; align-items: baseline; gap: var(--space-2); font-size: var(--fs-sm); }
+.tp-step-icon { flex-shrink: 0; }
+.tp-step-name { color: var(--color-text); }
+.tp-step.pending .tp-step-name { color: var(--color-text-faint); }
+.tp-step-msg { flex: 1; min-width: 0; font-size: var(--fs-xs); color: var(--color-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tp-step-meta { flex-shrink: 0; font-size: var(--fs-xs); color: var(--color-text-faint); font-variant-numeric: tabular-nums; }
+.tp-step-error .tp-step-name, .tp-step-error .tp-step-msg { color: var(--color-danger); }
+.tp-cancel { align-self: flex-start; margin-top: var(--space-1); }
+
+/* ===== Composer attachment chips ===== */
+.attach-area {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  padding: var(--space-2) var(--space-4) 0;
+}
+.attach-chips { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.attach-chip {
+  display: inline-flex; align-items: center; gap: var(--space-1);
+  border: 1px solid var(--color-border); border-radius: var(--radius-pill);
+  background: var(--color-surface-soft); color: var(--color-text);
+  padding: 2px var(--space-1) 2px var(--space-3); font-size: var(--fs-xs);
+  max-width: 100%;
+}
+.attach-chip svg { color: var(--color-text-secondary); flex-shrink: 0; }
+.attach-chip.is-error { border-color: var(--color-danger); background: var(--color-danger-soft); }
+.attach-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.attach-chip-meta { color: var(--color-text-faint); flex-shrink: 0; }
+.attach-chip-x {
+  border: none; background: none; padding: 2px; border-radius: var(--radius-pill);
+  color: var(--color-text-faint); display: flex;
+}
+.attach-chip-x:hover { color: var(--color-danger); background: var(--color-danger-soft); }
+.attach-notice { font-size: var(--fs-xs); color: var(--color-text-secondary); word-break: break-all; }

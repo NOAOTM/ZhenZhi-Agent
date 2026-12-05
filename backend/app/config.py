@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     request_timeout: int = 180
     max_retries: int = 2
     prompt_token_budget: int = 3000
+    # 单文件上传上限（GB）。要求文档写的是 5MB，实测文献 PDF 动辄几百 MB，故做成可配置。
+    max_upload_gb: float = 5.0
+    # 任务硬超时：超过则自动终止并给出可重试的错误，避免前端一直停在「进行中」
+    job_timeout_seconds: int = 900
 
     frontend_port: int = 3100
     backend_port: int = 8100

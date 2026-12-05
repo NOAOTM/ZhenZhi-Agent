@@ -6,13 +6,14 @@ import { Icon } from './Icons';
 
 function ReasoningBox({ text, live }: { text: string; live: boolean }) {
   const [open, setOpen] = useState(false);
-  useEffect(() => { setOpen(live); }, [live]);
+  // 实时思考由右下角悬浮窗承载，这里的折叠框不再自动展开，只在用户点开时展示
+  useEffect(() => { if (!live) setOpen(false); }, [live]);
   if (!text) return null;
   return (
     <details className="reasoning-box" open={open} onToggle={e => setOpen((e.target as HTMLDetailsElement).open)}>
       <summary>
         <Icon name="sparkle" size={12} />
-        {live ? '思考中……（点击折叠/展开）' : '思考过程（点击展开）'}
+        {live ? '思考中……（点击展开，或看右下角思考浮窗）' : '思考过程（点击展开）'}
       </summary>
       <div className="reasoning-content">{text}</div>
     </details>

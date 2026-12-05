@@ -139,6 +139,8 @@ class StepTracker:
         self.t0 = time.monotonic()
         self.tc = 0.0
         self.costs: dict[str, float] = {}
+        # 历史平均耗时（指数平滑，样本≥3 才采信），优先于写死的 GUESS
+        self.hist = db.step_stats()
         self.last_beat = 0.0
         for sid, name in self.plan:
             emit(jid, self._step(sid, "pending"))
@@ -152,7 +154,7 @@ class StepTracker:
                 "message": message}
 
     def _estimate(self, sid: str) -> float:
-        return self.costs.get(sid) or self.GUESS.get(sid, 3.0)
+        return self.costs.get(sid) or self.hist.get(sid) or self.GUESS.get(sid, 3.0)
 
     def _snapshot(self, terminal: bool = False) -> dict:
         finished = sum(1 for st in self.state.values() if st in ("done", "skipped", "error"))
@@ -191,6 +193,12 @@ class StepTracker:
         self.state[sid] = "done"
         if self.cur == sid:
             self.cur = None
+        if cost > 0:
+            try:
+                db.record_step_cost(sid, cost)
+                self.hist[sid] = (self.hist.get(sid) or cost) * 0.7 + cost * 0.3
+            except Exception:
+                logger.debug("步骤耗时写入失败: %s", sid)
         emit(self.jid, self._step(sid, "done", cost, message))
         self._push()
 
@@ -541,12 +549,27 @@ RUNNERS = {
 }
 
 _tasks: set[asyncio.Task] = set()
+_job_timeout = 900.0
+
+
+def configure(*, job_timeout_seconds: int) -> None:
+    global _job_timeout
+    if job_timeout_seconds > 0:
+        _job_timeout = float(job_timeout_seconds)
 
 
 async def _run(jid: str, kind: str, payload: dict, service) -> None:
     try:
-        await RUNNERS[kind](jid, payload, service)
+        await asyncio.wait_for(RUNNERS[kind](jid, payload, service), timeout=_job_timeout)
         db.set_job_status(jid, "cancelled" if db.cancel_requested(jid) else "done")
+    except asyncio.TimeoutError:
+        span = (f"{_job_timeout:g} 秒" if _job_timeout < 60
+                else f"{max(1, int(round(_job_timeout / 60)))} 分钟")
+        logger.warning("任务 %s 超过 %s 秒未完成，已自动终止", jid, int(_job_timeout))
+        emit(jid, {"type": "error",
+                   "message": f"任务超过 {span}仍未完成，已自动终止（模型可能在排队或响应过慢）。"
+                              f"建议把模型策略改为「轻量模型」或降低推理档位后重试。"})
+        db.set_job_status(jid, "error")
     except (ValueError, LLMError) as exc:
         if db.cancel_requested(jid):
             emit(jid, {"type": "cancelled"})

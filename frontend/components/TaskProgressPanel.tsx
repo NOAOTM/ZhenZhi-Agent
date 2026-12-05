@@ -28,11 +28,12 @@ function fmtSec(n: number): string {
 
 /**
  * 任务步骤进度面板：默认折叠为一行摘要，点击展开查看每一步。
- * 任务从 running 变为 done 时自动折叠。
+ * 任务从 running 变为 done 时自动折叠；变为 error 时自动展开并给出重试。
  */
-export default function TaskProgressPanel({ job, onCancel, artifactNames }: {
+export default function TaskProgressPanel({ job, onCancel, onRetry, artifactNames }: {
   job: JobRuntime;
   onCancel?: () => void;
+  onRetry?: () => void;
   artifactNames?: { name: string; url: string }[];
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -46,9 +47,10 @@ export default function TaskProgressPanel({ job, onCancel, artifactNames }: {
     return () => clearInterval(t);
   }, [job.status]);
 
-  // running -> done 时自动折叠（仅在展开状态下折叠一次）
+  // running -> done 时自动折叠（仅在展开状态下折叠一次）；失败时强制展开，红色 + 重试
   useEffect(() => {
     if (prevStatus.current === 'running' && job.status === 'done' && expanded) setExpanded(false);
+    if (job.status === 'error') setExpanded(true);
     prevStatus.current = job.status;
   }, [job.status, expanded]);
 
@@ -84,7 +86,14 @@ export default function TaskProgressPanel({ job, onCancel, artifactNames }: {
       </>
     );
   } else if (job.status === 'error') {
-    summary = <span className="tp-line">❌ 任务失败{job.error ? `：${job.error}` : ''}</span>;
+    summary = (
+      <span className="tp-line is-error">
+        ❌ 任务失败{job.error ? `：${job.error}` : ''}
+        {onRetry && (
+          <button className="btn-secondary tp-retry" type="button" onClick={onRetry}>重试</button>
+        )}
+      </span>
+    );
   } else if (job.status === 'cancelled') {
     summary = <span className="tp-line">⏹ 任务已取消</span>;
   } else {

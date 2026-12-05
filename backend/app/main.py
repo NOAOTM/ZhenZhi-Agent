@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import db, storage
 from .config import load_settings
@@ -29,6 +30,8 @@ settings = load_settings()
 async def lifespan(app: FastAPI):
     db.init_db(settings.sqlite_path)
     storage.init(Path(settings.sqlite_path).parent)
+    storage.configure(max_upload_bytes=int(settings.max_upload_gb * 1024 ** 3))
+    jobs.configure(job_timeout_seconds=settings.job_timeout_seconds)
     admin_id = db.ensure_admin(settings.admin_username, hash_password(settings.admin_password))
     logger.info("管理员账号就绪: %s", settings.admin_username)
     orphans = db.list_jobs("running", None, 1000)
@@ -49,6 +52,22 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="科研助手 API", lifespan=lifespan)
 
+
+class GZipExceptSSE:
+    """压缩 JSON 响应，但事件流必须绕过：gzip 会攒块，首字延迟就废了。"""
+
+    def __init__(self, app, minimum_size: int = 1024) -> None:
+        self.plain_app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send) -> None:
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if path.startswith("/api/jobs/") and path.endswith("/events"):
+            await self.plain_app(scope, receive, send)
+        else:
+            await self.gzip_app(scope, receive, send)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
@@ -56,6 +75,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type"],
 )
+app.add_middleware(GZipExceptSSE, minimum_size=1024)
 
 _hits: dict[str, deque] = defaultdict(deque)
 _llm_hits: dict[str, deque] = defaultdict(deque)
@@ -102,7 +122,9 @@ async def health():
         "status": "ok" if ok else "degraded",
         "llm": llm_health["llm"],
         "db": {"ok": db_ok},
-        "config": {"llm_mode": settings.llm_mode, "db_mode": settings.db_mode},
+        "config": {"llm_mode": settings.llm_mode, "db_mode": settings.db_mode,
+                   "max_upload_mb": round(settings.max_upload_gb * 1024),
+                   "job_timeout_seconds": settings.job_timeout_seconds},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)
 

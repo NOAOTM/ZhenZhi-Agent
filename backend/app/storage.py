@@ -24,6 +24,13 @@ class TooLarge(Exception):
     pass
 
 
+def configure(*, max_upload_bytes: int) -> None:
+    """由 lifespan 按 .env 覆盖上传上限，非法值保持默认。"""
+    global MAX_UPLOAD
+    if max_upload_bytes > 0:
+        MAX_UPLOAD = int(max_upload_bytes)
+
+
 def init(root: str | Path) -> None:
     global _root
     _root = Path(root)

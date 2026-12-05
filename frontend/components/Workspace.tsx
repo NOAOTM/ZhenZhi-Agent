@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { ChatMessage, FileMeta, fetchConversation } from '@/lib/api';
+import { ApiError, ChatMessage, FileMeta, fetchConversation, sanitizeFileMessage } from '@/lib/api';
 import { ModuleConfig } from '@/lib/modules';
 import ChatView from './ChatView';
 import Composer from './Composer';
@@ -122,11 +122,12 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
   }, [pendingJob, pending, showNotice, bumpConv]);
 
   const send = useCallback(async () => {
-    const text = input.trim();
-    if (!text || pendingJob?.status === 'running') return;
+    const raw = input.trim();
+    if (!raw || pendingJob?.status === 'running') return;
     setInput('');
     setError(null);
     const fileIds = attached.map(f => f.id);
+    const text = sanitizeFileMessage(raw, fileIds);
     try {
       const id = await start('chat', {
         module: config.key,
@@ -140,7 +141,8 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
       setFinishedJobId(null);
       setPending({ jobId: id, userText: text, fileIds });
     } catch (e: any) {
-      setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
+      setError(e instanceof ApiError ? `${e.message}（${e.hint}）`
+        : '无法提交任务：请确认后端已启动（本机 scripts\\start.bat，服务器 docker compose up -d）。');
     }
   }, [input, pendingJob, attached, config.key, convId, level, modelOverride, start]);
 
@@ -159,7 +161,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
       });
       setPending({ jobId: id, userText: text, fileIds: pending.fileIds });
     } catch (e: any) {
-      setError(e?.message || '重试失败');
+      setError(e instanceof ApiError ? `重试失败：${e.message}（${e.hint}）` : '重试失败：后端不可达');
     }
   }, [pending, config.key, convId, level, modelOverride, start]);
 
@@ -248,6 +250,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
               <TaskProgressPanel
                 job={panelJob}
                 onCancel={pending ? () => void cancel(pending.jobId) : undefined}
+                onRetry={pending ? () => void retry() : undefined}
                 artifactNames={panelJob.artifacts.map(a => ({ name: a.name, url: a.url }))}
               />
             </div>

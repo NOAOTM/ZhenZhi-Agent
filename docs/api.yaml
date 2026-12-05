@@ -11,8 +11,25 @@ paths:
     get:
       summary: 深度健康检查（配置+LLM+DB）
       responses:
-        "200": { description: status=ok }
-        "503": { description: status=degraded, llm.ok=false }
+        "200":
+          description: status=ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok, degraded] }
+                  llm: { type: object }
+                  db: { type: object, properties: { ok: { type: boolean } } }
+                  config:
+                    type: object
+                    description: 前端据此做上传前校验与话术，不含任何密钥
+                    properties:
+                      llm_mode: { type: string }
+                      db_mode: { type: string }
+                      max_upload_mb: { type: integer, description: 单个附件上限（MB），来自 MAX_UPLOAD_GB }
+                      job_timeout_seconds: { type: integer, description: 任务硬超时（秒），来自 JOB_TIMEOUT_SECONDS }
+        "503": { description: status=degraded, llm.ok=false, 响应体同上 }
   /api/chat:
     post:
       summary: 聊天（SSE 流式）
@@ -134,6 +151,11 @@ paths:
             {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
              stepIndex, stepTotal, elapsed, message}
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}
+            etaSeconds 取值优先级：本次任务该步骤的实测耗时 > step_stats 表的指数平滑均值（样本≥3 才采信）
+            > 代码内置估算表。步骤完成时把真实耗时写回 step_stats。
+            任务总耗时超过 JOB_TIMEOUT_SECONDS 时后端主动终止，推 error 事件并落库 status=error，
+            消息含「已自动终止」与降档建议，前端不会出现永远「进行中」的任务。
+            本端点不做 gzip 压缩（压缩会攒块、推高首字延迟）。
   /api/jobs/{id}/status:
     get:
       summary: 折叠后的任务快照（前端本地无 job 时用于恢复进度面板）

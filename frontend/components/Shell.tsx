@@ -9,6 +9,7 @@ import Header from './Header';
 import { Icon } from './Icons';
 import { JobsProvider } from './Jobs';
 import { HelpPanel } from './Modals';
+import ThinkingWindow from './ThinkingWindow';
 import AuthScreen from './AuthScreen';
 
 interface AppCtx {
@@ -113,17 +114,21 @@ export default function Shell({ children }: { children: React.ReactNode }) {
             <Header onToggleSidebar={() => setSidebarOpen(o => !o)} />
             {degraded && (
               <div className="degraded-banner">
-                模型服务降级：{reason || '本地模型暂不可用'}。请求会如实报错，请检查 Ollama 是否运行。
+                模型服务降级：{reason || '模型暂不可用'}。请求会如实报错、不会编造答案。
+                请核对 .env 的 LLM_MODE 与对应服务（Ollama / 兼容 API 密钥）是否可用。
               </div>
             )}
             {health === null && (
-              <div className="degraded-banner">正在连接后端服务……若长时间无响应，请运行 scripts\start.bat。</div>
+              <div className="degraded-banner">
+                正在连接后端服务……若长时间无响应，请确认后端已启动（本机 scripts\start.bat，服务器 docker compose up -d）。
+              </div>
             )}
             <div className="content">{children}</div>
           </div>
           <button className="support-fab" type="button" title="帮助与自检" onClick={() => setHelpOpen(true)}>
             <Icon name="headset" size={16} /> 在线客服
           </button>
+          <ThinkingWindow />
           {helpOpen && <HelpPanel onClose={() => setHelpOpen(false)} />}
         </div>
       </JobsProvider>

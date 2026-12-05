@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ModuleConfig, RecCard } from '@/lib/modules';
-import { FileMeta, uploadFile } from '@/lib/api';
+import { ApiError, FileMeta, uploadFile } from '@/lib/api';
 import { Icon, TextIcon } from './Icons';
 import ReasoningDropdown from './ReasoningDropdown';
 import Pop from './Pop';
@@ -24,7 +24,7 @@ interface Props {
   onNotice: (msg: string) => void;
   /** 已上传的附件元信息（正文不进前端消息，发送时由上层取 file_ids） */
   attached: FileMeta[];
-  onAttachedChange: (files: FileMeta[]) => void;
+  onAttachedChange: (updater: FileMeta[] | ((prev: FileMeta[]) => FileMeta[])) => void;
   compact?: boolean;
 }
 
@@ -35,6 +35,20 @@ const MODEL_OPTS: { id: 'auto' | 'fast' | 'big'; label: string; desc: string }[]
 ];
 
 const MAX_ATTACH = 5;
+/** 一次点 10 个文件也要能并行推进，但不如全部并发：索引在服务端是 CPU 活 */
+const CONCURRENCY = 2;
+const ACCEPT = '.txt,.md,.csv,.json,.tex,.pdf,.docx';
+
+interface UpTask {
+  key: string;
+  file: File;
+  name: string;
+  size: number;
+  sent: number;
+  status: 'queued' | 'uploading' | 'failed';
+  error?: string;
+  hint?: string;
+}
 
 function fmtSize(n: number): string {
   return n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${(n / 1024).toFixed(1)} KB`;
@@ -42,8 +56,9 @@ function fmtSize(n: number): string {
 
 function chipMeta(f: FileMeta): string {
   const parts = [fmtSize(f.size)];
-  if (f.pages) parts.push(`共 ${f.pages} 页`);
-  else if (f.chunks) parts.push(`${f.chunks} 块`);
+  if (f.ext === 'pdf' && f.pages) parts.push(`共 ${f.pages} 页`);
+  else if (f.chunks) parts.push(`共 ${f.chunks} 段`);
+  else if (f.pages) parts.push(`共 ${f.pages} 页`);
   return parts.join(' · ');
 }
 
@@ -53,11 +68,23 @@ export default function Composer({
   attached, onAttachedChange, compact,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
-  const { modelOverride, setModelOverride } = useApp();
+  const { modelOverride, setModelOverride, health } = useApp();
   const [modelOpen, setModelOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [attaching, setAttaching] = useState(false);
+  const [uploads, setUploads] = useState<UpTask[]>([]);
+  const [chipsOpen, setChipsOpen] = useState(true);
+  const [dragging, setDragging] = useState(false);
+  const [, setTick] = useState(0);
   const modelRef = useRef<HTMLDivElement>(null);
+
+  const attachedRef = useRef(attached);
+  attachedRef.current = attached;
+  const controllers = useRef(new Map<string, AbortController>());
+  const started = useRef(new Set<string>());
+  const inFlight = useRef(0);
+
+  const maxBytes = (health?.config?.max_upload_mb ?? 5 * 1024) * 1024 * 1024;
+  const busy = uploads.length > 0;
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -66,32 +93,117 @@ export default function Composer({
     }
   };
 
-  const addAttached = (meta: FileMeta) => {
-    if (attached.some(a => a.id === meta.id)) { onNotice('该文件已在附件中。'); return; }
-    if (attached.length >= MAX_ATTACH) { onNotice(`最多附加 ${MAX_ATTACH} 个文件。`); return; }
-    onAttachedChange([...attached, meta]);
+  const addAttached = useCallback((meta: FileMeta) => {
+    const cur = attachedRef.current;
+    if (cur.some(a => a.id === meta.id)) { onNotice('该文件已在附件中。'); return; }
+    if (cur.length >= MAX_ATTACH) { onNotice(`最多附加 ${MAX_ATTACH} 个文件，请先移除部分附件。`); return; }
+    // 函数式更新：连点多个「移除」或并发上传完成时不会互相覆盖
+    onAttachedChange(prev => (prev.some(a => a.id === meta.id) || prev.length >= MAX_ATTACH
+      ? prev : [...prev, meta]));
+  }, [onAttachedChange, onNotice]);
+
+  const removeAttached = (id: string) => onAttachedChange(prev => prev.filter(a => a.id !== id));
+
+  const patch = (key: string, fn: (u: UpTask) => UpTask) =>
+    setUploads(prev => prev.map(u => (u.key === key ? fn(u) : u)));
+
+  const drop = (key: string) => {
+    setUploads(prev => prev.filter(u => u.key !== key));
+    started.current.delete(key);
   };
 
-  // 附件只上传登记，正文绝不写入输入框（后端按需检索）
-  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (attached.length >= MAX_ATTACH) { onNotice(`最多附加 ${MAX_ATTACH} 个文件。`); return; }
-    setAttaching(true);
-    try {
-      const meta = await uploadFile(file);
-      addAttached(meta);
-    } catch (err: any) {
-      onNotice(err?.message || '上传失败');
-    } finally {
-      setAttaching(false);
+  const enqueue = (files: File[]) => {
+    const room = MAX_ATTACH - attachedRef.current.length - uploads.length;
+    if (room <= 0) { onNotice(`最多附加 ${MAX_ATTACH} 个文件，请先移除部分附件。`); return; }
+    if (files.length > room) {
+      onNotice(`附件上限 ${MAX_ATTACH} 个，本次只添加前 ${room} 个，已忽略 ${files.length - room} 个。`);
     }
+    const picked: UpTask[] = [];
+    let skipped = 0;
+    for (const file of files.slice(0, room)) {
+      const ext = `.${(file.name.split('.').pop() || '').toLowerCase()}`;
+      if (!ACCEPT.split(',').includes(ext)) { skipped += 1; continue; }
+      if (file.size > maxBytes) {
+        onNotice(`「${file.name}」${fmtSize(file.size)} 超过上限 ${fmtSize(maxBytes)}，已跳过。`);
+        skipped += 1;
+        continue;
+      }
+      if (attachedRef.current.some(a => a.name === file.name && a.size === file.size)) { skipped += 1; continue; }
+      picked.push({
+        key: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        file, name: file.name, size: file.size, sent: 0, status: 'queued',
+      });
+    }
+    if (!picked.length) {
+      onNotice(skipped ? '没有可上传的新文件（类型不支持、超限或已添加）。' : '没有选择文件。');
+      return;
+    }
+    if (skipped) onNotice(`已跳过 ${skipped} 个文件（类型不支持、超过 ${fmtSize(maxBytes)} 或已在附件中）。`);
+    setUploads(prev => [...prev, ...picked]);
   };
 
-  const removeAttached = (id: string) => onAttachedChange(attached.filter(a => a.id !== id));
+  const onFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const list = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (list.length) enqueue(list);
+  };
+
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    const list = Array.from(e.dataTransfer?.files || []);
+    if (list.length) enqueue(list);
+  };
+
+  // 队列泵：每有空位就启动下一个排队文件；某个结束后 setTick 再驱动下一轮
+  useEffect(() => {
+    if (inFlight.current >= CONCURRENCY) return;
+    const next = uploads.find(u => u.status === 'queued' && !started.current.has(u.key));
+    if (!next) return;
+    started.current.add(next.key);
+    const ac = new AbortController();
+    controllers.current.set(next.key, ac);
+    inFlight.current += 1;
+    patch(next.key, u => ({ ...u, status: 'uploading', sent: 0, error: undefined, hint: undefined }));
+    uploadFile(next.file, {
+      signal: ac.signal,
+      onProgress: (sent, total) => patch(next.key, u => ({ ...u, sent, size: total || u.size })),
+    }).then(meta => {
+      addAttached(meta);
+      drop(next.key);
+    }).catch(err => {
+      if (err instanceof ApiError && err.kind === 'canceled') {
+        started.current.delete(next.key);
+        setUploads(prev => prev.filter(u => u.key !== next.key));
+        return;
+      }
+      patch(next.key, u => ({
+        ...u, status: 'failed',
+        error: (err as Error)?.message || '上传失败',
+        hint: err instanceof ApiError ? err.hint : '',
+      }));
+    }).finally(() => {
+      inFlight.current -= 1;
+      controllers.current.delete(next.key);
+      setTick(t => t + 1);
+    });
+  }, [uploads, addAttached]);
+
+  const cancelUpload = (key: string) => controllers.current.get(key)?.abort();
+
+  const retryUpload = (key: string) => {
+    started.current.delete(key);
+    patch(key, u => ({ ...u, status: 'queued', sent: 0, error: undefined, hint: undefined }));
+    setTick(t => t + 1);
+  };
+
+  useEffect(() => () => {
+    controllers.current.forEach(ac => ac.abort());
+    controllers.current.clear();
+  }, []);
 
   const lastNotice = attached.length ? attached[attached.length - 1].notice : null;
+  const pending = uploads.length;
 
   const moduleChipIcon = config.key === 'polish'
     ? <TextIcon text="Aa" />
@@ -100,8 +212,74 @@ export default function Composer({
 
   return (
     <div className="composer-wrap">
-      <div className="composer-card">
+      <div className={`composer-card ${dragging ? 'is-drag' : ''}`}
+           onDragOver={e => { e.preventDefault(); setDragging(true); }}
+           onDragLeave={() => setDragging(false)}
+           onDrop={onDrop}>
         <div className="composer-accent" />
+        <div className="attach-area">
+          {attached.length > 0 && (
+            <>
+              <div className="attach-head">
+                <button className="attach-toggle" type="button"
+                        onClick={() => setChipsOpen(v => !v)} aria-expanded={chipsOpen}>
+                  <Icon name="chevron" size={12} /> 附件 {attached.length} · 正文不入对话
+                </button>
+                <span className="attach-sum">
+                  {attached.map(f => f.name).join('、')}
+                </span>
+                <button className="attach-clear" type="button" onClick={() => onAttachedChange([])}>
+                  全部移除
+                </button>
+              </div>
+              {chipsOpen && (
+                <div className="attach-chips">
+                  {attached.map(f => (
+                    <span key={f.id} className={`attach-chip ${f.index_status === 'error' ? 'is-error' : ''}`}>
+                      <Icon name="clip" size={12} />
+                      <span className="attach-chip-name" title={f.name}>{f.name}</span>
+                      <span className="attach-chip-meta">{chipMeta(f)}</span>
+                      <button className="attach-chip-x" type="button" aria-label={`移除 ${f.name}`}
+                              onClick={() => removeAttached(f.id)}>
+                        <Icon name="close" size={12} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+          {uploads.map(u => {
+            const pct = u.size ? Math.min(100, Math.round(u.sent / u.size * 100)) : 0;
+            return (
+              <div key={u.key} className={`up-row up-${u.status}`}>
+                <div className="up-line">
+                  <Icon name="clip" size={12} />
+                  <span className="up-name" title={u.name}>{u.name}</span>
+                  <span className="up-size">{fmtSize(u.size)}</span>
+                  <span className="up-bar"><i style={{ width: `${u.status === 'failed' ? 100 : pct}%` }} /></span>
+                  <span className="up-state">
+                    {u.status === 'queued' ? '排队中'
+                      : u.status === 'failed' ? '上传失败' : `已上传 ${pct}%`}
+                  </span>
+                  {u.status === 'uploading' && (
+                    <button className="up-act" type="button" onClick={() => cancelUpload(u.key)}>取消</button>
+                  )}
+                  {u.status === 'failed' && (
+                    <>
+                      <button className="up-act" type="button" onClick={() => retryUpload(u.key)}>重试</button>
+                      <button className="up-act is-quiet" type="button" onClick={() => drop(u.key)}>移除</button>
+                    </>
+                  )}
+                </div>
+                {u.status === 'failed' && (
+                  <div className="up-err">{u.error}{u.hint ? ` ${u.hint}` : ''}</div>
+                )}
+              </div>
+            );
+          })}
+          {lastNotice && <div className="attach-notice">{lastNotice}</div>}
+        </div>
         <textarea
           className="composer-input"
           placeholder={config.placeholder}
@@ -110,35 +288,24 @@ export default function Composer({
           onKeyDown={onKeyDown}
           rows={compact ? 2 : 4}
         />
-        {attached.length > 0 && (
-          <div className="attach-area">
-            <div className="attach-chips">
-              {attached.map(f => (
-                <span key={f.id} className={`attach-chip ${f.index_status === 'error' ? 'is-error' : ''}`}>
-                  <Icon name="clip" size={12} />
-                  <span className="attach-chip-name" title={f.name}>{f.name}</span>
-                  <span className="attach-chip-meta">{chipMeta(f)}</span>
-                  <button className="attach-chip-x" type="button" aria-label={`移除 ${f.name}`}
-                          onClick={() => removeAttached(f.id)}>
-                    <Icon name="close" size={12} />
-                  </button>
-                </span>
-              ))}
-            </div>
-            {lastNotice && <div className="attach-notice">{lastNotice}</div>}
-          </div>
-        )}
+        {dragging && <div className="drop-hint">松开即添加为附件（仅上传，不写入正文）</div>}
         <div className="composer-toolbar">
-          <button className="tool-btn" type="button" title="上传文本 / PDF 文件作为附件" disabled={attaching}
+          <button className="tool-btn" type="button" title="上传文本 / PDF 文件作为附件（可多选）"
                   onClick={() => fileRef.current?.click()}>
             <Icon name="clip" size={16} />
           </button>
-          <input ref={fileRef} type="file" accept=".txt,.md,.csv,.json,.tex,.pdf" hidden onChange={onFile} />
-          <button className="tool-btn" type="button" title="从文献库选择文件作为附件" disabled={attaching}
+          <input ref={fileRef} type="file" accept={ACCEPT} multiple hidden onChange={onFiles} />
+          <button className="tool-btn" type="button" title="从文献库选择文件作为附件"
                   onClick={() => setPickerOpen(true)}>
             <Icon name="folder" size={16} />
           </button>
-          {attaching && <span className="attach-hint">上传附件中……</span>}
+          {pending > 0 && <span className="attach-hint">上传中 {pending} 个……</span>}
+          {attached.length > 0 && (
+            <button className="chip file-chip" type="button" onClick={() => setChipsOpen(v => !v)}
+                    title="点击折叠/展开附件列表">
+              <Icon name="clip" size={14} /> 文件 {attached.length}
+            </button>
+          )}
           <span className="chip module-chip">{moduleChipIcon} {config.key === 'figure' ? 'Nature Figure' : config.key === 'polish' ? 'Nature Polishing' : config.navLabel}</span>
           <div className="pop-anchor" ref={modelRef}>
             <button className="chip" type="button" onClick={() => setModelOpen(o => !o)}>

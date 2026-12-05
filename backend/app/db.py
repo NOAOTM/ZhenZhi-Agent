@@ -57,6 +57,9 @@ def init_db(path: str) -> None:
         CREATE TABLE IF NOT EXISTS user_prefs(
             user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
             PRIMARY KEY(user_id, key));
+        CREATE TABLE IF NOT EXISTS step_stats(
+            step TEXT PRIMARY KEY, avg_seconds REAL NOT NULL,
+            n INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
         """)
         for table in ("conversations", "files", "jobs", "schedule"):
             cols = [r["name"] for r in _conn.execute(f"PRAGMA table_info({table})")]
@@ -497,3 +500,33 @@ def usage_stats(user_id: str) -> dict:
         "jobs_done": jobs_done,
         "files": files_n,
     }
+
+
+# ------------------------------------------------------------------ 步骤耗时统计
+
+def record_step_cost(step: str, seconds: float, alpha: float = 0.3) -> None:
+    """指数平滑记录某步骤的真实耗时，供后续任务估算 ETA。异常样本忽略。"""
+    if not step or not (0.05 <= seconds <= 900.0):
+        return
+    with _lock:
+        row = _conn.execute("SELECT avg_seconds, n FROM step_stats WHERE step=?",
+                            (step,)).fetchone()
+        avg = seconds if row is None else alpha * seconds + (1 - alpha) * row["avg_seconds"]
+        n = (row["n"] if row else 0) + 1
+        _conn.execute(
+            "INSERT INTO step_stats(step, avg_seconds, n, updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(step) DO UPDATE SET avg_seconds=excluded.avg_seconds, "
+            "n=excluded.n, updated_at=excluded.updated_at",
+            (step, round(avg, 3), n, time.time()))
+        _conn.commit()
+
+
+def step_stats() -> dict[str, float]:
+    """返回 {step_id: 平均秒数}；样本少于 3 次时不采信，交给调用方的静态估算。"""
+    try:
+        with _lock:
+            rows = _conn.execute(
+                "SELECT step, avg_seconds FROM step_stats WHERE n>=3").fetchall()
+        return {r["step"]: float(r["avg_seconds"]) for r in rows}
+    except sqlite3.Error:
+        return {}

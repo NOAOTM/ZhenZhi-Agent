@@ -11,14 +11,16 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import db, diagrams, storage
+from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
+from .config import Settings
 from .llm.base import LLMError
 from .routes.prompts import build_system_prompt
 
 logger = logging.getLogger("keyan.jobs")
 router = APIRouter()
 
-KINDS = {"chat", "lit-guide", "chart", "knowledge-front", "food", "inspiration"}
+KINDS = {"chat", "lit-guide", "chart", "knowledge-front", "food", "inspiration", "research"}
 LEVELS = {"instant", "light", "standard", "deep", "research", "ultra"}
 OVERRIDES = {None, "fast", "big"}
 
@@ -91,6 +93,8 @@ STEP_PLANS = {
     "food": [("reason", "模型推理"), ("format", "结构化补全"), ("export", "导出产物")],
     "inspiration": [("reason", "模型推理"), ("audit", "按需配图"), ("export", "导出产物")],
     "chart": [("load", "读取数据"), ("plot", "绘制图表"), ("export", "导出产物")],
+    "research": [("search", "联网检索"), ("retrieve", "文献要点"), ("reason", "深度分析"),
+                 ("diagram", "论证逻辑图"), ("export", "导出 PDF")],
 }
 
 
@@ -111,7 +115,8 @@ def _fence_obj(content: str, key: str):
 
 
 class JobRequest(BaseModel):
-    kind: str = Field(pattern="^(chat|lit-guide|chart|knowledge-front|food|inspiration)$")
+    kind: str = Field(
+        pattern="^(chat|lit-guide|chart|knowledge-front|food|inspiration|research)$")
     payload: dict = Field(default_factory=dict)
 
 
@@ -127,7 +132,8 @@ class StepTracker:
     """把任务拆成有序步骤，向前端推 step / progress 事件（折叠面板的数据源）。"""
 
     GUESS = {"reason": 45.0, "format": 18.0, "audit": 8.0, "retrieve": 2.0,
-             "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0}
+             "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0,
+             "search": 8.0, "diagram": 16.0}
 
     def __init__(self, jid: str, kind: str):
         self.jid = jid
@@ -257,11 +263,13 @@ async def _stream_llm(jid: str, service, task: str, messages: list[dict],
         elif t == "content":
             content_parts.append(ev["delta"])
             emit(jid, ev)
-        elif t in ("notice", "done"):
-            if t == "done":
-                model = ev.get("model", "")
-                status = ev.get("status", "ok")
+        elif t == "notice":
             emit(jid, ev)
+        elif t == "done":
+            # 只记模型与状态，不转发给前端：type=done 是「任务结束」的保留事件，
+            # 过早转发会让折叠面板在后续 format/audit/export 步骤完成前就停止跟踪。
+            model = ev.get("model", "")
+            status = ev.get("status", "ok")
     return "".join(content_parts), "".join(reasoning_parts), model, status
 
 
@@ -539,6 +547,93 @@ async def run_chart(jid: str, p: dict, service) -> None:
     emit(jid, {"type": "done", "model": "matplotlib", "status": "ok"})
 
 
+async def _run_research_nodes(ctx: RunCtx) -> dict:
+    """失败也把已产出的正文写进 result，前端仍能拿到半份报告，而不是空响应。"""
+    try:
+        return await run_research(ctx)
+    except Exception as exc:
+        st = ctx.state
+        if st.get("markdown"):
+            db.set_job_result(ctx.jid, {
+                "task_id": ctx.jid, "status": "error",
+                "query": st.get("query", ""), "title": research_title(st.get("query", "")),
+                "markdown": st["markdown"], "mermaid": st.get("mermaid", ""),
+                "pdf_url": st.get("pdf_rel_path", ""),
+                "sources": [s for s in (st.get("sources") or []) if s.get("url")],
+                "model": st.get("model", ""), "llm_status": st.get("llm_status", "ok"),
+                "error": str(exc),
+            })
+        ctx.tr.close()
+        raise
+
+
+async def run_research_job(jid: str, p: dict, service) -> None:
+    """模块十：深度联网文献分析。复用 jobs/SSE，所以折叠面板、取消、重连全部自动生效。"""
+    job = db.get_job(jid)
+    uid = job["user_id"]
+    query = (p.get("query") or p.get("message") or "").strip()
+    if len(query) < 4:
+        raise ValueError("请先描述要分析的研究问题（至少 4 个字）")
+    file_ids = [x for x in (p.get("file_ids") or []) if isinstance(x, str)][:5]
+    level = p.get("level", "deep")
+    if level not in LEVELS:
+        level = "deep"
+    prefs = db.get_prefs(uid)
+    tr = StepTracker(jid, "research")
+    ctx = RunCtx(
+        jid=jid, tr=tr, service=service, settings=_settings, uid=uid, level=level,
+        override=p.get("model_override"),
+        stream=lambda task, msgs, lvl, ovr, tracker: _stream_llm(
+            jid, service, task, msgs, lvl, ovr,
+            collect_reasoning=bool(prefs.get("show_process", True)), tr=tracker),
+        emit=lambda ev: emit(jid, ev),
+        state={"query": query, "file_ids": file_ids},
+    )
+    cid = p.get("conversation_id")
+    if cid:
+        conv = db.get_conversation(cid)
+        if not conv or conv["user_id"] != uid:
+            cid = None
+    if not cid:
+        cid = db.create_conversation("agent", f"深度分析：{query}", uid)
+    emit(jid, {"type": "meta", "conversation_id": cid})
+    # 回填进 payload：前端刷新页面后靠 conversation_id 反查这份报告（GET /api/advanced-research）
+    db.set_job_conversation(jid, cid)
+    db.add_message(cid, "user", "🔬 深度联网文献分析：" + query[:2000]
+                   + (f"\n\n附件：{'、'.join(file_ids)}" if file_ids else ""))
+
+    state = await _run_research_nodes(ctx)
+    markdown = state.get("markdown", "")
+    mermaid = state.get("mermaid", "")
+    if db.cancel_requested(jid):
+        tr.close()
+        if markdown:
+            db.add_message(cid, "assistant", markdown, model=state.get("model", ""),
+                           status=state.get("llm_status", "ok"))
+        return
+    body = markdown + (f"\n\n## 论证逻辑图\n\n```mermaid\n{mermaid}\n```\n" if mermaid else "")
+    db.add_message(cid, "assistant", body, model=state.get("model", ""),
+                   status=state.get("llm_status", "ok"))
+    db.set_job_result(jid, {
+        "task_id": jid, "status": "done", "conversation_id": cid,
+        "query": query, "title": research_title(query),
+        "markdown": markdown, "mermaid": mermaid,
+        "pdf_url": state.get("pdf_rel_path", ""),
+        "sources": [s for s in (state.get("sources") or []) if s.get("url")],
+        "model": state.get("model", ""), "llm_status": state.get("llm_status", "ok"),
+        "error": state.get("error", ""),
+    })
+    tr.close(terminal=True)
+    emit(jid, {"type": "done", "conversation_id": cid, "model": state.get("model", ""),
+               "status": state.get("llm_status", "ok"),
+               "pdf_url": state.get("pdf_rel_path", "")})
+
+
+def research_title(query: str) -> str:
+    q = " ".join((query or "").split())
+    return (q[:28] + "…") if len(q) > 29 else (q or "深度文献分析报告")
+
+
 RUNNERS = {
     "chat": run_chat,
     "lit-guide": lambda j, p, s: run_doc(j, p, s, "lit-guide"),
@@ -546,14 +641,17 @@ RUNNERS = {
     "food": lambda j, p, s: run_doc(j, p, s, "food"),
     "inspiration": lambda j, p, s: run_doc(j, p, s, "inspiration"),
     "chart": run_chart,
+    "research": run_research_job,
 }
 
 _tasks: set[asyncio.Task] = set()
 _job_timeout = 900.0
+_settings: Settings
 
 
-def configure(*, job_timeout_seconds: int) -> None:
-    global _job_timeout
+def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
+    global _job_timeout, _settings
+    _settings = settings
     if job_timeout_seconds > 0:
         _job_timeout = float(job_timeout_seconds)
 
@@ -588,26 +686,38 @@ async def _run(jid: str, kind: str, payload: dict, service) -> None:
         db.set_job_status(jid, "error")
 
 
+def start_job(kind: str, payload: dict, uid: str, service) -> str:
+    """创建任务并挂到后台，供 /api/jobs 与 /api/advanced-research 共用同一条执行路径。"""
+    jid = db.create_job(kind, payload, uid)
+    task = asyncio.create_task(_run(jid, kind, payload, service))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return jid
+
+
 @router.post("/api/jobs")
 async def create_job(req: JobRequest, request: Request):
     u = current_user(request)
     p = req.payload
+    ids = p.get("file_ids")
+    if req.kind in ("chat", "research") and ids is not None and (
+            not isinstance(ids, list) or len(ids) > 5
+            or any(not isinstance(x, str) for x in ids)):
+        raise HTTPException(422, "file_ids 最多 5 个字符串")
     if req.kind == "chat":
         if p.get("module") not in {"agent", "figure", "polish", "translate"}:
             raise HTTPException(422, "module 非法")
         if p.get("reasoning_level", "standard") not in LEVELS:
             raise HTTPException(422, "reasoning_level 非法")
-        ids = p.get("file_ids")
-        if ids is not None and (not isinstance(ids, list) or len(ids) > 5
-                                or any(not isinstance(x, str) for x in ids)):
-            raise HTTPException(422, "file_ids 最多 5 个字符串")
+    if req.kind == "research":
+        if not isinstance(p.get("query") or p.get("message"), str) \
+                or len((p.get("query") or p.get("message") or "").strip()) < 4:
+            raise HTTPException(422, "query 至少 4 个字")
+        if p.get("level", "deep") not in LEVELS:
+            raise HTTPException(422, "level 非法")
     if p.get("model_override") not in OVERRIDES:
         raise HTTPException(422, "model_override 须为 fast/big 或省略")
-    jid = db.create_job(req.kind, p, u["id"])
-    task = asyncio.create_task(_run(jid, req.kind, p, request.app.state.llm))
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
-    return {"id": jid}
+    return {"id": start_job(req.kind, p, u["id"], request.app.state.llm)}
 
 
 @router.get("/api/jobs")

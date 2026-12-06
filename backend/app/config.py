@@ -42,6 +42,31 @@ class Settings(BaseSettings):
     # 任务硬超时：超过则自动终止并给出可重试的错误，避免前端一直停在「进行中」
     job_timeout_seconds: int = 900
 
+    # ===== 模块十：深度联网文献分析 + PDF 导出 =====
+    # Tavily Search API key（约 1000 credits/月）。留空 = 跳过联网检索，只用文献原文分析。
+    tavily_api_key: str = ""
+    tavily_base_url: str = "https://api.tavily.com"
+    tavily_timeout: int = 20
+    # 同一 query 的检索结果缓存时长（小时），避免重复扣额度
+    search_cache_hours: int = 24
+    # PDF 落盘目录，留空 = 数据目录下的 reports/
+    report_dir: str = ""
+    report_retain_hours: int = 24
+    # PDF 引擎：auto（优先 WeasyPrint，缺库自动降级）| weasyprint | matplotlib
+    pdf_engine: str = "auto"
+    # Mermaid 矢量图渲染需要 node + mermaid-cli，4 核 8G 上默认关闭（PDF 内退化为代码块 + 文字版流程）
+    report_render_svg: bool = False
+    # 内存护栏：MemAvailable 低于该值时 PDF 渲染排队而不是并发跑
+    min_free_mem_mb: int = 1200
+
+    # ===== 模块十一：本地文生图（sd-cpp 容器）=====
+    # 例：http://sd-cpp:1234（compose 网络内的 A1111 兼容服务）。留空 = 未启用，接口如实报错。
+    image_backend_url: str = ""
+    image_timeout: int = 180
+    image_steps: int = 20
+    image_width: int = 768
+    image_height: int = 768
+
     frontend_port: int = 3100
     backend_port: int = 8100
     cors_origins: str = "http://localhost:3100"
@@ -85,6 +110,16 @@ class Settings(BaseSettings):
             errors.append("ADMIN_PASSWORD 必填且至少 8 位（预置管理员密码，见 .env.example）")
         if self.request_timeout <= 0 or self.max_retries < 0:
             errors.append("REQUEST_TIMEOUT 必须为正、MAX_RETRIES 不得为负")
+        if self.pdf_engine not in ("auto", "weasyprint", "matplotlib"):
+            errors.append("PDF_ENGINE 必须为 auto|weasyprint|matplotlib")
+        if self.report_retain_hours <= 0:
+            errors.append("REPORT_RETAIN_HOURS 必须为正（小时）")
+        if self.min_free_mem_mb < 0:
+            errors.append("MIN_FREE_MEM_MB 不得为负")
+        if self.image_backend_url and not self.image_backend_url.startswith("http"):
+            errors.append("IMAGE_BACKEND_URL 必须是 http(s)://host:port 或留空")
+        if self.image_timeout <= 0:
+            errors.append("IMAGE_TIMEOUT 必须为正（秒）")
         if errors:
             for e in errors:
                 logger.error("配置错误: %s", e)

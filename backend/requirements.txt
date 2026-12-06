@@ -8,3 +8,7 @@ json5==0.10.0
 jsonschema==4.23.0
 pypdf==5.1.0
 matplotlib==3.9.3
+# 模块十：报告导出（Tavily 走 httpx 直连 REST，不额外引 tavily-python）
+markdown>=3.6
+jinja2>=3.1
+weasyprint>=62.0

@@ -44,6 +44,10 @@ services:
       start_period: 15s
     networks: [keyan-net]
 
+  # ⚠️ 本仓库没有 Dockerfile.sd-cpp：sd.cpp 需要你自己按所选源码构建（不同人编译参数不同）。
+  # 如果你服务器上已经跑着 sd-cpp 容器，就不要用这一段，直接把它连进网络：
+  #   docker network connect keyan-net <你的sd-cpp容器名>
+  # 然后在 .env 写 IMAGE_BACKEND_URL=http://sd-cpp:1234（或走宿主机端口，见主 compose 注释）。
   sd-cpp:
     build:
       context: .

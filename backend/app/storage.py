@@ -1,6 +1,7 @@
 import json
 import math
 import re
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -18,29 +19,49 @@ CHUNK_TOKENS = 2000
 CHUNK_OVERLAP = 150
 
 _root: Path | None = None
+_reports_root: Path | None = None
+_images_root: Path | None = None
 
 
 class TooLarge(Exception):
     pass
 
 
-def configure(*, max_upload_bytes: int) -> None:
-    """由 lifespan 按 .env 覆盖上传上限，非法值保持默认。"""
-    global MAX_UPLOAD
+def configure(*, max_upload_bytes: int, report_dir: str = "") -> None:
+    """由 lifespan 按 .env 覆盖上传上限与报告目录，非法值保持默认。"""
+    global MAX_UPLOAD, _reports_root
     if max_upload_bytes > 0:
         MAX_UPLOAD = int(max_upload_bytes)
+    if report_dir:
+        _reports_root = Path(report_dir)
+        _reports_root.mkdir(parents=True, exist_ok=True)
 
 
 def init(root: str | Path) -> None:
-    global _root
+    global _root, _images_root, _reports_root
     _root = Path(root)
     (_root / "files").mkdir(parents=True, exist_ok=True)
     (_root / "artifacts").mkdir(parents=True, exist_ok=True)
+    _images_root = _root / "images"
+    _images_root.mkdir(parents=True, exist_ok=True)
+    if _reports_root is None:
+        _reports_root = _root / "reports"
+    _reports_root.mkdir(parents=True, exist_ok=True)
 
 
 def files_dir() -> Path:
     assert _root is not None
     return _root / "files"
+
+
+def reports_dir() -> Path:
+    assert _reports_root is not None
+    return _reports_root
+
+
+def images_dir() -> Path:
+    assert _images_root is not None
+    return _images_root
 
 
 def artifact_path(job_id: str, name: str) -> Path:
@@ -64,6 +85,69 @@ def purge_artifacts(job_id: str) -> None:
     import shutil
     assert _root is not None
     shutil.rmtree(_root / "artifacts" / job_id, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- 报告与图片落盘
+
+def _job_dir(base: Path, job_id: str, name: str) -> Path:
+    """报告/图片按任务分目录存放：URL 里带 job_id，鉴权时能直接核对归属，避免越权下载。"""
+    if not SAFE_NAME.match(name) or not re.match(r"^[a-f0-9]{32}$", job_id):
+        raise ValueError("非法文件路径")
+    return base / job_id / name
+
+
+def write_report(job_id: str, name: str, data: bytes) -> str:
+    p = _job_dir(reports_dir(), job_id, name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return f"/api/reports/{job_id}/{name}"
+
+
+def report_path(job_id: str, name: str) -> Path:
+    p = _job_dir(reports_dir(), job_id, name).resolve()
+    if not p.is_relative_to(reports_dir().resolve()):
+        raise ValueError("非法报告路径")
+    return p
+
+
+def cleanup_reports(retain_hours: int) -> int:
+    """按 mtime 删除过期 PDF/HTML，返回删除文件数；空目录顺手清掉。"""
+    if retain_hours <= 0 or not reports_dir().is_dir():
+        return 0
+    cutoff = time.time() - retain_hours * 3600
+    removed = 0
+    for f in reports_dir().rglob("*"):
+        if f.is_file() and f.suffix.lower() in (".pdf", ".html", ".svg"):
+            try:
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    for d in reports_dir().iterdir():
+        if d.is_dir():
+            try:
+                next(d.iterdir())
+            except StopIteration:
+                d.rmdir()
+            except OSError:
+                continue
+    return removed
+
+
+def write_image(name: str, data: bytes) -> Path:
+    p = images_dir() / name
+    p.write_bytes(data)
+    return p
+
+
+def image_path(name: str) -> Path:
+    if not SAFE_NAME.match(name) or not name.lower().endswith(".png"):
+        raise ValueError("非法图片名")
+    p = (images_dir() / name).resolve()
+    if not p.is_relative_to(images_dir().resolve()):
+        raise ValueError("非法图片路径")
+    return p
 
 
 # ---------------------------------------------------------------- 上传（流式）

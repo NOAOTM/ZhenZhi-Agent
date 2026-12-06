@@ -12,6 +12,7 @@ const KIND_LABELS: Record<string, string> = {
   'knowledge-front': '知识前沿',
   food: '美食推荐',
   inspiration: '灵感前沿',
+  research: '深度联网分析',
 };
 
 const STEP_ICONS: Record<string, string> = {

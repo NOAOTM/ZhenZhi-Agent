@@ -26,6 +26,9 @@ interface Props {
   attached: FileMeta[];
   onAttachedChange: (updater: FileMeta[] | ((prev: FileMeta[]) => FileMeta[])) => void;
   compact?: boolean;
+  /** 模块十：深度联网文献分析开关（仅 agent 板块展示） */
+  deepMode?: boolean;
+  onDeepModeChange?: (v: boolean) => void;
 }
 
 const MODEL_OPTS: { id: 'auto' | 'fast' | 'big'; label: string; desc: string }[] = [
@@ -65,7 +68,7 @@ function chipMeta(f: FileMeta): string {
 export default function Composer({
   config, input, setInput, level, setLevel, onSend, streaming,
   recs, onRecClick, onRecRefresh, onRecClose, onNotice,
-  attached, onAttachedChange, compact,
+  attached, onAttachedChange, compact, deepMode, onDeepModeChange,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const { modelOverride, setModelOverride, health } = useApp();
@@ -330,9 +333,24 @@ export default function Composer({
             </Pop>
           </div>
           <ReasoningDropdown level={level} onChange={setLevel} />
+          {config.key === 'agent' && onDeepModeChange && (
+            <button
+              type="button"
+              className={`chip deep-chip ${deepMode ? 'is-on' : ''}`}
+              aria-pressed={!!deepMode}
+              disabled={streaming}
+              title={deepMode
+                ? '已开启：本次提问走「联网检索 → 文献要点 → 深度分析 → 逻辑图 → PDF 导出」，耗时数分钟'
+                : '开启后按文献分析流程生成结构化报告，可导出 PDF（需后端配置 TAVILY_API_KEY）'}
+              onClick={() => onDeepModeChange(!deepMode)}
+            >
+              <Icon name="search" size={14} /> 深度联网分析
+            </button>
+          )}
           <span className="toolbar-spacer" />
-          <button className="send-btn" type="button" disabled={streaming || !input.trim()} onClick={onSend} aria-label="发送">
-            <Icon name="send" size={18} />
+          <button className="send-btn" type="button" disabled={streaming || !input.trim()}
+                  onClick={onSend} aria-label={deepMode ? '开始深度分析' : '发送'}>
+            <Icon name={deepMode ? 'sparkle' : 'send'} size={18} />
           </button>
         </div>
         {recs && (

@@ -12,6 +12,7 @@ import Library from '@/components/skills/Library';
 import TodayClass from '@/components/skills/TodayClass';
 import KnowledgeBlog from '@/components/skills/KnowledgeBlog';
 import FoodFeed from '@/components/skills/FoodFeed';
+import ImageStudio from '@/components/skills/ImageStudio';
 
 const PsHost = dynamic(() => import('@/components/ps/PsHost'), {
   ssr: false,
@@ -30,6 +31,7 @@ export default function SkillPage() {
     case 'data-chart': return <DataChart />;
     case 'library': return <Library />;
     case 'today-class': return <TodayClass />;
+    case 'image-studio': return <ImageStudio />;
     case 'my-ps': return <PsHost />;
   }
 

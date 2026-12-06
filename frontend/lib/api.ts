@@ -42,7 +42,12 @@ export interface Prefs {
 export interface Health {
   status: 'ok' | 'degraded';
   llm: { adapter: string; ok: boolean; error?: string | null; degraded_reason?: string | null };
-  config?: { llm_mode?: string; db_mode?: string; max_upload_mb?: number; job_timeout_seconds?: number };
+  config?: {
+    llm_mode?: string; db_mode?: string; max_upload_mb?: number; job_timeout_seconds?: number;
+    search?: { provider: string; enabled: boolean; cache_ttl_seconds: number; max_results: number };
+    pdf?: { engine: string; retain_hours: number; min_free_mem_mb: number; weasyprint_ready: boolean };
+    image?: { backend: string; configured: boolean; timeout_seconds: number; size: string; steps: number };
+  };
 }
 
 /** 五类失败：网络 / 超时 / 鉴权 / 服务端 / 客户端。UI 按类别给不同话术，不把原始异常抛给用户。 */
@@ -164,7 +169,8 @@ export async function savePrefs(p: Prefs): Promise<Prefs> {
   }));
 }
 
-export type JobKind = 'chat' | 'lit-guide' | 'chart' | 'knowledge-front' | 'food' | 'inspiration';
+export type JobKind = 'chat' | 'lit-guide' | 'chart' | 'knowledge-front' | 'food' | 'inspiration'
+  | 'research';
 export type JobStatus = 'running' | 'done' | 'error' | 'cancelled';
 
 export interface JobArtifact { kind: string; name: string; url: string }
@@ -369,4 +375,150 @@ export async function updateSchedule(id: string, item: ScheduleItem): Promise<vo
 
 export async function deleteSchedule(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/schedule/${id}`, { method: 'DELETE' }));
+}
+
+/* ==================== 模块十：深度联网文献分析 ==================== */
+
+export interface AdvancedResearchResult {
+  task_id: string;
+  status: JobStatus;
+  title?: string;
+  markdown: string;
+  mermaid: string;
+  pdf_url: string;
+  pdf_expired?: boolean;
+  error: string;
+  sources?: { title: string; url: string; snippet?: string }[];
+  model?: string;
+  llm_status?: string;
+  conversation_id?: string;
+}
+
+export interface AdvancedResearchProgress {
+  task_id: string;
+  status: JobStatus;
+  steps: JobStep[];
+  progress: JobProgress | null;
+  artifacts: JobArtifact[];
+  error: string;
+  elapsed_seconds: number;
+}
+
+export interface AdvancedResearchOptions {
+  fileIds?: string[];
+  /** 推理档位，取值集合由后端 LEVELS 校验，这里保持 string 以便直接透传下拉框的值 */
+  level?: string;
+  modelOverride?: 'fast' | 'big' | null;
+  conversationId?: string | null;
+}
+
+/** 返回后端 task_id（就是一个 research 任务），进度继续走 /api/jobs/{id}/events 的 SSE。 */
+export async function startAdvancedResearch(
+  query: string, opts: AdvancedResearchOptions = {},
+): Promise<{ task_id: string; status: JobStatus; events_url: string }> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/advanced-research`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      file_ids: opts.fileIds ?? [],
+      level: opts.level ?? 'deep',
+      model_override: opts.modelOverride ?? null,
+      conversation_id: opts.conversationId ?? null,
+    }),
+  }));
+}
+
+export async function fetchAdvancedResearch(taskId: string): Promise<AdvancedResearchProgress> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/advanced-research/${taskId}`, { cache: 'no-store' }));
+}
+
+export async function fetchAdvancedResearchResult(taskId: string): Promise<AdvancedResearchResult> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/advanced-research/${taskId}/result`, { cache: 'no-store' }));
+}
+
+export const reportUrl = (path: string, inline = false) =>
+  `${API_BASE}${path}${inline ? (path.includes('?') ? '&' : '?') + 'inline=1' : ''}`;
+
+export interface ResearchListItem {
+  task_id: string; status: JobStatus; query: string; title: string;
+  pdf_url: string; has_result: boolean; created_at: number;
+}
+
+/** 打开历史会话时找回对应的深度分析报告（后端按 payload.conversation_id 匹配）。 */
+export async function listAdvancedResearch(conversationId: string): Promise<ResearchListItem[]> {
+  const q = new URLSearchParams({ conversation_id: conversationId, limit: '5' });
+  const r = await jsonOrThrow(await fetch(`${API_BASE}/api/advanced-research?${q}`, { cache: 'no-store' }));
+  return r?.items ?? [];
+}
+
+/* ==================== 模块十一：本地 sd-cpp 文生图 ==================== */
+
+export interface GeneratedImage {
+  id: string; name: string; prompt: string; size: number; created_at: number;
+  url: string; size_text?: string;
+}
+
+export interface GenerateImageResult {
+  url: string;
+  message: string;
+  ok: boolean;
+  id?: string;
+  elapsed_seconds?: number;
+}
+
+/**
+ * 纯 CPU 出图一张 1~2 分钟，超时红线 180000ms，不要调小。
+ * 失败时后端返回 200 + {ok:false,message}，因此这里不抛异常，只有网络层问题才抛。
+ */
+export async function generateImage(prompt: string, abortSignal?: AbortSignal): Promise<GenerateImageResult> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 180000); // 3 分钟超时
+  // 调用方的 signal 不能顶掉内部计时器：180s 是硬约束，这里只做转发
+  const onOuterAbort = () => controller.abort();
+  if (abortSignal) {
+    if (abortSignal.aborted) controller.abort();
+    else abortSignal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+
+  try {
+    const response = await fetch(`${API_BASE}/api/generate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      if (response.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+      }
+      let message = `生成失败 (${response.status})`;
+      try {
+        const body = await response.json();
+        if (body?.message) message = body.message;
+        else if (typeof body?.detail === 'string') message = body.detail;
+      } catch {}
+      return { url: '', message, ok: false };
+    }
+    return await response.json();
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError') {
+      return abortSignal?.aborted
+        ? { url: '', ok: false, message: '已取消生成' }
+        : { url: '', ok: false, message: '生成超时，请稍后在「历史记录」中查看' };
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+    abortSignal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+export const imageUrl = (path: string) => `${API_BASE}${path}`;
+
+export async function listImages(limit = 24): Promise<GeneratedImage[]> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/images?limit=${limit}`, { cache: 'no-store' }));
+}
+
+export async function deleteImage(id: string): Promise<void> {
+  await jsonOrThrow(await fetch(`${API_BASE}/api/images/${id}`, { method: 'DELETE' }));
 }

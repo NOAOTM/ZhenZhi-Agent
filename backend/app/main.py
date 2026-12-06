@@ -10,12 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import db, storage
+from . import db, image_gen, pdf_report, storage, web_search
 from .config import load_settings
 from .llm import make_service
 from . import jobs
 from .auth import admin_router, router as auth_router, hash_password
-from .routes import conversations, files, misc, prefs, structured
+from .routes import advanced_research, conversations, files, misc, prefs, structured
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,12 +26,35 @@ logger = logging.getLogger("keyan.main")
 settings = load_settings()
 
 
+def sweep() -> None:
+    """启动即清一次过期产物：报告 PDF 默认只留 24 小时，别让磁盘无限涨。"""
+    try:
+        files_removed = storage.cleanup_reports(settings.report_retain_hours)
+        cache_removed = db.web_cache_purge(settings.search_cache_hours)
+        stale = db.prune_jobs_result(settings.report_retain_hours)
+        if files_removed or cache_removed or stale:
+            logger.info("清理：报告 %d 个、检索缓存 %d 条、失效 pdf_url %d 条",
+                        files_removed, cache_removed, stale)
+    except Exception as exc:                       # 清理失败绝不能挡住启动
+        logger.warning("过期产物清理失败: %s", exc)
+
+
+async def _cleanup_loop(period_seconds: float = 6 * 3600.0) -> None:
+    """长跑进程里也要定期清，否则一周不重启就把 /data 写满了。"""
+    while True:
+        await asyncio.sleep(period_seconds)
+        await asyncio.to_thread(sweep)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db(settings.sqlite_path)
     storage.init(Path(settings.sqlite_path).parent)
-    storage.configure(max_upload_bytes=int(settings.max_upload_gb * 1024 ** 3))
-    jobs.configure(job_timeout_seconds=settings.job_timeout_seconds)
+    storage.configure(max_upload_bytes=int(settings.max_upload_gb * 1024 ** 3),
+                      report_dir=settings.report_dir)
+    jobs.configure(job_timeout_seconds=settings.job_timeout_seconds, settings=settings)
+    web_search.configure(settings)
+    image_gen.configure(settings)
     admin_id = db.ensure_admin(settings.admin_username, hash_password(settings.admin_password))
     logger.info("管理员账号就绪: %s", settings.admin_username)
     orphans = db.list_jobs("running", None, 1000)
@@ -41,13 +64,18 @@ async def lifespan(app: FastAPI):
         db.set_job_status(j["id"], "error")
     if orphans:
         logger.warning("回收重启前遗留的运行中任务 %d 个", len(orphans))
+    sweep()
     app.state.llm = make_service(settings)
     warmup_task = asyncio.create_task(app.state.llm.warmup())
     app.state.warmup_task = warmup_task
+    cleaner = asyncio.create_task(_cleanup_loop())
     logger.info("后端已启动 (runtime=%s llm=%s db=%s)",
                 settings.backend_runtime, settings.llm_mode, settings.db_mode)
     yield
+    cleaner.cancel()
     warmup_task.cancel()
+    await web_search.aclose()
+    await image_gen.aclose()
 
 
 app = FastAPI(title="科研助手 API", lifespan=lifespan)
@@ -79,7 +107,7 @@ app.add_middleware(GZipExceptSSE, minimum_size=1024)
 
 _hits: dict[str, deque] = defaultdict(deque)
 _llm_hits: dict[str, deque] = defaultdict(deque)
-LLM_PATHS = {"/api/structured"}
+LLM_PATHS = {"/api/structured", "/api/advanced-research", "/api/generate-image"}
 
 
 @app.middleware("http")
@@ -124,7 +152,13 @@ async def health():
         "db": {"ok": db_ok},
         "config": {"llm_mode": settings.llm_mode, "db_mode": settings.db_mode,
                    "max_upload_mb": round(settings.max_upload_gb * 1024),
-                   "job_timeout_seconds": settings.job_timeout_seconds},
+                   "job_timeout_seconds": settings.job_timeout_seconds,
+                   "search": web_search.status(),
+                   "pdf": {"engine": settings.pdf_engine,
+                           "retain_hours": settings.report_retain_hours,
+                           "min_free_mem_mb": settings.min_free_mem_mb,
+                           "weasyprint_ready": pdf_report.weasyprint_ready()},
+                   "image": image_gen.status()},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)
 
@@ -137,3 +171,5 @@ app.include_router(misc.router)
 app.include_router(structured.router)
 app.include_router(conversations.router)
 app.include_router(prefs.router)
+app.include_router(advanced_research.router)
+app.include_router(image_gen.router)

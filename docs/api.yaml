@@ -133,7 +133,7 @@ paths:
               type: object
               required: [kind, payload]
               properties:
-                kind: { type: string, enum: [chat, lit-guide, chart, knowledge-front, food, inspiration] }
+                kind: { type: string, enum: [chat, lit-guide, chart, knowledge-front, food, inspiration, research] }
                 payload:
                   type: object
                   properties:
@@ -162,3 +162,100 @@ paths:
       responses:
         "200":
           description: "{id,kind,status,steps:[…],progress,artifacts,error,elapsed_seconds,content_chars}"
+
+  # ===== 模块十：深度联网文献分析（传输层复用上面的 jobs/SSE，kind=research） =====
+  /api/advanced-research:
+    post:
+      summary: 提交深度分析任务，立即返回 task_id（不阻塞请求）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query: { type: string, minLength: 4, maxLength: 2000 }
+                file_ids: { type: array, maxItems: 5, items: { type: string } }
+                level: { type: string, enum: [instant, light, standard, deep, research, ultra], default: deep }
+                model_override: { type: string, nullable: true, enum: [fast, big] }
+                conversation_id: { type: string, nullable: true, description: 留空则新建 agent 会话 }
+      responses:
+        "202": { description: "{task_id, status:running, events_url, message}" }
+        "401": { description: 未登录 }
+        "422": { description: query 过短 / level / model_override 非法 }
+    get:
+      summary: 按会话回看已生成的分析任务（前端刷新后凭 conversation_id 找回报告面板）
+      parameters:
+        - { in: query, name: conversation_id, schema: { type: string } }
+        - { in: query, name: limit, schema: { type: integer, default: 5, maximum: 20 } }
+      responses:
+        "200": { description: "{items:[{task_id,status,query,title,pdf_url,has_result,created_at}]}" }
+  /api/advanced-research/{task_id}:
+    get:
+      summary: 进度快照（内部转调 /api/jobs/{id}/status）
+      responses:
+        "200": { description: "{task_id,status,steps,progress,artifacts,error,elapsed_seconds}" }
+        "404": { description: 任务不存在或不属于当前用户 }
+  /api/advanced-research/{task_id}/result:
+    get:
+      summary: 结构化结果；任务失败时也会返回已完成的中间产物
+      responses:
+        "200":
+          description: |
+            {task_id,status,title,markdown,mermaid,pdf_url,pdf_expired,error,
+             sources:[{title,url,snippet,score}],model,llm_status,conversation_id}
+            未配置 TAVILY_API_KEY 时 sources 为空、status 仍为 done，error 里如实说明「跳过联网检索」。
+  /api/reports/{jid}/{name}:
+    get:
+      summary: 下载/预览报告 PDF（name 固定 report.pdf）
+      description: |
+        不采用静态挂载：先校验任务归属当前用户，再校验文件名，防越权与路径穿越。
+        文件已被保留期清理时返回 410（报告已过期或尚未生成）。
+      parameters:
+        - { in: query, name: inline, schema: { type: boolean, default: false }, description: 1=浏览器内预览 }
+      responses:
+        "200": { description: "application/pdf，默认 Content-Disposition: attachment" }
+        "401": { description: 未登录 }
+        "404": { description: 任务不存在或不属于当前用户 }
+        "410": { description: 报告已过期（PDF 保留 REPORT_RETAIN_HOURS 小时） }
+
+  # ===== 模块十一：本地 sd-cpp 文生图（A1111 兼容 /sdapi/v1/txt2img） =====
+  /api/generate-image:
+    post:
+      summary: 调用本地 sd-cpp 生成一张图
+      description: |
+        后端 HTTP 超时固定 180s（IMAGE_TIMEOUT，不可缩短）；前端 fetch 同样 180s 中止。
+        出图并发为 1（asyncio.Semaphore），CPU 推理排队，避免把 4C 机器打满。
+        所有失败（未配置/超时/连不上/非 PNG/403）一律 HTTP 200 + {ok:false,message}，不抛 500。
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt: { type: string, minLength: 2, maxLength: 800 }
+                negative_prompt: { type: string, maxLength: 400, default: "" }
+                steps: { type: integer, nullable: true, minimum: 4, maximum: 60 }
+                width: { type: integer, nullable: true, minimum: 256, maximum: 1024 }
+                height: { type: integer, nullable: true, minimum: 256, maximum: 1024 }
+                seed: { type: integer, nullable: true, description: 留空=-1 随机 }
+      responses:
+        "200": { description: "成功 {url:/api/images/x.png,message:生成成功,ok:true,id,elapsed_seconds}；失败 {url:\"\",ok:false,message}" }
+        "401": { description: 未登录 }
+        "422": { description: prompt 长度越界 }
+  /api/images:
+    get:
+      summary: 当前用户的生图历史
+      parameters:
+        - { in: query, name: limit, schema: { type: integer, default: 24 } }
+      responses: { "200": { description: "[{id,name,prompt,size,created_at,url,size_text}]" } }
+  /api/images/{name}:
+    get:
+      summary: 读取图片（属主鉴权 + 文件名白名单，防穿越）
+      responses: { "200": { description: image/png }, "401": { description: 未登录 }, "404": { description: 不存在或非本人图片 } }
+  /api/images/{iid}:
+    delete:
+      summary: 删除一条生图记录与文件
+      responses: { "200": { description: ok }, "404": { description: 已删除或不属于当前用户 } }
+

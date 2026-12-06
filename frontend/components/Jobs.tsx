@@ -27,12 +27,14 @@ export interface JobRuntime {
 interface JobsCtx {
   jobs: Record<string, JobRuntime>;
   start: (kind: JobKind, payload: Record<string, unknown>) => Promise<string>;
+  /** 接管一个已经存在的任务 id（/api/advanced-research 这类不走 /api/jobs 的入口） */
+  adopt: (id: string, kind: JobKind, payload?: Record<string, unknown>) => void;
   cancel: (id: string) => Promise<void>;
   restoreLatest: (kind: JobKind) => Promise<void>;
   runningCount: number;
 }
 
-const Ctx = createContext<JobsCtx>({ jobs: {}, start: async () => '', cancel: async () => {}, restoreLatest: async () => {}, runningCount: 0 });
+const Ctx = createContext<JobsCtx>({ jobs: {}, start: async () => '', adopt: () => {}, cancel: async () => {}, restoreLatest: async () => {}, runningCount: 0 });
 export const useJobs = () => useContext(Ctx);
 
 const TERMINAL: JobStatus[] = ['done', 'error', 'cancelled'];
@@ -197,6 +199,12 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
 
   const cancel = useCallback(async (id: string) => { await cancelJob(id); }, []);
 
+  const adopt = useCallback((id: string, kind: JobKind, payload: Record<string, unknown> = {}) => {
+    if (!id || aliveRef.current[id] || seqRef.current[id]) return;
+    seqRef.current[id] = 0;
+    void attach(id, kind, payload);
+  }, [attach]);
+
   const attachRunning = useCallback(async () => {
     try {
       const list = await fetchJobs('running');
@@ -233,5 +241,5 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
 
   const runningCount = Object.values(jobs).filter(j => j.status === 'running').length;
 
-  return <Ctx.Provider value={{ jobs, start, cancel, restoreLatest, runningCount }}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={{ jobs, start, adopt, cancel, restoreLatest, runningCount }}>{children}</Ctx.Provider>;
 }

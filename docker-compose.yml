@@ -7,11 +7,17 @@ services:
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8100}:8000"
     volumes:
+      # /data 同时承载 files/ artifacts/ reports/ images/，报告与生图结果都随这个卷持久化
       - backend-data:/data
     # Linux 上 host.docker.internal 默认不存在，需要 host-gateway 映射到宿主机
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    mem_limit: 1g
+    # 模块十的 PDF 渲染是 CPU + 内存活：WeasyPrint 排版一份 20 页报告峰值约 300~500MB，
+    # 1g 限制下会被 OOM killer 直接打死（表现为容器无故重启），故抬到 2g。
+    mem_limit: 2g
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/ready',timeout=3)"]
@@ -36,6 +42,9 @@ services:
       backend:
         condition: service_healthy
     mem_limit: 512m
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
@@ -44,6 +53,20 @@ services:
       retries: 5
       start_period: 15s
     networks: [keyan-net]
+
+  # 模块十一的配图后端（纯 CPU 的 sd.cpp，A1111 兼容接口）。
+  # 这份主 compose 里没有它：出图一张 1~2 分钟、内存峰值高，是否同机部署由你决定。
+  # 两个选择：
+  #   A. 服务器上已有 sd-cpp 容器（你的情况）：只要让它能被 backend 访问到即可——
+  #      同 docker 网络：docker network connect keyan-net <容器名>，然后
+  #                       IMAGE_BACKEND_URL=http://sd-cpp:1234
+  #      宿主机直接暴露端口：IMAGE_BACKEND_URL=http://host.docker.internal:1234
+  #                       （backend 已配 extra_hosts: host.docker.internal:host-gateway）
+  #   B. 一起编排：见 docker-compose.example.yml 里的 sd-cpp 服务示例。
+  #      注意它 build 引用的 Dockerfile.sd-cpp 不在本仓库内，需要你按自己用的 sd.cpp
+  #      源码自行构建；没有这个文件就选 A，不要照着 example 直接 up。
+  # 不部署也不影响其它功能：/api/generate-image 会返回「未配置 IMAGE_BACKEND_URL」的中文提示，
+  # 前端也只是把这句话显示出来，不会白屏。
 
 volumes:
   backend-data:

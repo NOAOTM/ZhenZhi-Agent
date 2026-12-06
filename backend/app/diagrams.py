@@ -57,6 +57,11 @@ def _clean_code(raw: str, fmt: str) -> str:
     return code.strip()
 
 
+def clean_mermaid(raw: str) -> str:
+    """对外复用入口：去掉围栏与注释、校验首行是合法图类型，不合格返回空串。"""
+    return _clean_code(raw or "", "mermaid")
+
+
 async def audit(service, *, module: str, question: str, answer: str) -> str:
     """命中触发条件但模型没给图时补一张；任何失败都静默跳过，不影响正文。"""
     if module in SKIP_MODULES or len(answer) < 400:

@@ -2,7 +2,11 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { ChatMessage } from '@/lib/api';
+import BlogMarkdown from './skills/blogMarkdown';
 import { Icon } from './Icons';
+
+/** 深度联网分析报告的正文里固定带这一节，据此把该条消息按 Markdown 渲染 */
+const isReport = (t: string) => /(^|\n)#{2,3}\s*论证逻辑图/.test(t || '');
 
 function ReasoningBox({ text, live }: { text: string; live: boolean }) {
   const [open, setOpen] = useState(false);
@@ -20,7 +24,9 @@ function ReasoningBox({ text, live }: { text: string; live: boolean }) {
   );
 }
 
-export default function ChatView({ messages, streaming }: { messages: ChatMessage[]; streaming: boolean }) {
+export default function ChatView({ messages, streaming, reportLive }: {
+  messages: ChatMessage[]; streaming: boolean; reportLive?: boolean;
+}) {
   const bottomRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -31,13 +37,17 @@ export default function ChatView({ messages, streaming }: { messages: ChatMessag
       {messages.map((m, i) => {
         const isLast = i === messages.length - 1;
         const live = streaming && isLast && m.role === 'assistant';
+        const asMd = m.role === 'assistant' && !!m.content
+          && (isReport(m.content) || (isLast && !!reportLive));
         return (
           <div key={i} className={`msg ${m.role}`}>
             {m.role === 'assistant' && m.reasoning ? (
               <ReasoningBox text={m.reasoning} live={live && !m.content} />
             ) : null}
-            <div className={`msg-bubble ${live ? 'streaming-cursor' : ''}`}>
-              {m.content || (live ? '正在等待模型响应…' : '')}
+            <div className={`msg-bubble ${live ? 'streaming-cursor' : ''} ${asMd ? 'is-md' : ''}`}>
+              {asMd
+                ? <BlogMarkdown text={m.content} />
+                : (m.content || (live ? '正在等待模型响应…' : ''))}
             </div>
             {m.role === 'assistant' && !live && (m.model || m.status) ? (
               <div className="msg-meta">

@@ -60,6 +60,12 @@ def init_db(path: str) -> None:
         CREATE TABLE IF NOT EXISTS step_stats(
             step TEXT PRIMARY KEY, avg_seconds REAL NOT NULL,
             n INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS web_cache(
+            qkey TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS images(
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL, prompt TEXT NOT NULL,
+            name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_images_user ON images(user_id, created_at);
         """)
         for table in ("conversations", "files", "jobs", "schedule"):
             cols = [r["name"] for r in _conn.execute(f"PRAGMA table_info({table})")]
@@ -71,6 +77,10 @@ def init_db(path: str) -> None:
                           ("index_status", "TEXT DEFAULT ''"), ("index_error", "TEXT DEFAULT ''")):
             if col not in file_cols:
                 _conn.execute(f"ALTER TABLE files ADD COLUMN {col} {decl}")
+        # jobs.result 承载模块十的结构化产物；放在 user_id 之后追加，避免列序错位
+        job_cols = [r["name"] for r in _conn.execute("PRAGMA table_info(jobs)")]
+        if "result" not in job_cols:
+            _conn.execute("ALTER TABLE jobs ADD COLUMN result TEXT NOT NULL DEFAULT ''")
         _conn.commit()
 
 
@@ -293,7 +303,9 @@ def create_job(kind: str, payload: dict, user_id: str) -> str:
     jid = uuid.uuid4().hex
     now = time.time()
     with _lock:
-        _conn.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)",
+        # 显式列名：jobs 表靠 ALTER 追加 user_id / result，位置式 INSERT 会错位
+        _conn.execute("INSERT INTO jobs(id,kind,status,payload,cancel_requested,"
+                      "created_at,updated_at,user_id) VALUES(?,?,?,?,?,?,?,?)",
                       (jid, kind, "running", json.dumps(payload, ensure_ascii=False),
                        0, now, now, user_id))
         _conn.commit()
@@ -311,7 +323,9 @@ def get_job(jid: str) -> dict | None:
 
 
 def list_jobs(status: str | None = None, kind: str | None = None, limit: int = 50,
-              user_id: str | None = None) -> list[dict]:
+              user_id: str | None = None,
+              conversation_id: str | None = None) -> list[dict]:
+    """conversation_id 存在 payload JSON 里，取回后在内存过滤，避免依赖 SQLite 的 JSON1。"""
     sql = "SELECT id,kind,status,payload,created_at,updated_at FROM jobs"
     conds: list[str] = []
     args: list = []
@@ -324,7 +338,8 @@ def list_jobs(status: str | None = None, kind: str | None = None, limit: int = 5
     if conds:
         sql += " WHERE " + " AND ".join(conds)
     sql += " ORDER BY created_at DESC LIMIT ?"
-    args.append(max(1, min(limit, 200)))
+    # 按会话过滤时先多取一些，否则 LIMIT 会先截断再筛，命中不到较早的任务
+    args.append(max(1, min(limit, 200)) * (20 if conversation_id else 1))
     with _lock:
         rows = _conn.execute(sql, args).fetchall()
     out = []
@@ -335,6 +350,9 @@ def list_jobs(status: str | None = None, kind: str | None = None, limit: int = 5
         except Exception:
             d["payload"] = {}
         out.append(d)
+    if conversation_id:
+        out = [d for d in out
+               if d["payload"].get("conversation_id") == conversation_id][:max(1, min(limit, 200))]
     return out
 
 
@@ -343,6 +361,67 @@ def set_job_status(jid: str, status: str) -> None:
         _conn.execute("UPDATE jobs SET status=?, updated_at=? WHERE id=?",
                       (status, time.time(), jid))
         _conn.commit()
+
+
+def set_job_conversation(jid: str, cid: str) -> None:
+    """research 任务是先建任务、后建会话的，把 cid 回填进 payload 才能按会话找回报告。"""
+    with _lock:
+        row = _conn.execute("SELECT payload FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not row:
+            return
+        try:
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict) or payload.get("conversation_id") == cid:
+            return
+        payload["conversation_id"] = cid
+        _conn.execute("UPDATE jobs SET payload=?, updated_at=? WHERE id=?",
+                      (json.dumps(payload, ensure_ascii=False), time.time(), jid))
+        _conn.commit()
+
+
+def set_job_result(jid: str, result: dict) -> None:
+    """模块十：任务的结构化产物（markdown / mermaid / pdf_url …）落库，供 /result 轮询。"""
+    with _lock:
+        _conn.execute("UPDATE jobs SET result=?, updated_at=? WHERE id=?",
+                      (json.dumps(result, ensure_ascii=False), time.time(), jid))
+        _conn.commit()
+
+
+def job_result(jid: str) -> dict:
+    with _lock:
+        row = _conn.execute("SELECT result FROM jobs WHERE id=?", (jid,)).fetchone()
+    if not row or not row["result"]:
+        return {}
+    try:
+        data = json.loads(row["result"])
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def prune_jobs_result(max_age_hours: float) -> int:
+    """报告文件按 REPORT_RETAIN_HOURS 清掉后，库里的 pdf_url 也一起失效，避免死链。"""
+    cutoff = time.time() - max(0.0, max_age_hours) * 3600.0
+    with _lock:
+        rows = _conn.execute(
+            "SELECT id,result FROM jobs WHERE result LIKE '%pdf_url%' AND updated_at<?",
+            (cutoff,)).fetchall()
+        n = 0
+        for r in rows:
+            try:
+                data = json.loads(r["result"])
+            except Exception:
+                continue
+            if isinstance(data, dict) and data.get("pdf_url"):
+                data["pdf_url"] = ""
+                data["pdf_expired"] = True
+                _conn.execute("UPDATE jobs SET result=? WHERE id=?",
+                              (json.dumps(data, ensure_ascii=False), r["id"]))
+                n += 1
+        _conn.commit()
+    return n
 
 
 def request_cancel(jid: str) -> bool:
@@ -530,3 +609,78 @@ def step_stats() -> dict[str, float]:
         return {r["step"]: float(r["avg_seconds"]) for r in rows}
     except sqlite3.Error:
         return {}
+
+
+# ------------------------------------------------------------------ 联网检索缓存
+# Tavily 免费额度约 1000 credits/月：同一 query 命中缓存就不再真联网。
+
+def web_cache_get(qkey: str, ttl_seconds: float) -> dict | None:
+    """ttl_seconds<=0 表示不缓存（SEARCH_CACHE_HOURS=0），一律当未命中。"""
+    if ttl_seconds <= 0:
+        return None
+    try:
+        with _lock:
+            row = _conn.execute("SELECT payload, created_at FROM web_cache WHERE qkey=?",
+                                (qkey,)).fetchone()
+        if not row:
+            return None
+        if time.time() - row["created_at"] > ttl_seconds:
+            return None
+        data = json.loads(row["payload"])
+        return data if isinstance(data, dict) else None
+    except (sqlite3.Error, ValueError):
+        return None
+
+
+def web_cache_put(qkey: str, payload: dict) -> None:
+    if not qkey:
+        return
+    with _lock:
+        _conn.execute("INSERT OR REPLACE INTO web_cache(qkey, payload, created_at) VALUES(?,?,?)",
+                      (qkey, json.dumps(payload, ensure_ascii=False), time.time()))
+        _conn.commit()
+
+
+def web_cache_purge(ttl_seconds: float) -> int:
+    """清掉过期缓存行，返回删除条数。ttl_seconds<=0 表示不保留任何缓存，整表清空。"""
+    with _lock:
+        if ttl_seconds <= 0:
+            cur = _conn.execute("DELETE FROM web_cache")
+        else:
+            cur = _conn.execute("DELETE FROM web_cache WHERE created_at < ?",
+                                (time.time() - ttl_seconds,))
+        _conn.commit()
+        return cur.rowcount
+
+
+# ------------------------------------------------------------------ 文生图历史
+
+def add_image(user_id: str, prompt: str, name: str, size: int) -> dict:
+    iid = uuid.uuid4().hex
+    now = time.time()
+    with _lock:
+        _conn.execute("INSERT INTO images(id, user_id, prompt, name, size, created_at) "
+                      "VALUES(?,?,?,?,?,?)", (iid, user_id, prompt[:2000], name, size, now))
+        _conn.commit()
+    return {"id": iid, "user_id": user_id, "prompt": prompt[:2000], "name": name,
+            "size": size, "created_at": now}
+
+
+def list_images(user_id: str, limit: int = 24) -> list[dict]:
+    with _lock:
+        rows = _conn.execute("SELECT * FROM images WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+                             (user_id, int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_image(iid: str) -> dict | None:
+    with _lock:
+        row = _conn.execute("SELECT * FROM images WHERE id=?", (iid,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_image(iid: str, user_id: str) -> bool:
+    with _lock:
+        cur = _conn.execute("DELETE FROM images WHERE id=? AND user_id=?", (iid, user_id))
+        _conn.commit()
+        return cur.rowcount > 0

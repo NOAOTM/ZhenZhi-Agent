@@ -188,6 +188,7 @@ export const MORE_SKILLS = [
   { id: 'inspiration', label: '灵感前沿' },
   { id: 'food', label: '美食推荐' },
   { id: 'today-class', label: '今日课程' },
+  { id: 'image-studio', label: 'AI 文生图' },
 ];
 
 export const JOB_LABELS: Record<string, string> = {
@@ -197,6 +198,7 @@ export const JOB_LABELS: Record<string, string> = {
   'knowledge-front': '知识前沿',
   food: '美食推荐',
   inspiration: '灵感前沿',
+  research: '深度联网分析',
 };
 
 export const REASONING_LEVELS = [

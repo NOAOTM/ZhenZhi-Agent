@@ -8,3 +8,21 @@ data/
 tools/
 *.log
 .DS_Store
+# 环境与配置
+.env
+.env.*
+docker-compose.yml
+
+# 本地/服务器专属数据与模型
+localai-models/
+sd-bin/
+sd-bin.zip
+sd-cpp-custom/
+*.gguf
+*.zip
+
+# 日志与缓存
+*.log
+__pycache__/
+node_modules/
+.next/

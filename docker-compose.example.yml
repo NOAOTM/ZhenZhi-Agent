@@ -1,0 +1,72 @@
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      SQLITE_PATH: /data/app.db
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8100}:8000"
+    volumes:
+      - backend-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    mem_limit: 1g
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/ready',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [keyan-net]
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-}
+        BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://backend:8000}
+    ports:
+      - "${FRONTEND_BIND:-0.0.0.0}:${FRONTEND_PORT:-3100}:3000"
+    environment:
+      HOSTNAME: "0.0.0.0"
+      BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://backend:8000}
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 512m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks: [keyan-net]
+
+  sd-cpp:
+    build:
+      context: .
+      dockerfile: Dockerfile.sd-cpp
+    platform: linux/amd64
+    container_name: keyan-sd
+    ports:
+      - "0.0.0.0:8080:1234"
+    volumes:
+      - ./localai-models:/models
+    command: >-
+      -m /models/stable-diffusion-v1-5-Q4_0.gguf
+      --listen-ip 0.0.0.0
+      --listen-port 1234
+      --cors-origins "*"
+    mem_limit: 7g
+    restart: unless-stopped
+    networks: [keyan-net]
+
+volumes:
+  backend-data:
+    name: keyan-backend-data
+
+networks:
+  keyan-net:
+    name: keyan-net

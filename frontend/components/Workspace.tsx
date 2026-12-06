@@ -138,27 +138,36 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
     }
   }, [panelJob, convId, config.key, config.path, router, setActiveConvId, setModuleConv]);
 
+  /**
+   * 终态收口：done / cancelled 清掉 pending 让位给下一条消息；
+   * timeout 与 error 一样保留 pending，失败卡片才能一直挂着「重试」「缩短文献后重试」。
+   */
   useEffect(() => {
     if (!pendingJob || !pending) return;
-    if (pendingJob.status === 'done' || pendingJob.status === 'cancelled') {
-      const cid = pendingJob.conversationId;
-      if (pendingJob.status === 'cancelled') showNotice('任务已取消。');
-      setFinishedJobId(pending.jobId);
-      if (pendingJob.kind === 'research') {
-        void fetchAdvancedResearchResult(pending.jobId)
-          .then(r => setResearchResult(r))
-          .catch(() => setResearchResult(null));
-      }
-      if (cid) {
-        fetchConversation(cid).then(conv => {
-          setHistory(conv.messages);
-          setPending(null);
-        }).catch(() => setPending(null));
-      } else {
-        setPending(null);
-      }
-      bumpConv();
+    const st = pendingJob.status;
+    if (st !== 'done' && st !== 'cancelled' && st !== 'timeout') return;
+    const cid = pendingJob.conversationId;
+    if (st === 'cancelled') showNotice('任务已取消。');
+    if (st === 'timeout') showNotice('任务超时，后端已自动收口，可点击「重试」或「缩短文献后重试」。');
+    setFinishedJobId(pending.jobId);
+    if (pendingJob.kind === 'research') {
+      void fetchAdvancedResearchResult(pending.jobId)
+        .then(r => setResearchResult(r))
+        .catch(() => setResearchResult(null));
     }
+    if (st === 'timeout') {
+      bumpConv();
+      return;
+    }
+    if (cid) {
+      fetchConversation(cid).then(conv => {
+        setHistory(conv.messages);
+        setPending(null);
+      }).catch(() => setPending(null));
+    } else {
+      setPending(null);
+    }
+    bumpConv();
   }, [pendingJob, pending, showNotice, bumpConv]);
 
   /** 失败时后端仍会把已完成的中间产物落库，这里取回来好让用户看到部分结果 */
@@ -211,7 +220,8 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
     }
   }, [input, pendingJob, attached, config.key, convId, level, modelOverride, deepMode, start, adopt]);
 
-  const retry = useCallback(async () => {
+  /** shorter=true：超时后的「缩短文献后重试」——去掉附件并降到轻量推理，别再撞同一堵墙 */
+  const retry = useCallback(async (shorter = false) => {
     if (!pending) return;
     const text = pending.userText;
     setError(null);
@@ -219,16 +229,17 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
       || text.startsWith(RESEARCH_PREFIX);
     const query = isResearch ? text.replace(RESEARCH_PREFIX, '') : text;
     const override = modelOverride === 'auto' ? null : modelOverride;
-    const fileIds = pending.fileIds || [];
+    const fileIds = shorter ? [] : (pending.fileIds || []);
+    const useLevel = shorter ? 'light' : level;
     try {
       if (isResearch) {
         const r = await startAdvancedResearch(query, {
-          fileIds, level, modelOverride: override, conversationId: convId,
+          fileIds, level: useLevel, modelOverride: override, conversationId: convId,
         });
         setResearchResult(null);
         setPending({ jobId: r.task_id, userText: `${RESEARCH_PREFIX}${query}`, fileIds });
         adopt(r.task_id, 'research', {
-          query, file_ids: fileIds, level, model_override: override, conversation_id: convId,
+          query, file_ids: fileIds, level: useLevel, model_override: override, conversation_id: convId,
         });
         return;
       }
@@ -236,7 +247,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
         module: config.key,
         message: text,
         conversation_id: convId,
-        reasoning_level: level,
+        reasoning_level: useLevel,
         model_override: modelOverride === 'auto' ? null : modelOverride,
         file_ids: fileIds,
       });
@@ -339,7 +350,8 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
                 result={researchResult}
                 artifacts={panelJob.artifacts}
                 running={panelJob.status === 'running'}
-                error={panelJob.status === 'error' ? (panelJob.error || researchResult?.error || '') : null}
+                error={panelJob.status === 'error' || panelJob.status === 'timeout'
+                  ? (panelJob.error || researchResult?.error || '') : null}
               />
             </div>
           )}
@@ -349,6 +361,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
                 job={panelJob}
                 onCancel={pending ? () => void cancel(pending.jobId) : undefined}
                 onRetry={pending ? () => void retry() : undefined}
+                onRetryShorter={pending ? () => void retry(true) : undefined}
                 artifactNames={panelJob.artifacts.map(a => ({ name: a.name, url: a.url }))}
               />
             </div>

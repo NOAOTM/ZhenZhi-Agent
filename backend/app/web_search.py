@@ -43,8 +43,9 @@ def configure(settings: Settings) -> None:
     if old is not None:
         try:
             asyncio.get_running_loop().create_task(old.aclose())
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            # 无运行中循环（重载发生在停机阶段）：连接交给 GC，记一笔而不是静默
+            logger.debug("旧检索客户端未能异步关闭（无运行循环）：%s", exc)
     logger.info("联网检索已配置 enabled=%s base=%s cache_ttl=%ds",
                 _cfg["enabled"], base, int(_cfg["ttl"]))
 
@@ -55,8 +56,9 @@ async def aclose() -> None:
     if client is not None:
         try:
             await client.aclose()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("检索客户端关闭异常（进程正在退出）：%s: %s",
+                           type(exc).__name__, exc)
 
 
 def status() -> dict:

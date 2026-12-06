@@ -42,6 +42,29 @@ class Settings(BaseSettings):
     # 任务硬超时：超过则自动终止并给出可重试的错误，避免前端一直停在「进行中」
     job_timeout_seconds: int = 900
 
+    # ===== 任务死锁（Hang）熔断 =====
+    # 看门狗扫描周期：running 且超过预算/静默无事件的任务，强制落 timeout
+    watchdog_period_seconds: int = 30
+    # 僵尸判定：一个任务连续这么多秒没有产生任何事件（含 content/step）就视为卡死
+    job_idle_seconds: int = 150
+    # 各节点级超时（秒）。research 的 reason 故意比其它节点宽：
+    # 主力模型是 CPU 上的 deepseek-r1:7b，思维链 + 千字报告实测要 2~4 分钟，
+    # 90 秒会把正常任务全杀成 timeout；这里取「正常最慢耗时的约 1.5 倍」。
+    node_timeout_search: int = 30
+    node_timeout_retrieve: int = 45
+    node_timeout_reason: int = 300
+    node_timeout_diagram: int = 90
+    node_timeout_export: int = 150
+    # 流式调用的静默判定（秒）：首块到达前允许更久，因为还要叠加换模耗时；
+    # 首块红线 = llm_first_token_seconds + llm_load_allowance（见 llm_first_budget）
+    llm_first_token_seconds: int = 60
+    llm_load_allowance: int = 150
+    llm_stall_seconds: int = 90
+    # 输出长度硬上限（治本：7B 一轮写太多必然被 num_ctx 截断）
+    max_tokens_report: int = 1200
+    max_tokens_diagram: int = 600
+    max_tokens_summary: int = 1200
+
     # ===== 模块十：深度联网文献分析 + PDF 导出 =====
     # Tavily Search API key（约 1000 credits/月）。留空 = 跳过联网检索，只用文献原文分析。
     tavily_api_key: str = ""
@@ -120,10 +143,69 @@ class Settings(BaseSettings):
             errors.append("IMAGE_BACKEND_URL 必须是 http(s)://host:port 或留空")
         if self.image_timeout <= 0:
             errors.append("IMAGE_TIMEOUT 必须为正（秒）")
+        if self.watchdog_period_seconds < 5:
+            errors.append("WATCHDOG_PERIOD_SECONDS 不得小于 5")
+        if self.job_idle_seconds < 10:
+            errors.append("JOB_IDLE_SECONDS 不得小于 10")
+        for name, val in (("NODE_TIMEOUT_SEARCH", self.node_timeout_search),
+                          ("NODE_TIMEOUT_RETRIEVE", self.node_timeout_retrieve),
+                          ("NODE_TIMEOUT_REASON", self.node_timeout_reason),
+                          ("NODE_TIMEOUT_DIAGRAM", self.node_timeout_diagram),
+                          ("NODE_TIMEOUT_EXPORT", self.node_timeout_export),
+                          ("LLM_FIRST_TOKEN_SECONDS", self.llm_first_token_seconds),
+                          ("LLM_LOAD_ALLOWANCE", self.llm_load_allowance),
+                          ("LLM_STALL_SECONDS", self.llm_stall_seconds),
+                          ("MAX_TOKENS_REPORT", self.max_tokens_report),
+                          ("MAX_TOKENS_DIAGRAM", self.max_tokens_diagram),
+                          ("MAX_TOKENS_SUMMARY", self.max_tokens_summary)):
+            if val <= 0:
+                errors.append(f"{name} 必须为正（秒/字）")
+        if self.llm_stall_seconds >= self.node_timeout_reason:
+            errors.append("LLM_STALL_SECONDS 必须小于 NODE_TIMEOUT_REASON，否则节点超时永远不生效")
         if errors:
             for e in errors:
                 logger.error("配置错误: %s", e)
             raise ValueError("; ".join(errors))
+
+    # ------------------------------------------------------------------ 熔断预算
+
+    def llm_first_budget(self) -> float:
+        """模型首块红线：等首 token + 允许换模加载，避免把正常换模误判成挂起。"""
+        return float(self.llm_first_token_seconds + self.llm_load_allowance)
+
+    def node_timeouts(self) -> dict[str, float]:
+        return {
+            "search": float(self.node_timeout_search),
+            "retrieve": float(self.node_timeout_retrieve),
+            "reason": float(self.node_timeout_reason),
+            "diagram": float(self.node_timeout_diagram),
+            "export": float(self.node_timeout_export),
+            "audit": 30.0,
+            "format": float(self.node_timeout_reason),
+            "attach": float(self.node_timeout_retrieve),
+            "index": 120.0,
+            "load": 60.0,
+            "plot": 120.0,
+        }
+
+    def job_budget(self, kind: str) -> float:
+        """单个任务的墙上时间预算：所有节点超时之和 + 排队余量。
+
+        看门狗与前端熔断都以它为准，避免出现「后端还在正常跑、前端先判死」。
+        同时受 JOB_TIMEOUT_SECONDS 封顶，防止有人把节点超时调得离谱。
+        """
+        nt = self.node_timeouts()
+        plan = {
+            "chat": ("attach", "reason", "audit"),
+            "research": ("search", "retrieve", "reason", "diagram", "export"),
+            "lit-guide": ("index", "retrieve", "reason", "audit", "export"),
+            "knowledge-front": ("reason", "format", "audit", "export"),
+            "food": ("reason", "format", "export"),
+            "inspiration": ("reason", "audit", "export"),
+            "chart": ("load", "plot", "export"),
+        }.get(kind, ("reason",))
+        total = sum(nt[s] for s in plan) + 60.0
+        return max(60.0, min(float(self.job_timeout_seconds), total))
 
 
 def load_settings() -> Settings:

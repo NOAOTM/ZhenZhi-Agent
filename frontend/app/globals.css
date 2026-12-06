@@ -793,6 +793,7 @@ button.workspace-card { font: inherit; color: inherit; text-align: left; width: 
 .tp-dot.tp-running { background: var(--color-settings); animation: tp-pulse 1.4s ease-in-out infinite; }
 .tp-dot.tp-done { background: var(--color-primary); }
 .tp-dot.tp-error { background: var(--color-danger); }
+.tp-dot.tp-timeout { background: #d97706; }
 .tp-dot.tp-cancelled { background: var(--color-text-faint); }
 @keyframes tp-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .tp-kind { flex-shrink: 0; font-weight: var(--fw-semibold); }
@@ -893,6 +894,8 @@ button.workspace-card { font: inherit; color: inherit; text-align: left; width: 
 /* ===== 失败任务：面板标红 ===== */
 .tp-line.is-error { color: var(--color-danger); display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .tp-retry { margin-left: auto; }
+/* 两个重试按钮并排时，只有第一个抢右侧空间，第二个跟在后面 */
+.tp-retry + .tp-retry { margin-left: 0; }
 
 /* ===== 后台思考悬浮小窗 ===== */
 .tw {
@@ -912,6 +915,7 @@ button.workspace-card { font: inherit; color: inherit; text-align: left; width: 
 .tw-dot.tw-running { background: var(--color-settings); animation: tp-pulse 1.4s ease-in-out infinite; }
 .tw-dot.tw-done { background: var(--color-primary); }
 .tw-dot.tw-error { background: var(--color-danger); }
+.tw-dot.tw-timeout { background: #d97706; }
 .tw-dot.tw-cancelled { background: var(--color-text-faint); }
 .tw-title { font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--color-text); }
 .tw-kind { font-size: var(--fs-xs); color: var(--color-text-faint); }

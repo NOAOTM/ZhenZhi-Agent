@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { artifactUrl } from '@/lib/api';
+import { artifactUrl, jobBreakMs } from '@/lib/api';
 import { JobRuntime } from './Jobs';
 import { Icon } from './Icons';
 
@@ -29,12 +29,15 @@ function fmtSec(n: number): string {
 
 /**
  * 任务步骤进度面板：默认折叠为一行摘要，点击展开查看每一步。
- * 任务从 running 变为 done 时自动折叠；变为 error 时自动展开并给出重试。
+ * running → done 自动折叠；error / timeout 自动展开并给出可点的重试按钮，
+ * 绝不允许出现「无限转圈且没有任何出口」的状态。
  */
-export default function TaskProgressPanel({ job, onCancel, onRetry, artifactNames }: {
+export default function TaskProgressPanel({ job, onCancel, onRetry, onRetryShorter, artifactNames }: {
   job: JobRuntime;
   onCancel?: () => void;
   onRetry?: () => void;
+  /** 超时专用：去掉附件、降档重试 */
+  onRetryShorter?: () => void;
   artifactNames?: { name: string; url: string }[];
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -48,10 +51,10 @@ export default function TaskProgressPanel({ job, onCancel, onRetry, artifactName
     return () => clearInterval(t);
   }, [job.status]);
 
-  // running -> done 时自动折叠（仅在展开状态下折叠一次）；失败时强制展开，红色 + 重试
+  // running -> done 时自动折叠（仅在展开状态下折叠一次）；失败/超时时强制展开，红色 + 重试
   useEffect(() => {
     if (prevStatus.current === 'running' && job.status === 'done' && expanded) setExpanded(false);
-    if (job.status === 'error') setExpanded(true);
+    if (job.status === 'error' || job.status === 'timeout') setExpanded(true);
     prevStatus.current = job.status;
   }, [job.status, expanded]);
 
@@ -71,6 +74,9 @@ export default function TaskProgressPanel({ job, onCancel, onRetry, artifactName
     ? (now - job.startedAt) / 1000
     : job.endedAt ? (job.endedAt - job.startedAt) / 1000 : null;
   const eta = job.progress?.etaSeconds ?? null;
+  const breakSec = Math.round(jobBreakMs(job.kind) / 1000);
+  // 到预算 80% 就先打招呼，而不是等熔断那一刻才告诉用户
+  const nearing = running && elapsedSec != null && elapsedSec > breakSec * 0.8;
 
   let summary: React.ReactNode;
   if (job.status === 'done') {
@@ -95,6 +101,21 @@ export default function TaskProgressPanel({ job, onCancel, onRetry, artifactName
         )}
       </span>
     );
+  } else if (job.status === 'timeout') {
+    summary = (
+      <span className="tp-line is-error">
+        ⏱ 任务超时{job.error ? `：${job.error}`
+          : `：已超过 ${breakSec} 秒仍未完成，前端已停止等待`}
+        {onRetry && (
+          <button className="btn-secondary tp-retry" type="button" onClick={onRetry}>重试</button>
+        )}
+        {onRetryShorter && (
+          <button className="btn-secondary tp-retry" type="button" onClick={onRetryShorter}>
+            缩短文献后重试
+          </button>
+        )}
+      </span>
+    );
   } else if (job.status === 'cancelled') {
     summary = <span className="tp-line">⏹ 任务已取消</span>;
   } else {
@@ -104,6 +125,8 @@ export default function TaskProgressPanel({ job, onCancel, onRetry, artifactName
         {totalSteps > 0 && currentStep?.name && ' · '}
         {currentStep?.name || '运行中'}
         {eta != null && ` · 预计剩余 ~${fmtSec(eta)}s`}
+        {elapsedSec != null && ` · 已用 ${fmtSec(elapsedSec)}s`}
+        {nearing && ` · 接近 ${breakSec}s 上限，超时将自动结束`}
       </span>
     );
   }

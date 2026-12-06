@@ -26,15 +26,19 @@ class ResearchRequest(BaseModel):
 
 class ResearchResult(BaseModel):
     task_id: str
-    status: str = Field(description="running / done / error / cancelled")
+    status: str = Field(description="running / done / error / timeout / cancelled")
     title: str = ""
     markdown: str = ""
     mermaid: str = ""
-    pdf_url: str = ""
+    pdf_url: str | None = Field(default=None,
+                                description="PDF 访问路径；导出失败时为 null，原因见 pdf_error")
+    pdf_error: str = Field(default="", description="PDF 导出失败原因（正文与逻辑图不受影响）")
+    diagram_error: str = Field(default="", description="逻辑图未生成/自检未通过的原因")
     error: str = ""
     sources: list[dict] = Field(default_factory=list)
     model: str = ""
     llm_status: str = ""
+    elapsed_seconds: float = 0.0
     progress: dict | None = None
     steps: list[dict] = Field(default_factory=list)
 
@@ -101,7 +105,8 @@ def research_result(task_id: str, request: Request):
     job = _own_job(task_id, u["id"])
     res = db.job_result(task_id)
     error = res.get("error") or ""
-    if job["status"] in ("error", "cancelled") and not res:
+    if job["status"] in ("error", "cancelled", "timeout") and not res.get("error"):
+        # 任务在写出 result 之前就中断（致命节点超时/看门狗回收）：从事件流里找回那句中文提示
         for ev in reversed(db.job_events_from(task_id, 1)):
             if ev.get("type") in ("error", "cancelled"):
                 error = ev.get("message") or ("任务已取消" if ev.get("type") == "cancelled" else "")
@@ -111,11 +116,14 @@ def research_result(task_id: str, request: Request):
         title=res.get("title") or "",
         markdown=res.get("markdown") or "",
         mermaid=res.get("mermaid") or "",
-        pdf_url=res.get("pdf_url") or "",
+        pdf_url=res.get("pdf_url") or None,
+        pdf_error=res.get("pdf_error") or "",
+        diagram_error=res.get("diagram_error") or "",
         error=error or "",
         sources=res.get("sources") or [],
         model=res.get("model") or "",
         llm_status=res.get("llm_status") or "",
+        elapsed_seconds=float(job["updated_at"] - job["created_at"]),
     )
 
 

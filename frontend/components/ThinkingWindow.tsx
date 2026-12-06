@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { JobStep } from '@/lib/api';
+import { JobStep, jobStatusLabel } from '@/lib/api';
 import { JobRuntime, useJobs } from './Jobs';
 import { Icon } from './Icons';
 
@@ -79,8 +79,8 @@ export default function ThinkingWindow() {
   const chars = job.content.length + job.reasoning.length;
   const eta = job.progress?.etaSeconds ?? null;
   const pct = running ? (job.progress?.percent ?? 0) : job.status === 'done' ? 100 : job.progress?.percent ?? 0;
-  const statusText = running ? '思考中' : job.status === 'done' ? '已完成'
-    : job.status === 'cancelled' ? '已取消' : '出错';
+  const failed = job.status === 'error' || job.status === 'timeout';
+  const statusText = running ? '思考中' : jobStatusLabel(job.status);
 
   const onPointerDown = (e: React.PointerEvent) => {
     dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y };
@@ -137,7 +137,9 @@ export default function ThinkingWindow() {
               ? <>第 {cur?.stepIndex || job.progress?.currentStep || 1}/{steps.length || job.progress?.totalSteps || 1} 步 · {cur?.name || '准备中'}
                   {eta != null && ` · 约剩 ${sec(eta)}`}</>
               : job.status === 'done' ? `已完成 · 用时 ${sec(used)}`
-                : job.status === 'cancelled' ? '任务已取消' : (job.error || '任务未完成')}
+                : job.status === 'cancelled' ? '任务已取消'
+                : job.status === 'timeout' ? '任务超时 · 已停止等待'
+                : (job.error || '任务未完成')}
           </span>
           <span className="tw-mini-go">查看 ›</span>
         </button>
@@ -185,7 +187,7 @@ export default function ThinkingWindow() {
           </div>
           <div className="tw-console">
             <span>Keyan.Think({job.kind})</span>
-            <span className={running ? 'is-run' : job.status === 'error' ? 'is-err' : 'is-ok'}>
+            <span className={running ? 'is-run' : failed ? 'is-err' : 'is-ok'}>
               {running ? 'RUNNING' : job.status.toUpperCase()}
             </span>
             <span>Time: {sec(used)} · chars: {fmt(chars)}{job.model ? ` · ${job.model}` : ''}</span>

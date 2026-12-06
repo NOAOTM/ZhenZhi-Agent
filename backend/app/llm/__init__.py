@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from typing import AsyncIterator
 
@@ -24,14 +25,18 @@ class OpenAICompatAdapter(LLMAdapter):
         self.error = None if self.ok else "缺少 OPENAI_API_KEY"
 
     async def chat(self, messages: list[dict], schema: dict | None = None,
-                   stream: bool = False, **opts) -> dict:
+                   stream: bool = False, *, num_predict: int | None = None,
+                   timeout: float | None = None, **opts) -> dict:
         payload = {"model": self.s.openai_model,
                    "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
                    "temperature": self.s.ollama_temperature}
+        if num_predict:
+            payload["max_tokens"] = int(num_predict)
         if schema is not None:
             payload["response_format"] = {"type": "json_object"}
         try:
-            r = await self.client.post("/chat/completions", json=payload)
+            kw = {"timeout": timeout} if timeout else {}
+            r = await self.client.post("/chat/completions", json=payload, **kw)
             r.raise_for_status()
             msg = r.json()["choices"][0]["message"]
             result = {"role": "assistant", "content": msg.get("content", ""),
@@ -85,52 +90,72 @@ class LLMService:
 
     async def chat(self, task: str, messages: list[dict],
                    schema: dict | None = None, level: str = "standard",
-                   override: str | None = None) -> dict:
+                   override: str | None = None, *,
+                   num_predict: int | None = None,
+                   timeout: float | None = None) -> dict:
+        # 超时/网络异常也要走降级链：只捕 LLMError 会让上层的 await 永远挂着。
         if self.scheduler:
             try:
-                result = await self.scheduler.chat(task, messages, schema, level, override)
+                result = await self.scheduler.chat(task, messages, schema, level, override,
+                                                   num_predict=num_predict, timeout=timeout)
                 self.degraded_reason = None
                 return result
-            except LLMError as exc:
-                logger.warning("降级: ollama 不可用 -> 下一级 (%s)", exc)
-                self.degraded_reason = str(exc)
+            except (LLMError, asyncio.TimeoutError, httpx.HTTPError) as exc:
+                logger.warning("降级: ollama 不可用 -> 下一级 (%s: %s)", type(exc).__name__, exc)
+                self.degraded_reason = f"{type(exc).__name__}: {exc}"
         if self.openai and self.openai.ok:
             try:
-                result = await self.openai.chat(messages, schema)
+                result = await self.openai.chat(messages, schema, num_predict=num_predict,
+                                                timeout=timeout)
                 logger.warning("已降级到 openai_compat")
                 self.degraded_reason = "本地模型不可用，已切换云端兼容接口"
                 result["degraded_reason"] = self.degraded_reason
                 return result
-            except LLMError as exc:
-                logger.warning("降级: openai_compat 不可用 -> mock (%s)", exc)
-                self.degraded_reason = str(exc)
+            except (LLMError, asyncio.TimeoutError, httpx.HTTPError) as exc:
+                logger.warning("降级: openai_compat 不可用 -> mock (%s: %s)",
+                               type(exc).__name__, exc)
+                self.degraded_reason = f"{type(exc).__name__}: {exc}"
         self.mock.degraded_reason = self.degraded_reason or "LLM_MODE=mock"
         return await self.mock.chat(messages, schema)
 
     async def stream(self, task: str, messages: list[dict],
                      level: str = "standard",
-                     override: str | None = None) -> AsyncIterator[dict]:
+                     override: str | None = None, *,
+                     num_predict: int | None = None,
+                     stall_seconds: float | None = None) -> AsyncIterator[dict]:
         if self.scheduler:
             try:
                 got_any = False
-                async for ev in self.scheduler.stream(task, messages, level, override):
+                async for ev in self.scheduler.stream(
+                        task, messages, level, override,
+                        num_predict=num_predict, stall_seconds=stall_seconds):
                     got_any = True
                     yield ev
                 if got_any:
                     self.degraded_reason = None
                     return
-            except LLMError as exc:
-                logger.warning("流式降级: ollama 不可用 -> 下一级 (%s)", exc)
-                self.degraded_reason = str(exc)
+                # 一条 delta 都没吐就结束：等同于上游不可用，必须降级而不是让任务空跑
+                raise LLMError("本地模型未返回任何内容")
+            except (LLMError, asyncio.TimeoutError, httpx.HTTPError) as exc:
+                if got_any:
+                    # 已经吐过内容：换模型重跑会把正文输出两遍，只能如实中断，让上层带部分结果收口
+                    logger.warning("流式中断（已输出部分内容，不重跑）: %s: %s",
+                                   type(exc).__name__, exc)
+                    self.degraded_reason = f"{type(exc).__name__}: {exc}"
+                    raise
+                logger.warning("流式降级: ollama 不可用 -> 下一级 (%s: %s)",
+                               type(exc).__name__, exc)
+                self.degraded_reason = f"{type(exc).__name__}: {exc}"
                 yield {"type": "notice", "message": "本地模型暂不可用，已降级兜底"}
         if self.openai and self.openai.ok:
             try:
-                async for ev in self.openai.stream_chat(messages):
+                async for ev in self.openai.stream_chat(messages, num_predict=num_predict):
                     yield ev
                 return
-            except LLMError as exc:
-                logger.warning("流式降级: openai_compat 不可用 -> mock (%s)", exc)
-                self.degraded_reason = str(exc)
+            except (LLMError, asyncio.TimeoutError, httpx.HTTPError) as exc:
+                logger.warning("流式降级: openai_compat 不可用 -> mock (%s: %s)",
+                               type(exc).__name__, exc)
+                self.degraded_reason = f"{type(exc).__name__}: {exc}"
         self.mock.degraded_reason = self.degraded_reason or "LLM_MODE=mock"
         async for ev in self.mock.stream_chat(messages):
             yield ev

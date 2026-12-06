@@ -69,10 +69,21 @@ async def lifespan(app: FastAPI):
     warmup_task = asyncio.create_task(app.state.llm.warmup())
     app.state.warmup_task = warmup_task
     cleaner = asyncio.create_task(_cleanup_loop())
+    # 看门狗必须比任何任务先起：进程重启后库里可能还留着上一世代的 running 僵尸
+    watchdog = asyncio.create_task(jobs.watchdog_loop())
+    app.state.watchdog_task = watchdog
+    writable = storage.reports_probe()
+    app.state.reports_error = writable
+    if writable:
+        logger.error("报告目录不可写，PDF 导出将自动降级为 Markdown：%s", writable)
     logger.info("后端已启动 (runtime=%s llm=%s db=%s)",
                 settings.backend_runtime, settings.llm_mode, settings.db_mode)
+    logger.info("熔断预算：静默 %.0fs / 看门狗周期 %.0fs / 节点超时 %s",
+                settings.job_idle_seconds, settings.watchdog_period_seconds,
+                settings.node_timeouts())
     yield
     cleaner.cancel()
+    watchdog.cancel()
     warmup_task.cancel()
     await web_search.aclose()
     await image_gen.aclose()
@@ -157,7 +168,17 @@ async def health():
                    "pdf": {"engine": settings.pdf_engine,
                            "retain_hours": settings.report_retain_hours,
                            "min_free_mem_mb": settings.min_free_mem_mb,
-                           "weasyprint_ready": pdf_report.weasyprint_ready()},
+                           "weasyprint_ready": pdf_report.weasyprint_ready(),
+                           "reports_writable": getattr(app.state, "reports_error", "") == "",
+                           "reports_error": getattr(app.state, "reports_error", "")},
+                   "limits": {"watchdog_period_seconds": settings.watchdog_period_seconds,
+                              "job_idle_seconds": settings.job_idle_seconds,
+                              "job_timeout_seconds": settings.job_timeout_seconds,
+                              "node_timeouts": settings.node_timeouts(),
+                              "job_budget": {k: round(settings.job_budget(k)) for k in
+                                             ("chat", "research", "lit-guide",
+                                              "knowledge-front", "food", "inspiration",
+                                              "chart")}},
                    "image": image_gen.status()},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)

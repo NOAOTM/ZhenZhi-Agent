@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { JobKind, artifactUrl } from '@/lib/api';
+import { JobKind, artifactUrl, jobStatusLabel } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
@@ -181,15 +181,13 @@ export default function KnowledgeBlog() {
         <main className="blog-main">
           {job && (
             <div className="blog-statusbar">
-              <span className={`blog-badge ${job.status}`}>
-                {job.status === 'running' ? '生成中' : job.status === 'done' ? '已完成' : job.status === 'error' ? '失败' : '已取消'}
-              </span>
+              <span className={`blog-badge ${job.status}`}>{jobStatusLabel(job.status)}</span>
               {job.model && <span className="blog-status-model">{job.model}</span>}
               <span className="blog-status-spacer" />
               {running && (
                 <button className="blog-btn" type="button" onClick={() => void cancel(job.id)}>取消任务</button>
               )}
-              {(job.status === 'error' || job.status === 'cancelled') && (
+              {(job.status === 'error' || job.status === 'cancelled' || job.status === 'timeout') && (
                 <button className="blog-btn" type="button" onClick={() => void retry()}>
                   <Icon name="refresh" size={13} /> 重试
                 </button>
@@ -235,6 +233,12 @@ export default function KnowledgeBlog() {
           )}
 
           {job?.status === 'cancelled' && !posts && <div className="blog-notice">任务已取消，可点击「重试」重新生成。</div>}
+
+          {job?.status === 'timeout' && !posts && (
+            <div className="blog-error">
+              {job.error || '任务超时未返回，可点击「重试」重新生成（后端已自动收口，不会继续占用算力）。'}
+            </div>
+          )}
 
           {reading && (
             <article className="blog-card blog-article">

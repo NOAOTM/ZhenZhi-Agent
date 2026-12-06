@@ -61,8 +61,8 @@ def configure(settings: Settings) -> None:
     if old is not None:
         try:
             asyncio.get_running_loop().create_task(old.aclose())
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            logger.debug("旧文生图客户端未能异步关闭（无运行循环）：%s", exc)
     logger.info("文生图已配置 enabled=%s base=%s timeout=%ds",
                 _cfg["configured"], base or "-", int(_cfg["timeout"]))
 
@@ -73,8 +73,9 @@ async def aclose() -> None:
     if client is not None:
         try:
             await client.aclose()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("文生图客户端关闭异常（进程正在退出）：%s: %s",
+                           type(exc).__name__, exc)
 
 
 def status() -> dict:

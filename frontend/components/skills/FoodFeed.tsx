@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { artifactUrl } from '@/lib/api';
+import { artifactUrl, jobStatusLabel } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
@@ -255,14 +255,14 @@ export default function FoodFeed() {
       {job && (
         <div className="food-status">
           <span className={`food-badge ${job.status}`}>
-            {running ? '生成中' : done ? '已完成' : job.status === 'error' ? '失败' : '已取消'}
+            {running ? '生成中' : done ? '已完成' : jobStatusLabel(job.status)}
           </span>
           {job.model && <span className="food-status-model">{job.model}</span>}
           <span className="food-status-spacer" />
           {running && (
             <button className="food-btn" type="button" onClick={() => void cancel(job.id)}>取消任务</button>
           )}
-          {job.status === 'error' && (
+          {(job.status === 'error' || job.status === 'timeout') && (
             <button className="food-btn" type="button" onClick={() => void runPayload(job.payload)}>重试</button>
           )}
           {done && job.artifacts.map(a => (
@@ -337,6 +337,11 @@ export default function FoodFeed() {
 
           {job?.status === 'cancelled' && !notes && (
             <div className="food-empty">任务已取消。</div>
+          )}
+          {job?.status === 'timeout' && !notes && (
+            <div className="food-empty">
+              {job.error || '任务超时未返回，可点击「重试」重新生成（后端已自动收口，不会继续占用算力）。'}
+            </div>
           )}
         </div>
 

@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  FileMeta, JobArtifact, Stats, artifactUrl, fetchJobs, fetchStats, listFiles,
+  FileMeta, JobArtifact, Stats, artifactUrl, fetchJobs, fetchStats, jobStatusLabel, listFiles,
 } from '@/lib/api';
 import { JOB_LABELS, MODULES, MORE_SKILLS } from '@/lib/modules';
 import { Icon } from './Icons';
@@ -107,7 +107,7 @@ export function JobsPanel({ onClose }: { onClose: () => void }) {
         {list.map(j => (
           <div key={j.id} className="job-row">
             <span className={`job-badge ${j.status}`}>
-              {j.status === 'running' ? '运行中' : j.status === 'done' ? '已完成' : j.status === 'error' ? '失败' : '已取消'}
+              {jobStatusLabel(j.status)}
             </span>
             <span className="job-kind">{JOB_LABELS[j.kind]}</span>
             <span className="job-preview">

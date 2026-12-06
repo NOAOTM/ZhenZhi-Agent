@@ -84,6 +84,13 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   五步全部复用折叠进度面板与思考浮窗；报告正文在对话里按 Markdown 渲染，产物面板给出 PDF 下载/在线预览、Markdown、逻辑图源文件与参考来源。
   未配 `TAVILY_API_KEY`、内存不足或 WeasyPrint 依赖缺失时，步骤显示为 `⏭ 已跳过` 并写明原因，绝不编造来源或假装已导出。
   PDF 落在 `data/reports/{task_id}/`，默认保留 24 小时后由后台清理任务删除（`REPORT_RETAIN_HOURS`）。
+- **任务死锁熔断（不会无限转圈）**：任务状态机只有 `pending → running → done|error|timeout|cancelled` 四个终态。
+  外部调用全部带节点级超时（`NODE_TIMEOUT_SEARCH/RETRIEVE/REASON/DIAGRAM/EXPORT`），任务体 `try/except/finally`
+  在 `finally` 里兜底写终态，另有后台看门狗每 `WATCHDOG_PERIOD_SECONDS` 扫描一次，把连续 `JOB_IDLE_SECONDS`
+  没有任何进度事件、或总耗时超过该板块熔断预算的 running 任务强制收口为 `timeout` 并推 error 事件。
+  前端拿 `terminal_status` 区分「失败/超时」，指数退避重连（1s→2s→3s→封顶 5s），到预算自动停表，
+  超时卡片带「重试」与「缩短文献后重试」（后者去附件 + 降为轻量档）。模型无响应时不再整段作废：
+  已流出的正文会被保留并继续出报告，只在 `notice` 里如实说明截断原因。
 - **AI 文生图**（模块十一）：侧栏「更多技能 → AI 文生图」调用本地 sd-cpp（A1111 兼容接口），
   超时固定 **180 秒**（纯 CPU 单张约 1~2 分钟，出图并发为 1），生成中按钮置灰并显示等待文案与计时，
   完成后可直接保存到本地，历史记录支持删除。未配 `IMAGE_BACKEND_URL` 时页面直接说明原因，不报错。
@@ -103,6 +110,8 @@ scripts\doctor.bat
 ```bat
 curl http://localhost:8100/health
 :: config.search.enabled / config.pdf.weasyprint_ready / config.image.configured
+:: 熔断是否生效：config.pdf.reports_writable（PDF 目录可写）/ config.limits.node_timeouts / config.limits.job_budget
+:: 收口痕迹：docker logs -f keyan-backend | findstr /C:"[WATCHDOG]" /C:"[NODE" /C:"CRASHED"
 ```
 
 ## 目录
@@ -125,4 +134,8 @@ scripts/    start/stop/logs/reset/doctor
 - 「允许联网检索」偏好现在对**深度联网分析**流程真实生效（关闭后只分析上传文献）；普通对话仍受本地模型限制，Ollama 侧本身不联网，提示词里只会声明这一点。
 - 深度分析依赖第三方 Tavily（需自行注册取 key）与本机/容器内的 sd-cpp 服务，两者都是可选项：任一缺失时对应功能如实降级，其余功能不受影响。
 - 报告 PDF 依赖系统字体与 Cairo/Pango（镜像已装 `fonts-noto-cjk` 等）；若 WeasyPrint 加载失败会自动改用 matplotlib 排版，字体观感略有差异。
+- 4 核 8G 纯 CPU 跑 deepseek-r1:7b 时，一篇 1000 字报告本身就要 2~4 分钟，所以熔断阈值按真实算力设为
+  「reason 节点 300s / 深度分析整任务约 675s」而不是提示词里建议的 90s/180s——阈值调到几分钟以上才是回避问题，
+  所有数字都可用 `NODE_TIMEOUT_*`、`JOB_IDLE_SECONDS`、`JOB_TIMEOUT_SECONDS` 覆盖，前端会自动跟随 `/health` 的预算。
+  超时/失败时已产出的正文不会丢，面板会保留部分内容并给出降档建议。
 - 额度「300万」与在线客服为界面展示元素，无计费/客服后端。

@@ -123,13 +123,19 @@ class OllamaAdapter(LLMAdapter):
             reasoning = (reasoning + "\n" + extra).strip()
         return cleaned, reasoning.strip()
 
-    def _options(self, num_ctx: int | None = None) -> dict:
-        return {
+    def _options(self, num_ctx: int | None = None,
+                 num_predict: int | None = None) -> dict:
+        opts = {
             "temperature": self.s.ollama_temperature,
             "num_ctx": num_ctx or self.s.ollama_num_ctx,
             "top_p": self.s.ollama_top_p,
             "repeat_penalty": self.s.ollama_repeat_penalty,
         }
+        # 主动限输出：不限 num_predict 时 Ollama 会一直生成到 num_ctx 撑爆，
+        # 表现为「几十秒没结果 + 尾部被截断」，是任务假死的主要来源之一。
+        if num_predict:
+            opts["num_predict"] = int(max(64, num_predict))
+        return opts
 
     def _dump_failure(self, raw: str) -> None:
         try:
@@ -139,11 +145,33 @@ class OllamaAdapter(LLMAdapter):
         except Exception as exc:
             logger.warning("落盘原始响应失败: %s", exc)
 
+    def _predict(self, trimmed: list[dict], num_predict: int | None,
+                 think: bool | None) -> int | None:
+        """把期望输出量折算成 num_predict，并按 num_ctx 剩余空间夹紧。
+
+        两个坑：① 推理模型的思维链同样计入 num_predict，只按正文字数设上限会把报告截断；
+        ② num_ctx 是输入+输出的总窗口（本项目锁 4096，6GB 显存红线），不夹紧就是必然截断。
+        """
+        if not num_predict:
+            return None
+        want = int(num_predict * (2.2 if think is not False else 1.0))
+        used = sum(_est_tokens(m.get("content", "")) for m in trimmed)
+        room = int(self.s.ollama_num_ctx) - used - 96
+        if room < 128:
+            logger.warning("输入约 %d tokens，num_ctx=%d 已无输出余量，仅保留 128",
+                           used, self.s.ollama_num_ctx)
+            return 128
+        if want > room:
+            logger.warning("输出上限 %d 超过窗口余量 %d，按余量夹紧（输入偏长）", want, room)
+            return room
+        return want
+
     # ---------- 非流式 ----------
     async def chat(self, messages: list[dict], schema: dict | None = None,
                    stream: bool = False, *, model: str | None = None,
                    think: bool | None = None, keep_alive: str | None = None,
-                   num_ctx: int | None = None) -> dict:
+                   num_ctx: int | None = None, num_predict: int | None = None,
+                   timeout: float | None = None) -> dict:
         model = model or self.s.ollama_model_fast
         keep_alive = keep_alive or self.s.ollama_keep_alive
         trimmed, truncated = self._trim(messages)
@@ -152,7 +180,7 @@ class OllamaAdapter(LLMAdapter):
             "messages": trimmed,
             "stream": False,
             "keep_alive": keep_alive,
-            "options": self._options(num_ctx),
+            "options": self._options(num_ctx, self._predict(trimmed, num_predict, think)),
         }
         if think is not None:
             payload["think"] = think
@@ -162,10 +190,11 @@ class OllamaAdapter(LLMAdapter):
         last_exc: Exception | None = None
         for attempt in range(self.s.max_retries + 1):
             try:
-                r = await self.client.post("/api/chat", json=payload)
+                kw = {"timeout": timeout} if timeout else {}
+                r = await self.client.post("/api/chat", json=payload, **kw)
                 if r.status_code == 400 and "think" in r.text and "think" in payload:
                     payload.pop("think")
-                    r = await self.client.post("/api/chat", json=payload)
+                    r = await self.client.post("/api/chat", json=payload, **kw)
                 r.raise_for_status()
                 data = r.json()
                 content, reasoning = self._unpack(data.get("message", {}))
@@ -227,7 +256,9 @@ class OllamaAdapter(LLMAdapter):
     # ---------- 流式 ----------
     async def stream_chat(self, messages: list[dict], *, model: str | None = None,
                           think: bool | None = None,
-                          keep_alive: str | None = None) -> AsyncIterator[dict]:
+                          keep_alive: str | None = None,
+                          num_predict: int | None = None,
+                          stall_seconds: float | None = None) -> AsyncIterator[dict]:
         model = model or self.s.ollama_model_fast
         keep_alive = keep_alive or self.s.ollama_keep_alive
         trimmed, truncated = self._trim(messages)
@@ -236,17 +267,22 @@ class OllamaAdapter(LLMAdapter):
             "messages": trimmed,
             "stream": True,
             "keep_alive": keep_alive,
-            "options": self._options(),
+            "options": self._options(None, self._predict(trimmed, num_predict, think)),
         }
         if think is not None:
             payload["think"] = think
+        # 流式的 read 超时是「相邻两个数据块的最大间隔」，不是整段生成的总时长：
+        # 把它设成停顿阈值，模型真挂起时 httpx 自己就会断，不需要外层无限 await。
+        kw = ({"timeout": httpx.Timeout(stall_seconds, connect=10.0)}
+              if stall_seconds else {})
         try:
-            async with self.client.stream("POST", "/api/chat", json=payload) as r:
+            async with self.client.stream("POST", "/api/chat", json=payload, **kw) as r:
                 if r.status_code == 400:
                     body = (await r.aread()).decode("utf-8", "replace")
                     if "think" in body and "think" in payload:
                         payload.pop("think")
-                        async with self.client.stream("POST", "/api/chat", json=payload) as r2:
+                        async with self.client.stream("POST", "/api/chat", json=payload,
+                                                     **kw) as r2:
                             r2.raise_for_status()
                             async for ev in self._iter_stream(r2, model):
                                 yield ev

@@ -29,6 +29,20 @@ paths:
                       db_mode: { type: string }
                       max_upload_mb: { type: integer, description: 单个附件上限（MB），来自 MAX_UPLOAD_GB }
                       job_timeout_seconds: { type: integer, description: 任务硬超时（秒），来自 JOB_TIMEOUT_SECONDS }
+                      pdf:
+                        type: object
+                        description: 启动时探一次报告目录（不在每次请求里探），PDF 降级原因可直接读
+                        properties:
+                          reports_writable: { type: boolean }
+                          reports_error: { type: string, description: 空串=可写；否则为不可写的真实原因 }
+                      limits:
+                        type: object
+                        description: 熔断参数，前端 jobBreakMs() 据此对齐后端预算，避免「后端还在跑、前端先判死」
+                        properties:
+                          watchdog_period_seconds: { type: integer }
+                          job_idle_seconds: { type: integer, description: 连续无进度事件多久判僵尸 }
+                          node_timeouts: { type: object, description: search/retrieve/reason/diagram/export 各自的秒数上限 }
+                          job_budget: { type: object, description: 每个 kind 的整任务熔断预算（秒） }
         "503": { description: status=degraded, llm.ok=false, 响应体同上 }
   /api/chat:
     post:
@@ -153,15 +167,20 @@ paths:
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}
             etaSeconds 取值优先级：本次任务该步骤的实测耗时 > step_stats 表的指数平滑均值（样本≥3 才采信）
             > 代码内置估算表。步骤完成时把真实耗时写回 step_stats。
-            任务总耗时超过 JOB_TIMEOUT_SECONDS 时后端主动终止，推 error 事件并落库 status=error，
-            消息含「已自动终止」与降档建议，前端不会出现永远「进行中」的任务。
+            任务状态机只有四个终态：pending → running → (done | error | timeout | cancelled)。
+            终态保证有三层：① 节点级超时（NODE_TIMEOUT_*，含联网/LLM/渲染每一次外部调用）；
+            ② 任务级 try/except/finally，finally 里 _ensure_terminal 兜底写终态；
+            ③ 看门狗每 WATCHDOG_PERIOD_SECONDS 扫描一次，把「连续 JOB_IDLE_SECONDS 无任何进度事件」
+               或「总耗时超过该 kind 的熔断预算」的 running 任务强制落 timeout 并推 error 事件。
+            timeout 与 error 都以 {type:"error", message, terminal_status} 下发，前端据此停表，
+            不会出现永远「进行中」的任务。流式中途停顿且已有正文时，保留部分结果继续出报告（status=done + notice）。
             本端点不做 gzip 压缩（压缩会攒块、推高首字延迟）。
   /api/jobs/{id}/status:
     get:
       summary: 折叠后的任务快照（前端本地无 job 时用于恢复进度面板）
       responses:
         "200":
-          description: "{id,kind,status,steps:[…],progress,artifacts,error,elapsed_seconds,content_chars}"
+          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,content_chars}"
 
   # ===== 模块十：深度联网文献分析（传输层复用上面的 jobs/SSE，kind=research） =====
   /api/advanced-research:
@@ -189,7 +208,7 @@ paths:
         - { in: query, name: conversation_id, schema: { type: string } }
         - { in: query, name: limit, schema: { type: integer, default: 5, maximum: 20 } }
       responses:
-        "200": { description: "{items:[{task_id,status,query,title,pdf_url,has_result,created_at}]}" }
+        "200": { description: "{items:[{task_id,status(running|done|error|timeout|cancelled),query,title,pdf_url,has_result,created_at}]}" }
   /api/advanced-research/{task_id}:
     get:
       summary: 进度快照（内部转调 /api/jobs/{id}/status）
@@ -198,13 +217,16 @@ paths:
         "404": { description: 任务不存在或不属于当前用户 }
   /api/advanced-research/{task_id}/result:
     get:
-      summary: 结构化结果；任务失败时也会返回已完成的中间产物
+      summary: 结构化结果；任务失败/超时也会返回已完成的中间产物
       responses:
         "200":
           description: |
-            {task_id,status,title,markdown,mermaid,pdf_url,pdf_expired,error,
+            {task_id,status(running|done|error|timeout|cancelled),title,markdown,mermaid,
+             pdf_url(nullable),pdf_error,diagram_error,pdf_expired,error,elapsed_seconds,
              sources:[{title,url,snippet,score}],model,llm_status,conversation_id}
             未配置 TAVILY_API_KEY 时 sources 为空、status 仍为 done，error 里如实说明「跳过联网检索」。
+            PDF 渲染失败绝不判死整个任务：status 保持 done，pdf_url=null，pdf_error 写明原因，
+            Markdown 与 Mermaid 产物照常可下载。逻辑图同理走 diagram_error（超时/格式非法均降级为无图）。
   /api/reports/{jid}/{name}:
     get:
       summary: 下载/预览报告 PDF（name 固定 report.pdf）

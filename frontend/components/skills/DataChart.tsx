@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileMeta, artifactUrl, fileDownloadUrl, listFiles, uploadFile } from '@/lib/api';
+import { FileMeta, artifactUrl, fileDownloadUrl, jobStatusLabel, listFiles, uploadFile } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import { Icon } from '../Icons';
 
@@ -202,11 +202,13 @@ export default function DataChart() {
         <div className="skill-card">
           <div className="skill-out-head">
             <span className={`job-badge ${job.status}`}>
-              {job.status === 'running' ? '运行中' : job.status === 'done' ? '已完成' : job.status === 'error' ? '失败' : '已取消'}
+              {jobStatusLabel(job.status)}
             </span>
             <span className="toolbar-spacer" />
             {running && <button className="btn-secondary" type="button" onClick={() => void cancel(job.id)}>取消任务</button>}
-            {job.status === 'error' && <button className="btn-secondary" type="button" onClick={() => void submit()}>重试</button>}
+            {(job.status === 'error' || job.status === 'timeout') && (
+              <button className="btn-secondary" type="button" onClick={() => void submit()}>重试</button>
+            )}
           </div>
           {job.error && <div className="chat-error">{job.error}</div>}
           {running && !png && <div className="chat-notice">正在读取数据并渲染图表……</div>}

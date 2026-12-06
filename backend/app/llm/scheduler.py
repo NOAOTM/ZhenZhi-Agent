@@ -3,8 +3,10 @@ import logging
 import time
 from typing import AsyncIterator
 
+import httpx
+
 from ..config import Settings
-from .base import LLMError
+from .base import LLMError, LLMTimeout
 from .ollama import OllamaAdapter
 
 logger = logging.getLogger("keyan.llm.scheduler")
@@ -82,9 +84,11 @@ class Scheduler:
 
     async def chat(self, task: str, messages: list[dict],
                    schema: dict | None = None, level: str = "standard",
-                   override: str | None = None) -> dict:
+                   override: str | None = None, *,
+                   num_predict: int | None = None,
+                   timeout: float | None = None) -> dict:
         tier, think = self._route(task, level, override)
-        async with self.lock:
+        async with self._gate():
             try:
                 model = await self._ensure(tier)
             except Exception as exc:
@@ -97,21 +101,28 @@ class Scheduler:
             try:
                 return await self.adapter.chat(
                     messages, schema=schema, model=model, think=think,
-                    keep_alive=self._keep_alive(tier))
+                    keep_alive=self._keep_alive(tier),
+                    num_predict=num_predict, timeout=timeout)
             except LLMError:
                 if tier == "big":
                     logger.error("大模型推理不可用，降级到 fast")
                     model = await self._fallback_fast()
                     return await self.adapter.chat(
                         messages, schema=schema, model=model, think=False,
-                        keep_alive=self._keep_alive("fast"))
+                        keep_alive=self._keep_alive("fast"),
+                        num_predict=num_predict, timeout=timeout)
                 raise
+            except (asyncio.TimeoutError, httpx.HTTPError) as exc:
+                # 超时以前会直接冒泡，绕过整条降级链，让任务无限挂住
+                raise LLMTimeout(f"模型响应超时({type(exc).__name__})") from exc
 
     async def stream(self, task: str, messages: list[dict],
                      level: str = "standard",
-                     override: str | None = None) -> AsyncIterator[dict]:
+                     override: str | None = None, *,
+                     num_predict: int | None = None,
+                     stall_seconds: float | None = None) -> AsyncIterator[dict]:
         tier, think = self._route(task, level, override)
-        async with self.lock:
+        async with self._gate():
             try:
                 model = await self._ensure(tier)
             except Exception as exc:
@@ -122,10 +133,37 @@ class Scheduler:
                     yield {"type": "notice", "message": "推理模型暂不可用，已降级到轻量模型"}
                 else:
                     raise LLMError(f"模型加载失败: {exc}")
-            async for ev in self.adapter.stream_chat(
-                    messages, model=model, think=think,
-                    keep_alive=self._keep_alive(tier)):
-                yield ev
+            try:
+                async for ev in self.adapter.stream_chat(
+                        messages, model=model, think=think,
+                        keep_alive=self._keep_alive(tier),
+                        num_predict=num_predict, stall_seconds=stall_seconds):
+                    yield ev
+            except (asyncio.TimeoutError, httpx.HTTPError) as exc:
+                raise LLMTimeout(f"模型流式响应中断({type(exc).__name__})") from exc
+
+    def _gate(self):
+        """调度锁 + 排队时长告警：锁被一个卡死的任务长期占住时，日志里必须看得见。"""
+        outer = self
+
+        class _Gate:
+            def __init__(self):
+                self.t0 = 0.0
+
+            async def __aenter__(self):
+                self.t0 = time.monotonic()
+                await outer.lock.acquire()
+                wait = time.monotonic() - self.t0
+                if wait > 30:
+                    logger.warning("调度锁排队 %.1fs：有任务长期占用模型，后续请求在等锁", wait)
+                return self
+
+            async def __aexit__(self, *exc):
+                if outer.lock.locked():
+                    outer.lock.release()
+                return False
+
+        return _Gate()
 
     async def _fallback_fast(self) -> str:
         try:

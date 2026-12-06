@@ -4,6 +4,8 @@ import io
 import json
 import logging
 import time
+import traceback
+from typing import Callable
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -242,35 +244,135 @@ class StepTracker:
         self._push(terminal)
 
 
+async def _iter_guarded(agen, *, first_idle: float, idle: float, deadline: float,
+                        label: str, on_tick: Callable[[], None] | None = None):
+    """逐块消费异步生成器，同时给「首字等待 / 中途停顿 / 总时长」三条独立红线。
+
+    用 asyncio.wait 而不是 wait_for：wait_for 超时会把 CancelledError 抛进生成器
+    直接终结它，而模型「慢但在推进」时我们只想计时、不想打断输出。
+    on_tick 每拍调用一次，用来推心跳事件，前端就不会看到「永远进行中」。
+    """
+    pending: asyncio.Future | None = None
+    started = time.monotonic()
+    last = started
+    got_any = False
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(agen.__anext__())
+            now = time.monotonic()
+            if now > deadline:
+                limit = deadline - started
+                break_msg = f"{label} 超过 {int(limit)} 秒仍未完成"
+                pending.cancel()
+                raise asyncio.TimeoutError(break_msg)
+            slice_t = max(0.2, min(2.0, deadline - now))
+            done, _ = await asyncio.wait({pending}, timeout=slice_t)
+            if done:
+                task, pending = pending, None
+                try:
+                    ev = task.result()
+                except StopAsyncIteration:
+                    return
+                last = time.monotonic()
+                got_any = True
+                yield ev
+                continue
+            limit = (first_idle if not got_any else idle)
+            if time.monotonic() - last > limit:
+                silent = int(time.monotonic() - last)
+                pending.cancel()
+                raise asyncio.TimeoutError(
+                    f"{label} 连续 {silent} 秒没有输出（阈值 {int(limit)} 秒）")
+            if on_tick:
+                on_tick()
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+
+
+def _node_budget(node: str, default: float) -> float:
+    """统一从 Settings 取节点硬超时，环境变量可调；没配置时用代码内默认值。"""
+    s = _settings
+    if s is None:
+        return default
+    return float(s.node_timeouts().get(node, default))
+
+
+async def _await_thread(fn, *args, node: str, default: float, **kw):
+    """线程池调用也带超时：解析/检索卡住时任务必须能收口，不能拖成永久 running。
+
+    wait_for 只能放弃等待、杀不掉已经在跑的线程，所以这里超时后如实记日志：
+    线程会自己跑完或被 Python 退出时回收，但任务状态已经不再等它。
+    """
+    budget = _node_budget(node, default)
+    try:
+        return await asyncio.wait_for(run_in_threadpool(fn, *args, **kw), timeout=budget)
+    except asyncio.TimeoutError as exc:
+        logger.error("[NODE %s] 本地处理超过 %.0fs 未返回，任务不再等待", node, budget)
+        raise asyncio.TimeoutError(
+            f"文件解析超过 {int(budget)} 秒未返回（疑似 PDF 过大或扫描件过重），已中止") from exc
+
+
 async def _stream_llm(jid: str, service, task: str, messages: list[dict],
                       level: str, override: str | None,
                       collect_reasoning: bool = True,
-                      tr: StepTracker | None = None) -> tuple[str, str, str, str]:
+                      tr: StepTracker | None = None, *,
+                      num_predict: int | None = None,
+                      first_idle: float | None = None,
+                      idle: float | None = None,
+                      deadline: float | None = None,
+                      partial_ok: bool = False) -> tuple[str, str, str, str]:
+    """流式取模型输出：任何一次停顿都有上限，绝不无界 await。
+
+    partial_ok=True 时，超时不再整段作废——把已生成的正文交回上层并挂一条可见提示，
+    比丢掉几分钟的 CPU 推理结果更划算；但一个字都没有时仍然上抛，绝不伪装成功。
+    """
+    s = _settings
+    idle_lim = idle or (s.llm_stall_seconds if s else 90)
+    first_lim = first_idle or (s.llm_first_budget() if s else 210)
+    hard = deadline or max(idle_lim, first_lim)
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     model, status = "", "ok"
-    async for ev in service.stream(task, messages, level, override):
-        if db.cancel_requested(jid):
-            emit(jid, {"type": "cancelled"})
-            break
-        if tr:
-            tr.beat()
-        t = ev.get("type")
-        if t == "reasoning":
-            reasoning_parts.append(ev["delta"])
-            if collect_reasoning:
+    agen = service.stream(task, messages, level, override,
+                          num_predict=num_predict, stall_seconds=idle_lim)
+    truncated = ""
+    try:
+        async for ev in _iter_guarded(
+                agen, first_idle=first_lim, idle=idle_lim,
+                deadline=time.monotonic() + hard, label=f"模型 {task}",
+                on_tick=(tr.beat if tr else None)):
+            if db.cancel_requested(jid):
+                emit(jid, {"type": "cancelled"})
+                break
+            if tr:
+                tr.beat()
+            t = ev.get("type")
+            if t == "reasoning":
+                reasoning_parts.append(ev["delta"])
+                if collect_reasoning:
+                    emit(jid, ev)
+            elif t == "content":
+                content_parts.append(ev["delta"])
                 emit(jid, ev)
-        elif t == "content":
-            content_parts.append(ev["delta"])
-            emit(jid, ev)
-        elif t == "notice":
-            emit(jid, ev)
-        elif t == "done":
-            # 只记模型与状态，不转发给前端：type=done 是「任务结束」的保留事件，
-            # 过早转发会让折叠面板在后续 format/audit/export 步骤完成前就停止跟踪。
-            model = ev.get("model", "")
-            status = ev.get("status", "ok")
+            elif t == "notice":
+                emit(jid, ev)
+            elif t == "done":
+                # 只记模型与状态，不转发给前端：type=done 是「任务结束」的保留事件，
+                # 过早转发会让折叠面板在后续 format/audit/export 步骤完成前就停止跟踪。
+                model = ev.get("model", "")
+                status = ev.get("status", "ok")
+    except asyncio.TimeoutError as exc:
+        if not (partial_ok and len("".join(content_parts)) >= 200):
+            raise
+        truncated = str(exc)
+    if truncated:
+        msg = f"{truncated}，已保留模型此前生成的 {len(''.join(content_parts))} 字正文继续出报告"
+        logger.warning("[JOB %s] %s", jid, msg)
+        emit(jid, {"type": "notice", "message": msg})
     return "".join(content_parts), "".join(reasoning_parts), model, status
+
 
 
 async def _attach_block(uid: str, file_ids: list[str], query: str,
@@ -286,7 +388,8 @@ async def _attach_block(uid: str, file_ids: list[str], query: str,
             notes.append("有附件已被删除，已跳过")
             continue
         try:
-            text = await run_in_threadpool(storage.excerpts, f, query, budget)
+            text = await _await_thread(storage.excerpts, f, query, budget,
+                                       node="attach", default=120)
         except ValueError as exc:
             notes.append(f"「{f['name']}」未能检索：{exc}")
             continue
@@ -333,9 +436,11 @@ async def run_chat(jid: str, p: dict, service) -> None:
         emit(jid, {"type": "notice", "message": n})
 
     tr.start("reason")
+    # 对话不设输出上限（长回答是正常需求），只设总时长红线；结构化技能才用 MAX_TOKENS_*
     content, reasoning, model, status = await _stream_llm(
         jid, service, "chat", messages, level, override,
-        collect_reasoning=bool(prefs.get("show_process", True)), tr=tr)
+        collect_reasoning=bool(prefs.get("show_process", True)), tr=tr,
+        deadline=_node_budget("reason", 300.0))
     tr.finish("reason", f"{len(content)} 字")
     if content and not db.cancel_requested(jid):
         extra = await diagrams.audit(service, module=module, question=message, answer=content)
@@ -364,7 +469,11 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
             raise ValueError("文件不存在或已被删除")
         tr.start("index")
         try:
-            meta = await run_in_threadpool(storage.index_file, f, True)
+            meta = await _await_thread(storage.index_file, f, True,
+                                       node="index", default=120)
+        except asyncio.TimeoutError as exc:
+            tr.fail("index", str(exc))
+            raise
         except Exception as exc:
             tr.fail("index", str(exc))
             raise ValueError(f"文件解析失败：{exc}")
@@ -375,7 +484,8 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
         tr.start("retrieve")
         query = (p.get("question") or p.get("topic") or
                  "研究背景 方法 关键技术 实验结果 结论 局限性").strip()
-        picked = await run_in_threadpool(storage.retrieve, f, query, 2600)
+        picked = await _await_thread(storage.retrieve, f, query, 2600,
+                                     node="retrieve", default=45)
         if not picked:
             tr.fail("retrieve", "没有检索到可用片段")
             raise ValueError("文献没有可检索到的正文片段")
@@ -390,8 +500,9 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
         raise ValueError("文献文本过短（<40 字），无法导读；请上传文字版 PDF 或粘贴全文")
     tr.skip("index", "使用粘贴文本")
     tr.start("retrieve")
-    picked = await run_in_threadpool(
-        storage.select_from_text, text, (p.get("question") or "研究背景 方法 结果 结论"), 2600)
+    picked = await _await_thread(
+        storage.select_from_text, text, (p.get("question") or "研究背景 方法 结果 结论"), 2600,
+        node="retrieve", default=45)
     tr.finish("retrieve", f"取用 {len(picked)} 段")
     return "用户粘贴的文献原文（按相关性节选）：\n\n" + "\n\n".join(
         f"〔片段 {i + 1}〕\n{c['text']}" for i, c in enumerate(picked))
@@ -417,7 +528,8 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
                 {"role": "user", "content": user}]
     tr.start("reason")
     content, reasoning, model, status = await _stream_llm(
-        jid, service, task, messages, level, p.get("model_override"), tr=tr)
+        jid, service, task, messages, level, p.get("model_override"), tr=tr,
+        deadline=_node_budget("reason", 300.0))
     tr.finish("reason", f"{len(content)} 字")
     if db.cancel_requested(jid):
         tr.close()
@@ -433,11 +545,20 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         if _fence_obj(content, spec[0]) is None:
             emit(jid, {"type": "notice",
                        "message": "模型未输出结构化列表，正在用格式化模型按 schema 补全 JSON"})
-            res = await service.chat(
-                "format",
-                [{"role": "system", "content": extract},
-                 {"role": "user", "content": content[:8000]}],
-                schema=schema, level="instant")
+            fmt_budget = _node_budget("format", 90.0)
+            try:
+                res = await asyncio.wait_for(service.chat(
+                    "format",
+                    [{"role": "system", "content": extract},
+                     {"role": "user", "content": content[:8000]}],
+                    schema=schema, level="instant",
+                    num_predict=_settings.max_tokens_summary if _settings else None,
+                    timeout=fmt_budget), timeout=fmt_budget + 15)
+            except asyncio.TimeoutError:
+                tr.fail("format", f"结构化补全超过 {int(fmt_budget)} 秒未返回")
+                raise asyncio.TimeoutError(
+                    f"结构化补全超时（超过 {int(fmt_budget)} 秒），"
+                    "多为模型排队，请稍后重试或改用「轻量模型」")
             obj = res.get("data")
             if not isinstance(obj, dict) or not isinstance(obj.get(key), list) or not obj[key]:
                 tr.fail("format", "结构化补全失败")
@@ -559,6 +680,7 @@ async def _run_research_nodes(ctx: RunCtx) -> dict:
                 "query": st.get("query", ""), "title": research_title(st.get("query", "")),
                 "markdown": st["markdown"], "mermaid": st.get("mermaid", ""),
                 "pdf_url": st.get("pdf_rel_path", ""),
+                "pdf_error": st.get("pdf_error", ""),
                 "sources": [s for s in (st.get("sources") or []) if s.get("url")],
                 "model": st.get("model", ""), "llm_status": st.get("llm_status", "ok"),
                 "error": str(exc),
@@ -583,9 +705,9 @@ async def run_research_job(jid: str, p: dict, service) -> None:
     ctx = RunCtx(
         jid=jid, tr=tr, service=service, settings=_settings, uid=uid, level=level,
         override=p.get("model_override"),
-        stream=lambda task, msgs, lvl, ovr, tracker: _stream_llm(
+        stream=lambda task, msgs, lvl, ovr, tracker, **kw: _stream_llm(
             jid, service, task, msgs, lvl, ovr,
-            collect_reasoning=bool(prefs.get("show_process", True)), tr=tracker),
+            collect_reasoning=bool(prefs.get("show_process", True)), tr=tracker, **kw),
         emit=lambda ev: emit(jid, ev),
         state={"query": query, "file_ids": file_ids},
     )
@@ -619,6 +741,7 @@ async def run_research_job(jid: str, p: dict, service) -> None:
         "query": query, "title": research_title(query),
         "markdown": markdown, "mermaid": mermaid,
         "pdf_url": state.get("pdf_rel_path", ""),
+        "pdf_error": state.get("pdf_error", ""),
         "sources": [s for s in (state.get("sources") or []) if s.get("url")],
         "model": state.get("model", ""), "llm_status": state.get("llm_status", "ok"),
         "error": state.get("error", ""),
@@ -626,7 +749,8 @@ async def run_research_job(jid: str, p: dict, service) -> None:
     tr.close(terminal=True)
     emit(jid, {"type": "done", "conversation_id": cid, "model": state.get("model", ""),
                "status": state.get("llm_status", "ok"),
-               "pdf_url": state.get("pdf_rel_path", "")})
+               "pdf_url": state.get("pdf_rel_path", ""),
+               "pdf_error": state.get("pdf_error", "")})
 
 
 def research_title(query: str) -> str:
@@ -645,8 +769,11 @@ RUNNERS = {
 }
 
 _tasks: set[asyncio.Task] = set()
+_job_tasks: dict[str, asyncio.Task] = {}          # jid -> 协程，看门狗据此真正取消僵尸任务
 _job_timeout = 900.0
 _settings: Settings
+# 终态白名单：任务离开 running 只能落到这四个之一（pending 只存在于建号的极短窗口）
+TERMINAL = {"done", "error", "timeout", "cancelled"}
 
 
 def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
@@ -656,43 +783,153 @@ def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
         _job_timeout = float(job_timeout_seconds)
 
 
+def budget_for(kind: str) -> float:
+    """该 kind 的墙上时间预算，前端熔断与看门狗共用同一个数，避免「后端还在跑前端先判死」。"""
+    return _settings.job_budget(kind) if _settings else float(_job_timeout)
+
+
+def _finish(jid: str, status: str) -> str:
+    """只有还没落终态的任务才允许被写状态，返回是否真的写了。"""
+    job = db.get_job(jid)
+    if not job or job["status"] in TERMINAL:
+        return ""
+    db.set_job_status(jid, status)
+    return status
+
+
+def _fail(jid: str, status: str, message: str) -> None:
+    """失败收口：事件流 + 状态一起写，前端和 /status 快照看到的是同一句话。"""
+    job = db.get_job(jid)
+    if job and job["status"] in TERMINAL:
+        return
+    emit(jid, {"type": "error", "message": message, "terminal_status": status})
+    _finish(jid, status)
+
+
 async def _run(jid: str, kind: str, payload: dict, service) -> None:
+    """任务执行外壳：任何路径都必须落到终态，绝不允许留在 running。
+
+    顺序很重要：先写事件再写状态。反过来的话，前端在两步之间断开 SSE，
+    就只能靠 /status 兜底看到 running + 无错误，等于回到原来的死锁表现。
+    """
+    t0 = time.monotonic()
     try:
         await asyncio.wait_for(RUNNERS[kind](jid, payload, service), timeout=_job_timeout)
-        db.set_job_status(jid, "cancelled" if db.cancel_requested(jid) else "done")
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
         span = (f"{_job_timeout:g} 秒" if _job_timeout < 60
                 else f"{max(1, int(round(_job_timeout / 60)))} 分钟")
-        logger.warning("任务 %s 超过 %s 秒未完成，已自动终止", jid, int(_job_timeout))
-        emit(jid, {"type": "error",
-                   "message": f"任务超过 {span}仍未完成，已自动终止（模型可能在排队或响应过慢）。"
-                              f"建议把模型策略改为「轻量模型」或降低推理档位后重试。"})
-        db.set_job_status(jid, "error")
+        logger.error("[JOB %s] TIMEOUT kind=%s 运行 %.1fs :: %s: %s",
+                     jid, kind, time.monotonic() - t0, type(exc).__name__, exc or "总超时")
+        detail = str(exc).strip()
+        if not detail:
+            detail = (f"任务超时（疑似文献过长或模型无响应），已运行超过 {span}。"
+                      "请缩短文献篇幅或减少联网内容后重试；"
+                      "也可把模型策略改为「轻量模型」或降低推理档位。")
+        _fail(jid, "timeout", detail)
+    except asyncio.CancelledError:
+        logger.error("[JOB %s] CANCELED kind=%s 运行 %.1fs", jid, kind, time.monotonic() - t0)
+        if db.cancel_requested(jid):
+            _fail(jid, "cancelled", "任务已取消")
+        else:
+            _fail(jid, "timeout",
+                  "任务超时（疑似文献过长或模型无响应），服务端已熔断该任务。"
+                  "请缩短文献篇幅或减少联网内容后重试。")
+        raise
     except (ValueError, LLMError) as exc:
         if db.cancel_requested(jid):
-            emit(jid, {"type": "cancelled"})
-            db.set_job_status(jid, "cancelled")
+            _fail(jid, "cancelled", "任务已取消")
             return
-        logger.warning("任务 %s 失败: %s", jid, exc)
-        emit(jid, {"type": "error", "message": str(exc)})
-        db.set_job_status(jid, "error")
+        logger.error("[JOB %s] FAILED kind=%s :: %s: %s",
+                     jid, kind, type(exc).__name__, exc, exc_info=True)
+        _fail(jid, "error", f"任务执行失败：{type(exc).__name__}: {exc}")
     except Exception as exc:
         if db.cancel_requested(jid):
-            emit(jid, {"type": "cancelled"})
-            db.set_job_status(jid, "cancelled")
+            _fail(jid, "cancelled", "任务已取消")
             return
-        logger.exception("任务 %s 异常", jid)
-        emit(jid, {"type": "error", "message": f"任务执行失败：{exc}；详情见 scripts\\logs.bat"})
-        db.set_job_status(jid, "error")
+        logger.error("[JOB %s] CRASHED kind=%s\n%s",
+                     jid, kind, traceback.format_exc(), exc_info=True)
+        _fail(jid, "error", f"任务执行失败：{type(exc).__name__}: {exc}；详情见 scripts\\logs.bat")
+    else:
+        if db.cancel_requested(jid):
+            _finish(jid, "cancelled")
+        else:
+            _finish(jid, "done")
+    finally:
+        _job_tasks.pop(jid, None)
+        _ensure_terminal(jid, time.monotonic() - t0)
+
+
+def _ensure_terminal(jid: str, spent: float = 0.0) -> None:
+    """兜底中的兜底：协程已经退出但状态还是 running，就强制写 error。"""
+    job = db.get_job(jid)
+    if not job or job["status"] in TERMINAL:
+        return
+    logger.error("[JOB %s] 状态残留 running（协程已退出 %.1fs），强制置为 error", jid, spent)
+    emit(jid, {"type": "error", "message": "任务异常结束且未落终态，已自动标记失败，请重试",
+               "terminal_status": "error"})
+    db.set_job_status(jid, "error")
 
 
 def start_job(kind: str, payload: dict, uid: str, service) -> str:
     """创建任务并挂到后台，供 /api/jobs 与 /api/advanced-research 共用同一条执行路径。"""
     jid = db.create_job(kind, payload, uid)
-    task = asyncio.create_task(_run(jid, kind, payload, service))
+    task = asyncio.create_task(_run(jid, kind, payload, service), name=f"job-{kind}-{jid[:8]}")
     _tasks.add(task)
+    _job_tasks[jid] = task
     task.add_done_callback(_tasks.discard)
+    logger.info("任务启动 jid=%s kind=%s 预算=%.0fs", jid, kind, budget_for(kind))
     return jid
+
+
+# ------------------------------------------------------------------ 看门狗
+
+def reap_stale_jobs() -> int:
+    """把僵尸 running 任务收口为 timeout：协程还活着就顺手取消。
+
+    两条独立判据（谁先命中算谁）：
+    - 静默：连续 job_idle_seconds 没有任何事件写入（updated_at 由 add_job_event 刷新）；
+    - 超龄：从创建起就超过该 kind 的墙上时间预算。
+    没有这一段的话，任何「finally 都没跑到」的卡死都会让任务永远 running。
+    """
+    if not _settings:
+        return 0
+    now = time.time()
+    idle_lim = float(_settings.job_idle_seconds)
+    reaped = 0
+    for job in db.list_jobs("running", None, 500):
+        budget = budget_for(job["kind"])
+        age = now - (job.get("created_at") or now)
+        quiet = now - (job.get("updated_at") or job.get("created_at") or now)
+        if age < budget and quiet < idle_lim:
+            continue
+        why = (f"连续 {int(quiet)} 秒无任何进度" if quiet >= idle_lim
+               else f"已运行 {int(age)} 秒，超过 {int(budget)} 秒预算")
+        logger.error("[WATCHDOG] 回收僵尸任务 jid=%s kind=%s :: %s",
+                     job["id"], job["kind"], why)
+        _fail(job["id"], "timeout",
+              f"任务超时：{why}，已自动结束（疑似文献过长或模型无响应）。"
+              "请缩短文献篇幅、降低推理档位后重试。")
+        task = _job_tasks.pop(job["id"], None)
+        if task is not None and not task.done():
+            task.cancel()
+        reaped += 1
+    return reaped
+
+
+async def watchdog_loop() -> None:
+    """每 WATCHDOG_PERIOD_SECONDS 扫一次；任何异常都不能让这个循环死掉。"""
+    period = float(_settings.watchdog_period_seconds) if _settings else 30.0
+    logger.info("看门狗已启动：周期 %.0fs，静默阈值 %.0fs", period,
+                float(_settings.job_idle_seconds) if _settings else 150.0)
+    while True:
+        await asyncio.sleep(period)
+        try:
+            n = reap_stale_jobs()
+            if n:
+                logger.warning("看门狗回收僵尸任务 %d 个", n)
+        except Exception:
+            logger.exception("看门狗扫描失败（下一轮继续）")
+
 
 
 @router.post("/api/jobs")

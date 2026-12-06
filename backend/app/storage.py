@@ -1,5 +1,7 @@
 import json
+import logging
 import math
+import os
 import re
 import time
 import uuid
@@ -8,6 +10,8 @@ from pathlib import Path
 from xml.etree.ElementTree import XMLPullParser
 
 from . import db
+
+logger = logging.getLogger("keyan.storage")
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "docx", "png", "jpg", "jpeg", "webp"}
@@ -71,13 +75,26 @@ def artifact_path(job_id: str, name: str) -> Path:
     return _root / "artifacts" / job_id / name
 
 
-def write_artifact(job_id: str, name: str, content: str | bytes) -> str:
-    p = artifact_path(job_id, name)
+def _atomic_write(p: Path, content: str | bytes) -> None:
+    """先写 .part 再 os.replace：渲染中途被杀也绝不会留下半截 PDF 让人以为成功。"""
     p.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, str):
-        p.write_text(content, encoding="utf-8")
-    else:
-        p.write_bytes(content)
+    tmp = p.with_name(p.name + ".part")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(content.encode("utf-8") if isinstance(content, str) else content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError as clean_exc:
+            logger.warning("临时产物 %s 写入失败且残留未清理：%s", tmp.name, clean_exc)
+        raise
+
+
+def write_artifact(job_id: str, name: str, content: str | bytes) -> str:
+    _atomic_write(artifact_path(job_id, name), content)
     return f"/api/artifacts/{job_id}/{name}"
 
 
@@ -98,9 +115,27 @@ def _job_dir(base: Path, job_id: str, name: str) -> Path:
 
 def write_report(job_id: str, name: str, data: bytes) -> str:
     p = _job_dir(reports_dir(), job_id, name)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(data)
+    _atomic_write(p, data)
+    if not p.is_file() or p.stat().st_size != len(data):
+        raise OSError(f"报告落盘校验失败：{p.name}")
     return f"/api/reports/{job_id}/{name}"
+
+
+def reports_probe() -> str:
+    """真写一个测试文件：报告目录不可写必须在启动/健康检查就暴露，而不是等第一份 PDF。
+
+    返回空串表示正常，否则返回可读的失败原因（供 /health 与导出失败提示复用）。
+    """
+    try:
+        d = reports_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        t = d / ".write_test"
+        t.write_text("ok", encoding="utf-8")
+        t.unlink()
+        return ""
+    except OSError as exc:
+        logger.error("报告目录不可写 %s :: %s: %s", reports_dir(), type(exc).__name__, exc)
+        return f"{type(exc).__name__}: {exc}"
 
 
 def report_path(job_id: str, name: str) -> Path:
@@ -431,6 +466,7 @@ def load_chunks(rec: dict) -> list[dict]:
     if not p.is_file():
         return []
     out = []
+    bad = 0
     with p.open(encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -438,8 +474,12 @@ def load_chunks(rec: dict) -> list[dict]:
                 continue
             try:
                 out.append(json.loads(line))
-            except Exception:
-                continue
+            except Exception as exc:
+                bad += 1
+                if bad == 1:
+                    logger.warning("索引 %s 存在损坏的分片行，已跳过：%s", p.name, exc)
+    if bad:
+        logger.warning("索引 %s 共 %d 行无法解析，检索覆盖范围会受影响", p.name, bad)
     return out
 
 

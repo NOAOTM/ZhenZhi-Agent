@@ -1,9 +1,12 @@
 import json
+import logging
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
+
+logger = logging.getLogger("keyan.db")
 
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
@@ -412,11 +415,13 @@ def prune_jobs_result(max_age_hours: float) -> int:
         for r in rows:
             try:
                 data = json.loads(r["result"])
-            except Exception:
+            except Exception as exc:      # 历史脏数据：记一笔继续，不让一行坏 JSON 挡住清理
+                logger.warning("任务 %s 的 result 不是合法 JSON，跳过清理：%s", r["id"], exc)
                 continue
             if isinstance(data, dict) and data.get("pdf_url"):
                 data["pdf_url"] = ""
                 data["pdf_expired"] = True
+                data["pdf_error"] = "报告 PDF 已按保留策略（REPORT_RETAIN_HOURS）自动清理，正文仍可查阅"
                 _conn.execute("UPDATE jobs SET result=? WHERE id=?",
                               (json.dumps(data, ensure_ascii=False), r["id"]))
                 n += 1

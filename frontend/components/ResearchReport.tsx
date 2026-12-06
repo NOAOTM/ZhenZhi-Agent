@@ -38,7 +38,9 @@ export default function ResearchReport({ result, artifacts, running, error }: {
   const mdFile = (artifacts || []).find(a => a.kind === 'md');
   const mmdFile = (artifacts || []).find(a => a.kind === 'mmd');
   const pdfUrl = result?.pdf_url || '';
-  const failed = running ? false : (!!error && !result) || result?.status === 'error';
+  const pdfError = result?.pdf_error || '';
+  const failed = running ? false
+    : (!!error && !result) || result?.status === 'error' || result?.status === 'timeout';
 
   return (
     <div className="rp-panel">
@@ -76,7 +78,9 @@ export default function ResearchReport({ result, artifacts, running, error }: {
               <span className="rp-hint">
                 {result.pdf_expired
                   ? 'PDF 已按保留期清理，正文仍可查看，需要文件请重新发起一次分析。'
-                  : '未生成 PDF：服务端缺少渲染依赖或可用内存不足时会自动跳过，正文与逻辑图不受影响。'}
+                  : pdfError
+                    ? `PDF 未生成：${pdfError}。正文与逻辑图不受影响，可先下载 Markdown。`
+                    : '未生成 PDF：服务端缺少渲染依赖或可用内存不足时会自动跳过，正文与逻辑图不受影响。'}
               </span>
             )}
             {mdFile ? <a className="rp-btn" href={mdFile.url} download={mdFile.name}>Markdown</a> : null}

@@ -45,7 +45,16 @@ export interface Health {
   config?: {
     llm_mode?: string; db_mode?: string; max_upload_mb?: number; job_timeout_seconds?: number;
     search?: { provider: string; enabled: boolean; cache_ttl_seconds: number; max_results: number };
-    pdf?: { engine: string; retain_hours: number; min_free_mem_mb: number; weasyprint_ready: boolean };
+    pdf?: {
+      engine: string; retain_hours: number; min_free_mem_mb: number; weasyprint_ready: boolean;
+      reports_writable?: boolean; reports_error?: string;
+    };
+    /** 后端熔断预算：前端超时熔断直接沿用，避免「后端还在跑、前端先判死」 */
+    limits?: {
+      watchdog_period_seconds?: number; job_idle_seconds?: number;
+      job_timeout_seconds?: number; node_timeouts?: Record<string, number>;
+      job_budget?: Record<string, number>;
+    };
     image?: { backend: string; configured: boolean; timeout_seconds: number; size: string; steps: number };
   };
 }
@@ -103,10 +112,30 @@ async function jsonOrThrow(r: Response) {
 export async function fetchHealth(): Promise<Health | null> {
   try {
     const r = await fetch(`${API_BASE}/health`, { cache: 'no-store' });
-    return (await r.json()) as Health;
+    const h = (await r.json()) as Health;
+    setJobBudgets(h?.config?.limits?.job_budget);
+    return h;
   } catch {
     return null;
   }
+}
+
+/**
+ * 熔断预算（毫秒）：与后端 Settings.job_budget(kind) 对齐，取不到时回退 150s。
+ * 前端必须比后端晚一步判死，否则用户看到「超时」而后端还在白跑、还占着模型。
+ */
+export const FALLBACK_BREAK_MS = 150_000;
+let jobBudgets: Record<string, number> | null = null;
+
+export function setJobBudgets(map: Record<string, number> | undefined | null): void {
+  if (map && typeof map === 'object' && Object.keys(map).length) jobBudgets = map;
+}
+
+export function jobBreakMs(kind: string): number {
+  const sec = jobBudgets?.[kind];
+  if (typeof sec !== 'number' || sec <= 0) return FALLBACK_BREAK_MS;
+  // +15s 余量：等后端自己收口，前端只在它之后兜底
+  return Math.round((sec + 15) * 1000);
 }
 
 async function authPost(path: string, body: { username: string; password: string }): Promise<AuthUser> {
@@ -171,7 +200,17 @@ export async function savePrefs(p: Prefs): Promise<Prefs> {
 
 export type JobKind = 'chat' | 'lit-guide' | 'chart' | 'knowledge-front' | 'food' | 'inspiration'
   | 'research';
-export type JobStatus = 'running' | 'done' | 'error' | 'cancelled';
+/** timeout = 后端节点超时/看门狗回收；cancelled = 用户取消。两者都必须让前端停表。 */
+export type JobStatus = 'running' | 'done' | 'error' | 'timeout' | 'cancelled';
+
+export const JOB_TERMINAL: JobStatus[] = ['done', 'error', 'timeout', 'cancelled'];
+
+export const isTerminalJob = (s: JobStatus) => JOB_TERMINAL.includes(s);
+
+/** 统一的状态文案：新增终态时只改这里，别在六个组件里各写一遍三元表达式 */
+export const jobStatusLabel = (s: JobStatus): string =>
+  s === 'running' ? '运行中' : s === 'done' ? '已完成'
+    : s === 'timeout' ? '超时' : s === 'cancelled' ? '已取消' : '失败';
 
 export interface JobArtifact { kind: string; name: string; url: string }
 
@@ -385,9 +424,14 @@ export interface AdvancedResearchResult {
   title?: string;
   markdown: string;
   mermaid: string;
-  pdf_url: string;
+  /** 导出失败时为 null，失败原因见 pdf_error */
+  pdf_url: string | null;
+  /** PDF 没出来不影响正文，这里如实说明原因，前端给可重试的提示 */
+  pdf_error?: string;
+  diagram_error?: string;
   pdf_expired?: boolean;
   error: string;
+  elapsed_seconds?: number;
   sources?: { title: string; url: string; snippet?: string }[];
   model?: string;
   llm_status?: string;

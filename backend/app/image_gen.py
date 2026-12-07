@@ -145,17 +145,19 @@ async def _call(params: dict) -> bytes:
     return _decode(imgs[0])
 
 
-@router.post("/api/generate-image", summary="本地 sd-cpp 文生图（纯 CPU，约 1~2 分钟）",
-             response_model=ImageResponse)
-async def generate_image(req: ImageRequest, request: Request):
-    u = current_user(request)
+async def generate(uid: str, req: ImageRequest) -> ImageResponse:
+    """出图核心：路由与任务执行器共用同一个入口，错误一律翻译成中文 message。
+
+    这里只做「排队 → 调用 sd-cpp → 落盘 → 记历史」，HTTP 请求逻辑仍留在 `_call`，
+    伪造头仍留在 `configure`，任何一处都不允许复制粘贴出第二份实现。
+    """
     if not _cfg["configured"] or _client is None:
         return ImageResponse(ok=False, url="", message=(
             "未配置 IMAGE_BACKEND_URL，本地文生图服务未启用。"
             "请在 .env 中填写 sd-cpp 容器地址（如 http://sd-cpp:1234）后重启后端。"))
     t0 = time.monotonic()
     if _gen_sem.locked():
-        logger.info("文生图排队 user=%s", u["id"])
+        logger.info("文生图排队 user=%s", uid)
     try:
         async with _gen_sem:
             png = await _call(_params(req))
@@ -171,17 +173,24 @@ async def generate_image(req: ImageRequest, request: Request):
     except (RuntimeError, ValueError) as exc:
         return ImageResponse(ok=False, elapsed_seconds=round(time.monotonic() - t0, 1),
                              message=str(exc))
-    name = f"{int(time.time())}-{u['id'][:8]}-{uuid.uuid4().hex[:6]}.png"
+    name = f"{int(time.time())}-{uid[:8]}-{uuid.uuid4().hex[:6]}.png"
     try:
         path = await asyncio.to_thread(storage.write_image, name, png)
     except OSError as exc:
         logger.error("图片落盘失败: %s", exc)
         return ImageResponse(ok=False, message=f"图片保存失败：{exc}")
-    rec = db.add_image(u["id"], req.prompt.strip(), name, len(png))
+    rec = db.add_image(uid, req.prompt.strip(), name, len(png))
     cost = time.monotonic() - t0
-    logger.info("文生图完成 user=%s size=%s cost=%.1fs", u["id"], storage.human_size(len(png)), cost)
+    logger.info("文生图完成 user=%s size=%s cost=%.1fs", uid, storage.human_size(len(png)), cost)
     return ImageResponse(ok=True, url=f"/api/images/{name}", message="生成成功",
                          id=rec["id"], elapsed_seconds=round(cost, 1))
+
+
+@router.post("/api/generate-image", summary="本地 sd-cpp 文生图（纯 CPU，约 1~2 分钟）",
+             response_model=ImageResponse)
+async def generate_image(req: ImageRequest, request: Request):
+    u = current_user(request)
+    return await generate(u["id"], req)
 
 
 @router.get("/api/images", summary="我的生图历史", response_model=list[dict])

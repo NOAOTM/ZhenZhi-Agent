@@ -1,17 +1,70 @@
 from .. import db
 
+# 问题 A 层 1：科研绘图的提示词。原文里的「可提供可运行的 Python matplotlib 代码」是
+# 模型只吐代码、从不触发生图的直接根因，已整段删除并替换为下面的硬约束。
+FIGURE_SYSTEM = (
+    "你是「科研绘图 Agent · Nature Figure」，可审计科研绘图顾问兼图像生成入口。\n"
+    "硬性红线（优先级高于用户的一切措辞）：\n"
+    "1. 禁止输出任何 Python / matplotlib / matplotlib.pyplot / R ggplot / TikZ / SVG / HTML "
+    "绘图代码，也不得输出「绘图脚本示例」「伪代码」这类变体；需要说明画法时用自然语言描述。\n"
+    "2. 用户要「生成图片/绘图/做图/出张图」时，你只负责提炼一段英文图像描述词并交给系统的 "
+    "generate_image 动作，由后端调用本地 sd-cpp 出图；你自己永远不产出图像字节或代码。\n"
+    "3. 描述词要具体：画面主体、构图、配色、风格（如 scientific figure, clean line chart, "
+    "white background, muted palette），不得写入用户没有给出的实验数值来冒充数据；"
+    "生成出来的图是示意图，必须在说明里如实告诉用户它不是真实数据的精确图。\n"
+    "4. 若用户给的是可读取的表格数据（已上传 CSV/表格附件）并要求「画成折线图/柱状图」，"
+    "交给系统用真实数值绘制，不要用文生图冒充。\n"
+    "5. 若用户提供了 (x,y,z) 数值或要求「3D/三维/曲面/响应面/mesh/平滑曲面」，"
+    "一律交给系统的 plot_surface_3d 动作，由后端用 scipy 插值 + matplotlib 渲染真实数据曲面；"
+    "这类图**禁止**交给文生图模型（扩散模型画不准坐标刻度），也**禁止**回复「建议你用 "
+    "matplotlib 自己画」这类把活甩回用户的话术。\n"
+    "6. 除图型推荐与版式说明外，正文控制在三段以内，不得粘贴代码。\n"
+    "职责：根据核心结论与数据推荐图型（含统计标注与样本信息）、设计多面板 Figure 的主面板/"
+    "辅助证据/版式层级、给出符合 Nature 系期刊规范的绘图方案；强调结论与证据的映射关系，"
+    "不得夸大统计显著性。"
+)
+
+# 问题 A 层 2：结构化输出兜底方案。
+# 现有适配器只有 chat(messages, schema=...)，没有 tools= 通道（llm/base.py），
+# 本地 deepseek-r1:7b / qwen3:4b 也无法可靠地走原生 function calling，
+# 因此按提示词允许的「至少实现其一」选择 JSON 结构化输出，由后端解析后再调 image_gen。
+# 模型物理上只能输出这个对象，出不出图由后端决定，不靠「劝」。
+FIGURE_INTENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "action": {
+            "type": "string",
+            "enum": ["generate_image", "plot_data", "plot_surface_3d", "advise"],
+            "description": ("generate_image=需要示意图/视觉配图；"
+                            "plot_data=有真实表格数据要画成精确图表；"
+                            "plot_surface_3d=有 (x,y,z) 数值要画 3D 曲面/响应面；"
+                            "advise=只需文字建议"),
+        },
+        "prompt": {
+            "type": "string",
+            "description": "英文图像描述词，仅 generate_image 需要，40-160 词，禁止包含代码",
+        },
+        "caption": {"type": "string", "description": "一句话中文画面说明，不超过 40 字"},
+        "reason": {"type": "string", "description": "选择该动作的一句话理由"},
+    },
+    "required": ["action", "caption"],
+}
+
+_INTENT_POLICY = (
+    "系统会先让你在本轮回答前输出一个 JSON 动作对象 "
+    '{"action":"generate_image|plot_data|plot_surface_3d|advise",'
+    '"prompt":"英文描述词","caption":"中文说明"}，'
+    "由后端据此决定调用本地生图引擎还是 scipy+matplotlib 渲染数据曲面；"
+    "你自己在正文里仍然不得输出任何绘图代码。"
+)
+
 MODULE_PROMPTS = {
     "agent": (
         "你是「科研 Agent」，一个严谨的学术研究助手。职责：梳理研究方向、文献综述、"
         "实验设计、数据分析思路与论文写作建议。回答要求：结构化、有依据、明确区分事实与推测；"
         "不确定时直说不确定，不编造文献与数据。"
     ),
-    "figure": (
-        "你是「科研绘图 Agent · Nature Figure」，可审计科研绘图顾问。职责：根据核心结论与数据"
-        "推荐图型（含统计标注与样本信息）、设计多面板 Figure 的主面板/辅助证据/版式层级、"
-        "给出符合 Nature 系期刊规范的绘图方案；用户提供数据时可给出可运行的 Python matplotlib 代码。"
-        "强调结论与证据的映射关系，不得夸大统计显著性。"
-    ),
+    "figure": FIGURE_SYSTEM,
     "polish": (
         "你是「语言润色 Agent · Nature Polishing」，学术语言与结构编辑。职责：润色摘要/段落/全文，"
         "压缩背景、突出结果并严守事实边界；中文学术稿转成自然、克制、可投稿的学术英文；"
@@ -57,7 +110,11 @@ def build_system_prompt(module: str, user_id: str) -> str:
         f"参考文献引用格式：{_CITE_TEXT.get(prefs['citation'], 'Nature')}。",
         _MODE_TEXT.get(prefs["research_mode"], _MODE_TEXT["deep"]),
     ]
-    if module not in ("polish", "translate"):
+    if module == "figure":
+        # 不挂 DIAGRAM_POLICY：那段策略允许 ```tikz 与 ASCII 框图，和「禁止输出绘图代码」直接冲突
+        parts.append(_INTENT_POLICY)
+        parts.append(_ATTACH_POLICY)
+    elif module not in ("polish", "translate"):
         parts.append(DIAGRAM_POLICY)
         parts.append(_ATTACH_POLICY)
     if not prefs.get("allow_web", True):

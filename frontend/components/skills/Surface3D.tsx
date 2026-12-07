@@ -1,0 +1,346 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  FileMeta, artifactUrl, fetchHealth, fileDownloadUrl, jobStatusLabel, listFiles, uploadFile,
+} from '@/lib/api';
+import { useJobs } from '../Jobs';
+import TaskProgressPanel from '../TaskProgressPanel';
+import { Icon } from '../Icons';
+
+// 与后端 jobs._surface_rows 的同一条口径：这条链路只走 scipy+matplotlib，绝不碰 sd-cpp。
+const LOADING_TEXT = '正在插值平滑并渲染 3D 曲面…';
+const MAX_GRID = 200;
+const MIN_GRID = 8;
+
+const METHODS = [
+  { id: 'cubic', label: 'cubic · 三次样条（最平滑，点少时可能降级）' },
+  { id: 'linear', label: 'linear · 三角线性（凸包内精确，边界外才填充）' },
+  { id: 'nearest', label: 'nearest · 最近邻（保底，绝不出现空洞）' },
+];
+
+const CMAPS = ['viridis', 'plasma', 'inferno', 'magma', 'cividis', 'turbo', 'RdYlBu', 'seismic', 'coolwarm'];
+
+const SAMPLE = [
+  'x,y,z',
+  '0.0,0.0,-0.098', '0.0,0.6,-0.12', '0.0,1.2,-0.22', '0.0,1.8,-0.491', '0.0,2.4,-0.706', '0.0,3.0,-0.755',
+  '0.6,0.0,1.295', '0.6,0.6,1.017', '0.6,1.2,0.211', '0.6,1.8,-0.544', '0.6,2.4,-1.053', '0.6,3.0,-1.478',
+  '1.2,0.0,2.28', '1.2,0.6,1.793', '1.2,1.2,0.78', '1.2,1.8,-0.373', '1.2,2.4,-1.151', '1.2,3.0,-1.954',
+  '1.8,0.0,2.41', '1.8,0.6,1.926', '1.8,1.2,1.063', '1.8,1.8,-0.117', '1.8,2.4,-1.2', '1.8,3.0,-1.77',
+  '2.4,0.0,2.198', '2.4,0.6,1.869', '2.4,1.2,1.188', '2.4,1.8,0.251', '2.4,2.4,-0.68', '2.4,3.0,-0.938',
+  '3.0,0.0,1.34', '3.0,0.6,1.246', '3.0,1.2,0.874', '3.0,1.8,0.692', '3.0,2.4,0.35', '3.0,3.0,0.216',
+].join('\n');
+
+/** 只做列名识别，真正的解析与清洗在后端（同一套规则，避免前后端两张表）。 */
+function sniffCols(text: string): string[] {
+  const line = (text || '').replace(/\r\n?/g, '\n').split('\n').find(l => l.trim());
+  if (!line) return [];
+  let delim = ',';
+  for (const c of ['\t', ';', '|']) {
+    if (line.split(c).length - 1 > line.split(delim).length - 1) delim = c;
+  }
+  const cells = line.split(delim).map(s => s.trim().replace(/^"|"$/g, ''));
+  const allNum = cells.length >= 3 && cells.every(c => c !== '' && Number.isFinite(Number(c)));
+  if (allNum) return cells.map((_, i) => `列${i + 1}`);
+  return cells.filter(Boolean);
+}
+
+export default function Surface3D() {
+  const { jobs, start, cancel, restoreLatest } = useJobs();
+  const [source, setSource] = useState<'paste' | 'file'>('paste');
+  const [text, setText] = useState('');
+  const [files, setFiles] = useState<FileMeta[]>([]);
+  const [fileId, setFileId] = useState<string | null>(null);
+  const [cols, setCols] = useState<string[]>([]);
+  const [xCol, setXCol] = useState('');
+  const [yCol, setYCol] = useState('');
+  const [zCol, setZCol] = useState('');
+  const [method, setMethod] = useState('cubic');
+  const [grid, setGrid] = useState('120');
+  const [cmap, setCmap] = useState('viridis');
+  const [title, setTitle] = useState('');
+  const [elev, setElev] = useState('28');
+  const [azim, setAzim] = useState('-60');
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [engineError, setEngineError] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchHealth().then(h => {
+      const s = h?.config?.surface3d;
+      if (s && !s.available) setEngineError(s.error || '渲染依赖不可用');
+    }).catch(() => {});
+  }, []);
+
+  const loadFiles = useCallback(() => {
+    listFiles().then(fs => setFiles(fs.filter(f => f.ext === 'csv'))).catch(() => {});
+  }, []);
+  useEffect(loadFiles, [loadFiles]);
+
+  // 列名只影响下拉框与轴标签，识别失败也能渲染：留空由后端自动挑三列数值
+  const applyCols = useCallback((t: string) => {
+    const c = sniffCols(t);
+    setCols(c);
+    setXCol(p => p || c[0] || '');
+    setYCol(p => p || c[1] || '');
+    setZCol(p => p || c[2] || '');
+  }, []);
+
+  const loadFileCols = useCallback(async (fid: string) => {
+    try {
+      const r = await fetch(fileDownloadUrl(fid), { cache: 'no-store' });
+      if (!r.ok) throw new Error(`读取文件失败 (${r.status})`);
+      applyCols(await r.text());
+    } catch (e: any) {
+      setError(e?.message || '无法读取该 CSV 的表头，可留空由后端自动选列');
+    }
+  }, [applyCols]);
+
+  useEffect(() => {
+    if (jobId) return;
+    const mine = Object.values(jobs).filter(j => j.kind === 'surface3d');
+    const running = mine.filter(j => j.status === 'running');
+    const j = running.length ? running[running.length - 1] : mine[mine.length - 1];
+    if (j) setJobId(j.id);
+    else void restoreLatest('surface3d');
+  }, [jobs, jobId, restoreLatest]);
+
+  const job = jobId ? jobs[jobId] : undefined;
+  const running = job?.status === 'running';
+  const png = job?.artifacts.find(a => a.kind === 'png');
+
+  const submit = useCallback(async () => {
+    setError(null);
+    if (source === 'paste' && !text.trim()) { setError('请先粘贴 (x,y,z) 表格，或点「填入示例数据」。'); return; }
+    if (source === 'file' && !fileId) { setError('请先选择或上传一个 CSV 数据文件。'); return; }
+    if (zCol && zCol === xCol) { setError('Z 轴不能和 X 轴选同一列。'); return; }
+    const g = Math.min(MAX_GRID, Math.max(MIN_GRID, Math.round(Number(grid) || MIN_GRID)));
+    const payload: Record<string, unknown> = {
+      method, grid_resolution: g, cmap, title,
+      xlabel: xCol || 'X', ylabel: yCol || 'Y', zlabel: zCol || 'Z',
+      view_elev: Number.isFinite(Number(elev)) ? Number(elev) : 28,
+      view_azim: Number.isFinite(Number(azim)) ? Number(azim) : -60,
+    };
+    if (source === 'file') {
+      payload.file_id = fileId;
+    } else {
+      payload.text = text;
+    }
+    if (cols.length) {
+      payload.x_col = xCol;
+      payload.y_col = yCol;
+      payload.z_col = zCol;
+    }
+    try {
+      const id = await start('surface3d', payload);
+      setJobId(id);
+    } catch (e: any) {
+      setError(e?.message || '无法连接后端服务，请确认后端已启动。');
+    }
+  }, [source, text, fileId, cols, xCol, yCol, zCol, method, grid, cmap, title, elev, azim, start]);
+
+  const onUpload = async (file: File) => {
+    setUploading(true);
+    setError(null);
+    try {
+      const meta = await uploadFile(file);
+      setFiles(prev => [meta, ...prev]);
+      setFileId(meta.id);
+      void loadFileCols(meta.id);
+    } catch (e: any) {
+      setError(e?.message || '上传失败');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const pickSource = (s: 'paste' | 'file') => {
+    setSource(s);
+    setError(null);
+    if (s === 'file' && fileId) void loadFileCols(fileId);
+    else if (s === 'paste') applyCols(text);
+  };
+
+  return (
+    <div className="skill-wrap">
+      <div className="skill-head">
+        <span className="skill-head-icon"><Icon name="grid" size={20} /></span>
+        <div>
+          <h1 className="skill-head-title">3D 平滑曲面</h1>
+          <p className="skill-head-desc">
+            给一组真实 (x,y,z) 采样点，后端用 scipy 插值平滑 + matplotlib 渲染科研级 3D 曲面。
+            这条链路与「AI 文生图」完全分开：扩散模型画不准坐标刻度，数据图必须由数值渲染。
+          </p>
+        </div>
+      </div>
+
+      {engineError && (
+        <div className="ims-notice">
+          服务端 3D 渲染依赖不可用：<code>{engineError}</code>
+          。需在 backend 镜像里安装 scipy / numpy / matplotlib（<code>pip install -r backend/requirements.txt</code>）后重启后端。
+        </div>
+      )}
+
+      <div className="skill-card">
+        <div className="skill-field-label">数据来源</div>
+        <div className="ims-presets">
+          <button className="ims-preset" type="button" disabled={running} onClick={() => pickSource('paste')}>
+            {source === 'paste' ? '✓ ' : ''}粘贴表格
+          </button>
+          <button className="ims-preset" type="button" disabled={running} onClick={() => pickSource('file')}>
+            {source === 'file' ? '✓ ' : ''}CSV 文件
+          </button>
+          <button className="ims-preset" type="button" disabled={running}
+                  onClick={() => { setSource('paste'); setText(SAMPLE); setCols([]); setXCol(''); setYCol(''); setZCol(''); applyCols(SAMPLE); setError(null); }}>
+            填入示例数据
+          </button>
+        </div>
+
+        {source === 'paste' ? (
+          <>
+            <textarea
+              className="ims-input"
+              rows={8}
+              value={text}
+              placeholder={'首行为表头（x,y,z），之后每行一个采样点。逗号、制表符、分号、竖线分隔都能识别；没有表头直接粘贴数值也行。'}
+              onChange={e => { setText(e.target.value); setCols([]); setXCol(''); setYCol(''); setZCol(''); }}
+              onBlur={() => text.trim() && applyCols(text)}
+              disabled={running}
+            />
+            <span className="ims-count">{text.split(/\r?\n/).filter(l => l.trim()).length} 行</span>
+          </>
+        ) : (
+          <>
+            <div className="skill-files">
+              {files.length === 0 && <div className="skill-empty">暂无 CSV 文件，请上传。</div>}
+              {files.map(f => (
+                <button key={f.id} type="button"
+                        className={`skill-file-row ${fileId === f.id ? 'selected' : ''}`}
+                        disabled={running}
+                        onClick={() => { setFileId(fileId === f.id ? null : f.id); setError(null); if (fileId !== f.id) void loadFileCols(f.id); }}>
+                  <Icon name="doc" size={15} />
+                  <span className="picker-name">{f.name}</span>
+                  <span className="picker-meta">{(f.size / 1024).toFixed(1)} KB</span>
+                  {fileId === f.id && <Icon name="check" size={14} />}
+                </button>
+              ))}
+            </div>
+            <label className="btn-secondary skill-upload">
+              <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传 CSV'}
+              <input type="file" accept=".csv,text/csv" style={{ display: 'none' }} disabled={uploading}
+                     onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }} />
+            </label>
+          </>
+        )}
+
+        <div className="chart-controls">
+          <label className="skill-field">
+            <span className="skill-field-label">X 轴列</span>
+            <select className="skill-input" value={xCol} onChange={e => setXCol(e.target.value)} disabled={running}>
+              <option value="">自动</option>
+              {cols.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">Y 轴列</span>
+            <select className="skill-input" value={yCol} onChange={e => setYCol(e.target.value)} disabled={running}>
+              <option value="">自动</option>
+              {cols.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">Z 轴列（须为数值）</span>
+            <select className="skill-input" value={zCol} onChange={e => setZCol(e.target.value)} disabled={running}>
+              <option value="">自动</option>
+              {cols.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">插值方法</span>
+            <select className="skill-input" value={method} onChange={e => setMethod(e.target.value)} disabled={running}>
+              {METHODS.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">网格边长（{MIN_GRID}~{MAX_GRID}）</span>
+            <input className="skill-input" type="number" min={MIN_GRID} max={MAX_GRID} value={grid}
+                   onChange={e => setGrid(e.target.value)} disabled={running} />
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">色标 cmap</span>
+            <select className="skill-input" value={cmap} onChange={e => setCmap(e.target.value)} disabled={running}>
+              {CMAPS.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">视角 俯仰 / 方位</span>
+            <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
+              <input className="skill-input" type="number" min={-90} max={90} value={elev}
+                     onChange={e => setElev(e.target.value)} disabled={running} />
+              <input className="skill-input" type="number" min={-360} max={360} value={azim}
+                     onChange={e => setAzim(e.target.value)} disabled={running} />
+            </div>
+          </label>
+          <label className="skill-field">
+            <span className="skill-field-label">图标题（可选）</span>
+            <input className="skill-input" value={title} maxLength={80} placeholder="例如：温度-浓度响应面"
+                   onChange={e => setTitle(e.target.value)} disabled={running} />
+          </label>
+        </div>
+
+        <div className="skill-toolbar">
+          <span className="skill-toolbar-hint">
+            至少 4 个不共线的采样点；cubic 失败会自动降级为 linear / nearest，实际方法在产物说明里如实回写。
+          </span>
+          <button className="send-btn skill-run" type="button" disabled={running} onClick={() => void submit()}>
+            <Icon name="send" size={14} /> {running ? '渲染中……' : '生成 3D 曲面'}
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="chat-error">{error}</div>}
+
+      {job && (
+        <div className="skill-card">
+          <div className="skill-out-head">
+            <span className={`job-badge ${job.status}`}>{jobStatusLabel(job.status)}</span>
+            <span className="toolbar-spacer" />
+            {running && (
+              <button className="btn-secondary" type="button" onClick={() => void cancel(job.id)}>取消任务</button>
+            )}
+            {(job.status === 'error' || job.status === 'timeout') && (
+              <button className="btn-secondary" type="button" onClick={() => void submit()}>重试</button>
+            )}
+          </div>
+          {job.steps.length > 0 && (
+            <TaskProgressPanel
+              job={job}
+              onCancel={running ? () => void cancel(job.id) : undefined}
+              onRetry={job.status === 'error' || job.status === 'timeout' ? () => void submit() : undefined}
+              artifactNames={job.artifacts.map(a => ({ name: a.name, url: a.url }))}
+            />
+          )}
+          {job.error && <div className="chat-error">{job.error}</div>}
+          {running && !png && <div className="chat-notice">{LOADING_TEXT}</div>}
+          {png && !running && (
+            <>
+              <img
+                className="chart-img"
+                src={artifactUrl(png.url)}
+                alt="3D 平滑曲面"
+                onError={() => setError('图片加载失败：服务端的 PNG 可能已被清理，请重新生成。')}
+              />
+              <div className="ims-result-foot">
+                <span>已用真实数值渲染 · 原图保存在服务端 /data/images（300 DPI）</span>
+                <a className="btn-secondary" href={artifactUrl(png.url)} download={png.name}>
+                  <Icon name="doc" size={14} /> 保存到本地
+                </a>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -147,14 +147,39 @@ paths:
               type: object
               required: [kind, payload]
               properties:
-                kind: { type: string, enum: [chat, lit-guide, chart, knowledge-front, food, inspiration, research] }
+                kind: { type: string, enum: [chat, image, surface3d, lit-guide, chart, knowledge-front, food, inspiration, research] }
                 payload:
                   type: object
                   properties:
                     file_ids: { type: array, maxItems: 5, items: { type: string } }
+                    # kind=chat 且 module=figure 时走「科研绘图」四步计划：
+                    # attach → intent → reason → image。intent 节点让模型只输出
+                    # {"action":"generate_image|plot_data|plot_surface_3d|advise","prompt":"英文描述词","caption":"中文说明"}，
+                    # 由后端解析后决定调本地 sd-cpp 还是 scipy+matplotlib（适配器没有 tools= 通道，
+                    # 故用结构化输出 + 关键词兜底，见 routes/prompts.py 与 jobs._figure_intent）。
+                    module: { type: string, enum: [agent, figure, polish, translate] }
+                    # kind=image 必填：纯文生图任务，出图实现复用 image_gen.generate()
+                    prompt: { type: string, minLength: 2, maxLength: 800 }
+                    negative_prompt: { type: string, maxLength: 400, default: "" }
+                    # kind=surface3d（模块十二链路 B）：数据三选一 + 可选渲染参数
+                    #   text: 粘贴的 CSV/TSV 表格文本（首行表头或纯数值行）
+                    #   file_id: 已上传的 CSV 文件 id（配合 x_col/y_col/z_col 选列）
+                    #   x/y/z: 三个等长数值数组；或 points: [[x,y,z],...] / [{x,y,z},...]
+                    #   method/grid_resolution/title/xlabel/ylabel/zlabel/cmap/view_elev/view_azim 同上
+                    text: { type: string }
+                    file_id: { type: string }
+                    x_col: { type: string }
+                    y_col: { type: string }
+                    z_col: { type: string }
+                    points: { type: array, items: { type: array } }
+                    method: { type: string, enum: [cubic, linear, nearest], default: cubic }
+                    grid_resolution: { type: integer, minimum: 8, maximum: 200, default: 120 }
+                    cmap: { type: string, maxLength: 40, default: viridis }
+                    view_elev: { type: number, default: 28.0 }
+                    view_azim: { type: number, default: -60.0 }
       responses:
-        "200": { description: "{id}" }
-        "422": { description: module/level/model_override/file_ids 非法 }
+        "200": { description: "{id, budget_seconds}：budget_seconds = 该任务 kinds/module 对应的整任务熔断预算，前端据此设超时" }
+        "422": { description: module/level/model_override/file_ids 非法，或 kind=image 时 prompt 少于 2 字 }
   /api/jobs/{id}/events:
     get:
       summary: SSE 事件流（?from_seq=N 续传，支持断线重连）
@@ -180,7 +205,7 @@ paths:
       summary: 折叠后的任务快照（前端本地无 job 时用于恢复进度面板）
       responses:
         "200":
-          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,content_chars}"
+          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,budget_seconds,content_chars}；job_id 为空或不存在一律 404，前端不得对空 id 轮询（连续 3 次 404 即停表）"
 
   # ===== 模块十：深度联网文献分析（传输层复用上面的 jobs/SSE，kind=research） =====
   /api/advanced-research:
@@ -244,8 +269,11 @@ paths:
   # ===== 模块十一：本地 sd-cpp 文生图（A1111 兼容 /sdapi/v1/txt2img） =====
   /api/generate-image:
     post:
-      summary: 调用本地 sd-cpp 生成一张图
+      summary: 调用本地 sd-cpp 生成一张图（同步接口，保留兼容）
       description: |
+        前端已改用 POST /api/jobs {kind:"image"} 异步任务：提交即返回 task_id，进度与产物走
+        /api/jobs/{id}/events 的 step/artifact 事件与折叠面板，不再占用一条 3 分钟的 HTTP 长连接。
+        本接口仍可用于脚本调用，出图实现与异步任务共用 image_gen.generate()（同一把并发锁、同一份落盘逻辑）。
         后端 HTTP 超时固定 180s（IMAGE_TIMEOUT，不可缩短）；前端 fetch 同样 180s 中止。
         出图并发为 1（asyncio.Semaphore），CPU 推理排队，避免把 4C 机器打满。
         所有失败（未配置/超时/连不上/非 PNG/403）一律 HTTP 200 + {ok:false,message}，不抛 500。
@@ -280,4 +308,46 @@ paths:
     delete:
       summary: 删除一条生图记录与文件
       responses: { "200": { description: ok }, "404": { description: 已删除或不属于当前用户 } }
+
+  # ===== 模块十二：科研级 3D 平滑曲面（scipy 插值 + matplotlib，与 sd-cpp 完全分流） =====
+  /api/generate-3d-surface:
+    post:
+      summary: 离散点插值平滑并渲染 3D 曲面（同步接口）
+      description: |
+        链路 B：真实数值 -> scipy.interpolate.griddata（cubic→linear→nearest 自动降级）
+        -> matplotlib plot_surface（antialiased、无边框线、colorbar、300 DPI）-> /data/images/xxx.png。
+        绝不经过 sd-cpp：扩散模型画不准坐标刻度，数据图必须由数值渲染。
+        返回的 image_url 仍是 /api/images/{name}，与文生图共用属主鉴权的读取接口。
+        参数非法（长度不等、少于 4 点、超出网格/点数上限）= 422 中文错误，属于渲染前置拦截；
+        渲染失败/超时/依赖缺失 = HTTP 200 + {ok:false,error:"中文原因"}，不抛 500、绝不回空 image_url。
+        并发受 SURFACE3D_CONCURRENCY（默认 2）限制，单张软超时 SURFACE3D_TIMEOUT（默认 90s）。
+        前端「3D 曲面图」页与科研绘图对话走的是 kind=surface3d 异步任务（可取消、可刷新恢复），
+        本接口用于脚本直连与秒级小数据的同步出图，两者共用 plot_3d.render_surface()。
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [x, y, z]
+              properties:
+                x: { type: array, items: { type: number }, minItems: 4, maxItems: 20000 }
+                y: { type: array, items: { type: number }, description: 长度必须与 x 相同 }
+                z: { type: array, items: { type: number }, description: 长度必须与 x 相同 }
+                method: { type: string, enum: [cubic, linear, nearest], default: cubic }
+                grid_resolution: { type: integer, minimum: 8, maximum: 200, default: 120 }
+                title: { type: string, maxLength: 80, default: "" }
+                xlabel: { type: string, maxLength: 40, default: X }
+                ylabel: { type: string, maxLength: 40, default: Y }
+                zlabel: { type: string, maxLength: 40, default: Z }
+                cmap: { type: string, maxLength: 40, default: viridis }
+                view_elev: { type: number, minimum: -90, maximum: 90, default: 28.0 }
+                view_azim: { type: number, minimum: -360, maximum: 360, default: -60.0 }
+      responses:
+        "200":
+          description: |
+            成功 {ok:true,image_url:"/api/images/x.png",method_used:"cubic",grid_shape:[120,120],
+            points_used:36,extrapolated_cells:0,note:"…",elapsed_seconds:0.42,id:"图片记录 id"}；
+            失败 {ok:false,error:"中文原因"}（image_url 为空串）
+        "401": { description: 未登录 }
+        "422": { description: 三列长度不一致 / 有效点少于 4 / 点数或网格超上限（中文 detail） }
 

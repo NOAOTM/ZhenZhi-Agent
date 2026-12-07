@@ -90,6 +90,17 @@ class Settings(BaseSettings):
     image_width: int = 768
     image_height: int = 768
 
+    # ===== 模块十二：3D 平滑曲面（scipy 插值 + matplotlib，纯 CPU 确定性渲染）=====
+    # 单次渲染的软超时（秒）：正常 120x120 网格实测不到 1 秒，90s 是极端数据的兜底
+    surface3d_timeout: int = 90
+    # 出图 DPI：300 是期刊投稿口径，调到 600 会让 4 核机器慢一个数量级
+    surface3d_dpi: int = 300
+    # 默认网格边长；上限 200 在 plot_3d 里硬拦，这里只调默认值
+    surface3d_grid: int = 120
+    surface3d_max_points: int = 20000
+    # 同时渲染的图数：matplotlib 建 3D figure 很吃内存，8G 机器两个已经到顶
+    surface3d_concurrency: int = 2
+
     frontend_port: int = 3100
     backend_port: int = 8100
     cors_origins: str = "http://localhost:3100"
@@ -143,6 +154,16 @@ class Settings(BaseSettings):
             errors.append("IMAGE_BACKEND_URL 必须是 http(s)://host:port 或留空")
         if self.image_timeout <= 0:
             errors.append("IMAGE_TIMEOUT 必须为正（秒）")
+        if self.surface3d_timeout <= 0:
+            errors.append("SURFACE3D_TIMEOUT 必须为正（秒）")
+        if not 8 <= self.surface3d_grid <= 200:
+            errors.append("SURFACE3D_GRID 必须在 8~200 之间（4 核机器建议 120）")
+        if not 80 <= self.surface3d_dpi <= 600:
+            errors.append("SURFACE3D_DPI 必须在 80~600 之间")
+        if not 64 <= self.surface3d_max_points <= 20000:
+            errors.append("SURFACE3D_MAX_POINTS 必须在 64~20000 之间")
+        if not 1 <= self.surface3d_concurrency <= 4:
+            errors.append("SURFACE3D_CONCURRENCY 必须在 1~4 之间（8G 内存建议 2）")
         if self.watchdog_period_seconds < 5:
             errors.append("WATCHDOG_PERIOD_SECONDS 不得小于 5")
         if self.job_idle_seconds < 10:
@@ -186,6 +207,13 @@ class Settings(BaseSettings):
             "index": 120.0,
             "load": 60.0,
             "plot": 120.0,
+            # 科研绘图的意图判定只是一次小结构化输出，30s 足够；超时就当作 advise 降级继续答
+            "intent": 30.0,
+            # 纯 CPU 出图本身就要 IMAGE_TIMEOUT，再加一段 sd-cpp 单队列的排队余量
+            "image": float(self.image_timeout) + 90.0,
+            # 3D 曲面：渲染本身秒级，但同机最多 2 个并发渲染，排队要算进节点预算
+            "render3d": float(self.surface3d_timeout) * 2 + 30.0,
+            "save": 15.0,
         }
 
     def job_budget(self, kind: str) -> float:
@@ -193,16 +221,23 @@ class Settings(BaseSettings):
 
         看门狗与前端熔断都以它为准，避免出现「后端还在正常跑、前端先判死」。
         同时受 JOB_TIMEOUT_SECONDS 封顶，防止有人把节点超时调得离谱。
+
+        "figure" 不是独立的 kind，而是 kind=chat 且 payload.module=figure 时
+        jobs.budget_for() 换用的预算档：多了一次意图判定和一张纯 CPU 本地慢图。
         """
         nt = self.node_timeouts()
         plan = {
             "chat": ("attach", "reason", "audit"),
+            "figure": ("attach", "intent", "reason", "image"),
             "research": ("search", "retrieve", "reason", "diagram", "export"),
             "lit-guide": ("index", "retrieve", "reason", "audit", "export"),
             "knowledge-front": ("reason", "format", "audit", "export"),
             "food": ("reason", "format", "export"),
             "inspiration": ("reason", "audit", "export"),
             "chart": ("load", "plot", "export"),
+            "image": ("image",),
+            # 3D 曲面：读数据 + 排队渲染 + 落盘记历史，预算比文生图小一个量级
+            "surface3d": ("load", "render3d", "save"),
         }.get(kind, ("reason",))
         total = sum(nt[s] for s in plan) + 60.0
         return max(60.0, min(float(self.job_timeout_seconds), total))

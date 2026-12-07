@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import db, image_gen, pdf_report, storage, web_search
+from . import db, image_gen, pdf_report, plot_3d, storage, web_search
 from .config import load_settings
 from .llm import make_service
 from . import jobs
@@ -55,6 +55,7 @@ async def lifespan(app: FastAPI):
     jobs.configure(job_timeout_seconds=settings.job_timeout_seconds, settings=settings)
     web_search.configure(settings)
     image_gen.configure(settings)
+    plot_3d.configure(settings)
     admin_id = db.ensure_admin(settings.admin_username, hash_password(settings.admin_password))
     logger.info("管理员账号就绪: %s", settings.admin_username)
     orphans = db.list_jobs("running", None, 1000)
@@ -81,6 +82,10 @@ async def lifespan(app: FastAPI):
     logger.info("熔断预算：静默 %.0fs / 看门狗周期 %.0fs / 节点超时 %s",
                 settings.job_idle_seconds, settings.watchdog_period_seconds,
                 settings.node_timeouts())
+    s3 = plot_3d.status()
+    if not s3["available"]:
+        logger.error("3D 曲面渲染依赖缺失（%s），/api/generate-3d-surface 将返回中文错误",
+                     s3["error"])
     yield
     cleaner.cancel()
     watchdog.cancel()
@@ -176,10 +181,12 @@ async def health():
                               "job_timeout_seconds": settings.job_timeout_seconds,
                               "node_timeouts": settings.node_timeouts(),
                               "job_budget": {k: round(settings.job_budget(k)) for k in
-                                             ("chat", "research", "lit-guide",
+                                             ("chat", "figure", "image", "surface3d",
+                                              "research", "lit-guide",
                                               "knowledge-front", "food", "inspiration",
                                               "chart")}},
-                   "image": image_gen.status()},
+                   "image": image_gen.status(),
+                   "surface3d": plot_3d.status()},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)
 
@@ -194,3 +201,4 @@ app.include_router(conversations.router)
 app.include_router(prefs.router)
 app.include_router(advanced_research.router)
 app.include_router(image_gen.router)
+app.include_router(plot_3d.router)

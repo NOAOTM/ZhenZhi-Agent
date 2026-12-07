@@ -1006,6 +1006,28 @@ button.workspace-card { font: inherit; color: inherit; text-align: left; width: 
   font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; line-height: 1.6; white-space: pre-wrap;
 }
 
+/* 本地生图/数据出图结果：正文里的 /api/images、/api/artifacts 图片 */
+.blog-md-fig { margin: var(--space-3) 0; }
+.blog-md-fig img {
+  display: block; max-width: 100%; height: auto; margin: 0 auto;
+  border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: #fff;
+}
+.blog-md-fig figcaption {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-2);
+  margin-top: var(--space-2); font-size: var(--fs-xs); color: var(--color-text-faint);
+}
+.blog-md-fig figcaption a { color: var(--color-primary); text-decoration: none; font-weight: var(--fw-medium); }
+.blog-md-fig figcaption a:hover { text-decoration: underline; }
+/* 产物被服务端清理后不再显示浏览器破图标，改成一句能说清楚的中文 */
+.blog-md-fig-broken {
+  padding: var(--space-3);
+  border: 1px dashed var(--color-danger);
+  border-radius: var(--radius-md);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  font-size: var(--fs-sm);
+}
+
 /* MermaidBlock */
 .mmd-block { margin: var(--space-3) 0; }
 .mmd-caption {

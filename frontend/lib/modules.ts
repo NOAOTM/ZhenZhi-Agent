@@ -94,12 +94,18 @@ export const MODULES: Record<ModuleKey, ModuleConfig> = {
         desc: '明确主面板、辅助证据与版式层级',
         prompt: '请帮我整理一个多面板 Figure：明确主面板、辅助证据与版式层级。包含的内容：',
       },
+      {
+        icon: 'grid', title: '用真实数据画 3D 曲面',
+        desc: '附件传 CSV，后端 scipy 插值 + matplotlib 渲染',
+        prompt: '请用我附件里的 (x,y,z) 数据画一张 3D 平滑曲面图（响应面），并在图注里说明实际使用的插值方法。',
+      },
     ],
     chips: [
       { icon: 'figure', label: '主结果图', prompt: '请帮我设计论文主结果图，核心结论是：' },
       { icon: 'flask', label: '组间比较', prompt: '请帮我设计组间比较图，分组情况：' },
       { icon: 'grid', label: '多面板', prompt: '请帮我规划多面板 Figure 版式，各面板内容：' },
       { icon: 'doc', label: '期刊重绘', prompt: '请按目标期刊规范重绘我的图件，目标期刊与现有图描述：' },
+      { icon: 'grid', label: '3D 曲面', prompt: '请用附件中的 (x,y,z) 数值渲染一张 3D 平滑曲面图。' },
     ],
   },
   polish: {
@@ -189,12 +195,15 @@ export const MORE_SKILLS = [
   { id: 'food', label: '美食推荐' },
   { id: 'today-class', label: '今日课程' },
   { id: 'image-studio', label: 'AI 文生图' },
+  { id: 'surface-3d', label: '3D 曲面图' },
 ];
 
 export const JOB_LABELS: Record<string, string> = {
   chat: '研究对话',
   'lit-guide': '文献导读',
   chart: '数据图表',
+  image: 'AI 文生图',
+  surface3d: '3D 曲面图',
   'knowledge-front': '知识前沿',
   food: '美食推荐',
   inspiration: '灵感前沿',

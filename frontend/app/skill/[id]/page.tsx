@@ -13,6 +13,7 @@ import TodayClass from '@/components/skills/TodayClass';
 import KnowledgeBlog from '@/components/skills/KnowledgeBlog';
 import FoodFeed from '@/components/skills/FoodFeed';
 import ImageStudio from '@/components/skills/ImageStudio';
+import Surface3D from '@/components/skills/Surface3D';
 
 const PsHost = dynamic(() => import('@/components/ps/PsHost'), {
   ssr: false,
@@ -32,6 +33,7 @@ export default function SkillPage() {
     case 'library': return <Library />;
     case 'today-class': return <TodayClass />;
     case 'image-studio': return <ImageStudio />;
+    case 'surface-3d': return <Surface3D />;
     case 'my-ps': return <PsHost />;
   }
 

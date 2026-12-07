@@ -12,3 +12,6 @@ matplotlib==3.9.3
 markdown>=3.6
 jinja2>=3.1
 weasyprint>=62.0
+# 模块十二：3D 平滑曲面（scipy 插值 + matplotlib 确定性渲染，纯 CPU）
+scipy>=1.11
+numpy>=1.24

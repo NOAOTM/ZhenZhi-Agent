@@ -226,6 +226,15 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
             {job.content || (running ? '正在等待模型响应……' : job.status === 'cancelled' ? '任务已取消。' : '')}
             {running && <span className="streaming-cursor" />}
           </div>
+          {job.artifacts.filter(a => /\.(png|jpe?g|webp)$/i.test(a.url)).map(a => (
+            <figure key={`img-${a.url}`} className="blog-md-fig">
+              <img src={artifactUrl(a.url)} alt={a.name} loading="lazy" />
+              <figcaption>
+                <span>{a.name}</span>
+                <a href={artifactUrl(a.url)} download={a.name}>保存到本地</a>
+              </figcaption>
+            </figure>
+          ))}
           {job.artifacts.map(a => (
             <a key={a.url} className="btn-secondary" href={artifactUrl(a.url)} download={a.name}>
               <Icon name="doc" size={14} /> 下载 {a.name}

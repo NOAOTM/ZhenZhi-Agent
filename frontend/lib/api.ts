@@ -56,6 +56,12 @@ export interface Health {
       job_budget?: Record<string, number>;
     };
     image?: { backend: string; configured: boolean; timeout_seconds: number; size: string; steps: number };
+    /** 模块十二：3D 曲面渲染引擎状态（available=false 时接口只回中文错误，不 500） */
+    surface3d?: {
+      engine: string; backend: string; available: boolean; error: string;
+      timeout_seconds: number; dpi: number; default_grid: number; max_grid: number;
+      max_points: number; concurrency: number; cjk_font?: string;
+    };
   };
 }
 
@@ -131,8 +137,9 @@ export function setJobBudgets(map: Record<string, number> | undefined | null): v
   if (map && typeof map === 'object' && Object.keys(map).length) jobBudgets = map;
 }
 
-export function jobBreakMs(kind: string): number {
-  const sec = jobBudgets?.[kind];
+export function jobBreakMs(kind: string, jobId?: string): number {
+  // 有任务级预算就用它（module=figure 的出图任务比通用对话长得多），否则退回 kind 级
+  const sec = (jobId ? JOB_BUDGET_SEC[jobId] : undefined) ?? jobBudgets?.[kind];
   if (typeof sec !== 'number' || sec <= 0) return FALLBACK_BREAK_MS;
   // +15s 余量：等后端自己收口，前端只在它之后兜底
   return Math.round((sec + 15) * 1000);
@@ -199,7 +206,7 @@ export async function savePrefs(p: Prefs): Promise<Prefs> {
 }
 
 export type JobKind = 'chat' | 'lit-guide' | 'chart' | 'knowledge-front' | 'food' | 'inspiration'
-  | 'research';
+  | 'image' | 'surface3d' | 'research';
 /** timeout = 后端节点超时/看门狗回收；cancelled = 用户取消。两者都必须让前端停表。 */
 export type JobStatus = 'running' | 'done' | 'error' | 'timeout' | 'cancelled';
 
@@ -260,6 +267,8 @@ export interface JobStatusInfo {
   artifacts: JobArtifact[];
   error: string | null;
   elapsed_seconds?: number | null;
+  /** 后端该任务实际采用的墙上预算（秒），用于前端熔断与进度面板提示 */
+  budget_seconds?: number | null;
   content_chars?: number | null;
 }
 
@@ -286,8 +295,17 @@ export async function startJob(kind: JobKind, payload: Record<string, unknown>):
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind, payload }),
   }));
+  // 后端会回它真正采用的墙上预算（科研绘图比通用对话多一张纯 CPU 慢图），
+  // 记下来给熔断用，否则前端会按 chat 的秒数把正常出图判死。
+  if (r?.id && typeof r.budget_seconds === 'number') JOB_BUDGET_SEC[r.id] = r.budget_seconds;
   return r.id;
 }
+
+/** jobId -> 后端预算秒数；刷新页面恢复任务时会被 /status 快照再纠正一次 */
+const JOB_BUDGET_SEC: Record<string, number> = {};
+export const rememberJobBudget = (id: string, sec: number): void => {
+  if (id && Number.isFinite(sec) && sec > 0) JOB_BUDGET_SEC[id] = sec;
+};
 
 export async function cancelJob(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/jobs/${id}/cancel`, { method: 'POST' }));
@@ -502,61 +520,6 @@ export interface GeneratedImage {
   url: string; size_text?: string;
 }
 
-export interface GenerateImageResult {
-  url: string;
-  message: string;
-  ok: boolean;
-  id?: string;
-  elapsed_seconds?: number;
-}
-
-/**
- * 纯 CPU 出图一张 1~2 分钟，超时红线 180000ms，不要调小。
- * 失败时后端返回 200 + {ok:false,message}，因此这里不抛异常，只有网络层问题才抛。
- */
-export async function generateImage(prompt: string, abortSignal?: AbortSignal): Promise<GenerateImageResult> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 180000); // 3 分钟超时
-  // 调用方的 signal 不能顶掉内部计时器：180s 是硬约束，这里只做转发
-  const onOuterAbort = () => controller.abort();
-  if (abortSignal) {
-    if (abortSignal.aborted) controller.abort();
-    else abortSignal.addEventListener('abort', onOuterAbort, { once: true });
-  }
-
-  try {
-    const response = await fetch(`${API_BASE}/api/generate-image`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      if (response.status === 401 && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
-      }
-      let message = `生成失败 (${response.status})`;
-      try {
-        const body = await response.json();
-        if (body?.message) message = body.message;
-        else if (typeof body?.detail === 'string') message = body.detail;
-      } catch {}
-      return { url: '', message, ok: false };
-    }
-    return await response.json();
-  } catch (error) {
-    if ((error as Error)?.name === 'AbortError') {
-      return abortSignal?.aborted
-        ? { url: '', ok: false, message: '已取消生成' }
-        : { url: '', ok: false, message: '生成超时，请稍后在「历史记录」中查看' };
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-    abortSignal?.removeEventListener('abort', onOuterAbort);
-  }
-}
-
 export const imageUrl = (path: string) => `${API_BASE}${path}`;
 
 export async function listImages(limit = 24): Promise<GeneratedImage[]> {
@@ -565,4 +528,47 @@ export async function listImages(limit = 24): Promise<GeneratedImage[]> {
 
 export async function deleteImage(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/images/${id}`, { method: 'DELETE' }));
+}
+
+/* ==================== 模块十二：3D 平滑曲面（scipy 插值 + matplotlib，非 sd-cpp） ==================== */
+
+export interface Surface3DReq {
+  x: number[];
+  y: number[];
+  z: number[];
+  method?: 'cubic' | 'linear' | 'nearest';
+  grid_resolution?: number;
+  title?: string;
+  xlabel?: string;
+  ylabel?: string;
+  zlabel?: string;
+  cmap?: string;
+  view_elev?: number;
+  view_azim?: number;
+}
+
+export interface Surface3DRes {
+  ok: boolean;
+  image_url?: string | null;
+  method_used?: string | null;
+  grid_shape?: number[] | null;
+  points_used?: number | null;
+  extrapolated_cells?: number | null;
+  note?: string | null;
+  elapsed_seconds?: number | null;
+  id?: string | null;
+  error?: string | null;
+}
+
+/**
+ * 同步出图：120×120 网格在 4 核 CPU 上实测亚秒级，没必要绕 jobs 轮询。
+ * 渲染失败后端回 200 + {ok:false,error:"中文原因"}（不抛 500），参数非法才回 422；
+ * 两种错误都已经是给人看的中文，前端原样展示，不再二次加工。
+ */
+export async function generate3dSurface(req: Surface3DReq): Promise<Surface3DRes> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/generate-3d-surface`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  }));
 }

@@ -9,6 +9,8 @@ const KIND_LABELS: Record<string, string> = {
   chat: '对话生成',
   'lit-guide': '文献导读',
   chart: '数据图表',
+  image: '本地文生图',
+  surface3d: '3D 曲面图',
   'knowledge-front': '知识前沿',
   food: '美食推荐',
   inspiration: '灵感前沿',
@@ -74,7 +76,7 @@ export default function TaskProgressPanel({ job, onCancel, onRetry, onRetryShort
     ? (now - job.startedAt) / 1000
     : job.endedAt ? (job.endedAt - job.startedAt) / 1000 : null;
   const eta = job.progress?.etaSeconds ?? null;
-  const breakSec = Math.round(jobBreakMs(job.kind) / 1000);
+  const breakSec = Math.round(jobBreakMs(job.kind, job.id) / 1000);
   // 到预算 80% 就先打招呼，而不是等熔断那一刻才告诉用户
   const nearing = running && elapsedSec != null && elapsedSec > breakSec * 0.8;
 

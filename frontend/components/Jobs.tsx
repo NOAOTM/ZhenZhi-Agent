@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { API_BASE, FALLBACK_BREAK_MS, JobArtifact, JobKind, JobProgress, JobStatus, JobStep, fetchJobStatus, fetchJobs, jobBreakMs, startJob, cancelJob, UNAUTHORIZED_EVENT } from '@/lib/api';
+import { API_BASE, ApiError, FALLBACK_BREAK_MS, JobArtifact, JobKind, JobProgress, JobStatus, JobStep, fetchJobStatus, fetchJobs, jobBreakMs, rememberJobBudget, startJob, cancelJob, UNAUTHORIZED_EVENT } from '@/lib/api';
 import { useApp } from './Shell';
 
 export interface JobRuntime {
@@ -150,22 +150,59 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
   const armBreaker = useCallback((id: string, kind: JobKind, startedAt: number) => {
     const prev = breakerRef.current[id];
     if (prev) clearTimeout(prev);
-    const limit = jobBreakMs(kind);
+    // 优先用后端为该任务下发的预算：module=figure 要多等一张纯 CPU 慢图，比通用对话长得多
+    const limit = jobBreakMs(kind, id);
     const left = Math.max(3000, startedAt + limit - Date.now());
     breakerRef.current[id] = setTimeout(() => {
       delete breakerRef.current[id];
       if (!aliveRef.current[id]) return;
+      // 话术按 kind 分岔：生图超时要让用户去历史记录/简化描述词，
+      // 「缩短文献篇幅」那套只对长文本任务成立，用在生图上属于误导。
+      const advice = kind === 'image'
+        ? '生成超时，请稍后在历史记录中查看或简化描述词。'
+        : '请缩短文献篇幅或减少联网分析范围后重试。';
       patch(id, j => (TERMINAL.includes(j.status) ? j : {
         ...j, status: 'timeout', endedAt: Date.now(),
-        error: j.error || `任务已超过 ${Math.round(limit / 1000)} 秒仍未完成，前端已停止等待。`
-          + '请缩短文献篇幅或减少联网分析范围后重试。',
+        error: j.error || `任务已超过 ${Math.round(limit / 1000)} 秒仍未完成，前端已停止等待。${advice}`,
       }));
       void cancelJob(id).catch(() => { /* 后端可能已经下线，取消失败不影响停表 */ });
       stop(id);
     }, left);
   }, [patch, stop]);
 
+  /** /status 快照的 404 计数：连续 3 次即认定任务不存在，停表报错，绝不空转 */
+  const missRef = useRef<Record<string, number>>({});
+
+  /**
+   * A.3 轮询防护：job_id 为空绝不发请求（否则就是抓包里 /api/jobs//status 的 404）；
+   * 404 单独计数并连错 3 次才收口，其它错误只忽略本次——SSE 才是主通道，这里只做快照兜底。
+   */
+  const safeStatus = useCallback(async (id: string) => {
+    if (!id) return null;
+    try {
+      const st = await fetchJobStatus(id);
+      missRef.current[id] = 0;
+      if (typeof st.budget_seconds === 'number') rememberJobBudget(id, st.budget_seconds);
+      return st;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        const n = (missRef.current[id] || 0) + 1;
+        missRef.current[id] = n;
+        if (n >= 3) {
+          patch(id, j => (TERMINAL.includes(j.status) ? j : {
+            ...j, status: 'error', endedAt: Date.now(),
+            error: '后端连续 3 次查不到这个任务（status 返回 404），已停止查询。'
+              + '通常是后端服务重启过，请重新发起一次。',
+          }));
+          stop(id);
+        }
+      }
+      return null;
+    }
+  }, [patch, stop]);
+
   const attach = useCallback(async (id: string, kind: JobKind, payload: Record<string, unknown>) => {
+    if (!id) return;                    // 空 job_id 一律不接管，也不发任何 /status、/events 请求
     aliveRef.current[id] = true;
     setJobs(prev => ({
       ...prev,
@@ -178,8 +215,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     }));
     const startedAt = Date.now();
     armBreaker(id, kind, startedAt);
-    // 刷新页面恢复任务时本地还没有 steps，先用 /status 快照预填充（失败忽略，SSE 事件会补齐）
-    void fetchJobStatus(id).then(st => {
+    // 刷新页面恢复任务时本地还没有 steps，先用 /status 快照预填充（404 由 safeStatus 计数收口）
+    void safeStatus(id).then(st => {
+      if (!st) return;
       if (TERMINAL.includes(st.status)) {
         patch(id, j => ({ ...j, status: st.status, endedAt: Date.now(), error: j.error || st.error || null }));
         stop(id);
@@ -196,7 +234,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         startedAt: real,
       }));
       armBreaker(id, kind, real);
-    }).catch(() => {});
+    });
     let retries = 0;
     while (aliveRef.current[id]) {
       const from = (seqRef.current[id] || 0) + 1;
@@ -252,10 +290,11 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
       }
     }
     stop(id);
-  }, [apply, patch, stop, armBreaker]);
+  }, [apply, patch, stop, armBreaker, safeStatus]);
 
   const start = useCallback(async (kind: JobKind, payload: Record<string, unknown>) => {
     const id = await startJob(kind, payload);
+    if (!id) throw new ApiError('后端未返回任务编号（job_id 为空）', 'server');
     seqRef.current[id] = 0;
     void attach(id, kind, payload);
     return id;
@@ -263,11 +302,21 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
 
   const cancel = useCallback(async (id: string) => {
     await cancelJob(id);
-    stop(id);   // 本地立刻停表，不等后端把 cancelled 事件推回来
-  }, [stop]);
+    // stop() 之后再也收不到后端的 cancelled 事件，所以本地自己落终态：
+    // 否则面板会永远停在「⏳ 进行中 + 取消任务」，用户以为还在跑。
+    patch(id, j => ({
+      ...j,
+      status: 'cancelled',
+      endedAt: j.endedAt ?? Date.now(),
+      steps: (j.steps || []).map(s => (s.status === 'running' || s.status === 'pending'
+        ? { ...s, status: s.status === 'running' ? 'skipped' as const : s.status, message: s.status === 'running' ? '已取消' : s.message }
+        : s)),
+    }));
+    stop(id);
+  }, [patch, stop]);
 
   const adopt = useCallback((id: string, kind: JobKind, payload: Record<string, unknown> = {}) => {
-    if (!id || aliveRef.current[id] || seqRef.current[id]) return;
+    if (!id || aliveRef.current[id] || seqRef.current[id]) return;   // 空 id 直接忽略
     seqRef.current[id] = 0;
     void attach(id, kind, payload);
   }, [attach]);
@@ -284,7 +333,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         const full = await r.json();
         // 早就该被看门狗收口的僵尸不再接管：否则页面永远挂着一个不会结束的「进行中」
         const age = (Date.now() / 1000) - Number(full.created_at || 0);
-        if (Number.isFinite(age) && age > jobBreakMs(j.kind) / 1000 + 60) {
+        if (Number.isFinite(age) && age > jobBreakMs(j.kind, j.id) / 1000 + 60) {
           seqRef.current[j.id] = -1;   // 标记为已处理，避免每次兜底都重新拉一遍
           continue;
         }

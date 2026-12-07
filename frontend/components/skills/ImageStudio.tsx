@@ -1,18 +1,23 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, GeneratedImage, deleteImage, generateImage, imageUrl, listImages } from '@/lib/api';
+import React, { useCallback, useEffect, useState } from 'react';
+import { ApiError, GeneratedImage, deleteImage, imageUrl, jobBreakMs, listImages } from '@/lib/api';
+import { useJobs } from '../Jobs';
+import TaskProgressPanel from '../TaskProgressPanel';
 import { useApp } from '../Shell';
 import { Icon } from '../Icons';
 
 /** 提示词要求的等待文案，逐字保留（纯 CPU 出图确实要 1~2 分钟） */
 const LOADING_TEXT = 'AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待...';
+const TIMEOUT_TEXT = '生成超时，请稍后在「历史记录」中查看，或把描述词写得更具体一些。';
 
 const PRESETS = [
   '学术期刊封面风格，深蓝渐变背景，抽象分子结构与光线，简洁留白，无文字',
   '实验室场景等距插画，玻璃器皿与数据屏幕，柔和冷色光照，扁平风格',
   '中国水墨风格的山水科研意象，宣纸纹理，淡雅墨色，大面积留白',
 ];
+
+const isPic = (u: string) => /\.(png|jpe?g|webp)$/i.test(u || '');
 
 function fmtTime(ts: number): string {
   const d = new Date(ts * 1000);
@@ -22,56 +27,48 @@ function fmtTime(ts: number): string {
 
 export default function ImageStudio() {
   const { health } = useApp();
+  const { jobs, start, cancel } = useJobs();
   const [prompt, setPrompt] = useState('');
-  const [busy, setBusy] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [result, setResult] = useState<{ url: string; message: string; elapsed?: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
   const [images, setImages] = useState<GeneratedImage[]>([]);
-  const abortRef = useRef<AbortController | null>(null);
 
   const imageCfg = health?.config?.image;
   const configured = imageCfg?.configured !== false;   // 拿不到 health 时不抢先禁用，让后端的降级话术说话
+
+  // 任务态挂在 JobsProvider 上：切板块、刷新页面都不会丢掉进度与结果
+  const mine = Object.values(jobs)
+    .filter(j => j.kind === 'image')
+    .sort((a, b) => b.startedAt - a.startedAt);
+  const job = mine[0] || null;
+  const busy = job?.status === 'running';
+  const art = job ? job.artifacts.filter(a => isPic(a.url)).slice(-1)[0] || null : null;
+  const timeout = job?.status === 'timeout';
 
   const loadHistory = useCallback(() => {
     listImages(24).then(setImages).catch(() => setImages([]));
   }, []);
 
   useEffect(() => { loadHistory(); }, [loadHistory]);
+  useEffect(() => { if (job?.status === 'done') loadHistory(); }, [job?.status, loadHistory]);
 
   // 生成期间本地计时，让用户知道还在跑而不是页面卡死
   useEffect(() => {
-    if (!busy) return;
+    if (!busy) { setElapsed(0); return; }
     const t = setInterval(() => setElapsed(s => s + 1), 1000);
     return () => clearInterval(t);
   }, [busy]);
 
-  useEffect(() => () => abortRef.current?.abort(), []);
-
   const run = async () => {
     const text = prompt.trim();
     if (!text || busy) return;
-    setBusy(true);
     setError(null);
-    setResult(null);
-    setElapsed(0);
-    const ac = new AbortController();
-    abortRef.current = ac;
-    const t0 = Date.now();
     try {
-      const r = await generateImage(text, ac.signal);
-      if (r.ok && r.url) {
-        setResult({ url: r.url, message: r.message, elapsed: r.elapsed_seconds ?? (Date.now() - t0) / 1000 });
-        loadHistory();
-      } else {
-        setError(r.message || '生成失败，请稍后重试。');
-        if (r.url) loadHistory();
-      }
+      // 层 3：提交立刻拿 task_id，出图在后台跑，前端不再 await 一条 3 分钟的长连接
+      await start('image', { prompt: text });
     } catch (e) {
-      setError(e instanceof ApiError ? `${e.message}（${e.hint}）` : '无法连接生图服务，请确认后端已启动。');
-    } finally {
-      abortRef.current = null;
-      setBusy(false);
+      setError(e instanceof ApiError ? `${e.message}（${e.hint}）` : '无法提交生图任务，请确认后端已启动。');
     }
   };
 
@@ -83,6 +80,8 @@ export default function ImageStudio() {
       setError('删除失败，图片可能已被清理。');
     }
   };
+
+  const breakSec = job ? Math.round(jobBreakMs('image', job.id) / 1000) : 0;
 
   return (
     <div className="ims-root">
@@ -131,11 +130,6 @@ export default function ImageStudio() {
           <button className="ims-btn is-primary" type="button" disabled={busy || !prompt.trim()} onClick={() => void run()}>
             {busy ? '正在生成…' : '生成图片'}
           </button>
-          {busy && (
-            <button className="ims-btn" type="button" onClick={() => abortRef.current?.abort()}>
-              取消等待
-            </button>
-          )}
         </div>
       </div>
 
@@ -144,20 +138,37 @@ export default function ImageStudio() {
           <span className="ims-spin" />
           <div>
             <div className="ims-loading-text">{LOADING_TEXT}</div>
-            <div className="ims-loading-sub">已等待 {elapsed}s · 超过 180s 会自动结束等待</div>
+            <div className="ims-loading-sub">
+              已等待 {elapsed}s{breakSec ? ` · 超过 ${breakSec}s 会自动结束等待` : ''}
+            </div>
           </div>
         </div>
       )}
 
-      {error && <div className="ims-error">{error}</div>}
+      {job && job.steps.length > 0 && (
+        <TaskProgressPanel
+          job={job}
+          onCancel={busy ? () => void cancel(job.id) : undefined}
+          onRetry={timeout || job.status === 'error' ? () => void run() : undefined}
+          artifactNames={job.artifacts.map(a => ({ name: a.name, url: a.url }))}
+        />
+      )}
 
-      {result && !busy && (
+      {error && <div className="ims-error">{error}</div>}
+      {timeout && <div className="ims-error">{job?.error || TIMEOUT_TEXT}</div>}
+
+      {art && !busy && (
         <div className="ims-result">
           {/* 后端返回的是 /api/images/xxx.png，同源代理下直接可用 */}
-          <img className="ims-image" src={imageUrl(result.url)} alt="生成的图片" />
+          {art.url === brokenUrl ? (
+            <div className="ims-error">图片加载失败：服务端该 PNG 可能已被清理，请重新生成。</div>
+          ) : (
+            <img className="ims-image" src={imageUrl(art.url)} alt="生成的图片"
+                 onError={() => setBrokenUrl(art.url)} />
+          )}
           <div className="ims-result-foot">
-            <span>{result.message}{result.elapsed ? ` · 用时 ${result.elapsed.toFixed(1)}s` : ''}</span>
-            <a className="ims-btn is-primary" href={imageUrl(result.url)} download>保存到本地</a>
+            <span>{timeout ? TIMEOUT_TEXT : '生成成功 · 本地 sd.cpp 出图，原图保存在服务端 data/images'}</span>
+            <a className="ims-btn is-primary" href={imageUrl(art.url)} download={art.name}>保存到本地</a>
           </div>
         </div>
       )}

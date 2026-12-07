@@ -12,17 +12,18 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, diagrams, storage
+from . import db, diagrams, image_gen, plot_3d, storage
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
 from .llm.base import LLMError
-from .routes.prompts import build_system_prompt
+from .routes.prompts import FIGURE_INTENT_SCHEMA, build_system_prompt
 
 logger = logging.getLogger("keyan.jobs")
 router = APIRouter()
 
-KINDS = {"chat", "lit-guide", "chart", "knowledge-front", "food", "inspiration", "research"}
+KINDS = {"chat", "lit-guide", "chart", "image", "surface3d", "knowledge-front", "food",
+         "inspiration", "research"}
 LEVELS = {"instant", "light", "standard", "deep", "research", "ultra"}
 OVERRIDES = {None, "fast", "big"}
 
@@ -88,6 +89,10 @@ STRUCTURED = {
 
 STEP_PLANS = {
     "chat": [("attach", "检索附件"), ("reason", "模型推理"), ("audit", "按需配图")],
+    # 科研绘图（kind=chat、module=figure）专用：先判定动作，再把图真正落到本地 sd-cpp，
+    # 不挂 audit 的 mermaid 兜底配图，否则又变成「用代码冒充出图」。
+    "figure": [("attach", "检索附件"), ("intent", "判定出图意图"),
+               ("reason", "模型说明"), ("image", "本地产图")],
     "lit-guide": [("index", "解析文献"), ("retrieve", "按需检索"),
                   ("reason", "生成导读"), ("audit", "按需配图"), ("export", "导出产物")],
     "knowledge-front": [("reason", "模型推理"), ("format", "结构化补全"), ("audit", "按需配图"),
@@ -95,6 +100,11 @@ STEP_PLANS = {
     "food": [("reason", "模型推理"), ("format", "结构化补全"), ("export", "导出产物")],
     "inspiration": [("reason", "模型推理"), ("audit", "按需配图"), ("export", "导出产物")],
     "chart": [("load", "读取数据"), ("plot", "绘制图表"), ("export", "导出产物")],
+    # ImageStudio 专用：一次 sd-cpp 调用就是一件产物，进度必须走 task_id 而不是同步等待
+    "image": [("image", "本地生图")],
+    # 模块十二链路 B：离散点 -> scipy 插值 -> matplotlib 3D 曲面（确定性，绝不走 sd-cpp）
+    "surface3d": [("load", "读取数据"), ("render3d", "插值渲染 3D 曲面"),
+                  ("save", "保存图片")],
     "research": [("search", "联网检索"), ("retrieve", "文献要点"), ("reason", "深度分析"),
                  ("diagram", "论证逻辑图"), ("export", "导出 PDF")],
 }
@@ -118,7 +128,7 @@ def _fence_obj(content: str, key: str):
 
 class JobRequest(BaseModel):
     kind: str = Field(
-        pattern="^(chat|lit-guide|chart|knowledge-front|food|inspiration|research)$")
+        pattern="^(chat|lit-guide|chart|image|surface3d|knowledge-front|food|inspiration|research)$")
     payload: dict = Field(default_factory=dict)
 
 
@@ -135,7 +145,8 @@ class StepTracker:
 
     GUESS = {"reason": 45.0, "format": 18.0, "audit": 8.0, "retrieve": 2.0,
              "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0,
-             "search": 8.0, "diagram": 16.0}
+             "search": 8.0, "diagram": 16.0, "intent": 6.0, "image": 105.0,
+             "render3d": 3.0, "save": 1.0}
 
     def __init__(self, jid: str, kind: str):
         self.jid = jid
@@ -238,6 +249,9 @@ class StepTracker:
         self._push()
 
     def close(self, terminal: bool = False) -> None:
+        # 取消时正在跑的那一步不能留在 running，否则折叠面板任务已终态、步骤还在转圈
+        if self.cur and self.state.get(self.cur) == "running":
+            self.skip(self.cur, "已取消")
         for sid, st in list(self.state.items()):
             if st == "pending":
                 self.skip(sid, "未执行")
@@ -403,6 +417,261 @@ async def _attach_block(uid: str, file_ids: list[str], query: str,
     return head + "\n\n" + "\n\n".join(blocks), notes, names
 
 
+# ------------------------------------------------------------------ 问题 A：科研绘图强制出图
+#
+# 层 1 在 routes/prompts.py（禁止绘图代码的系统提示），层 2 是下面的结构化意图判定，
+# 层 3 是 _figure_image()：拿到动作后由后端亲自调 image_gen / matplotlib，
+# 模型只负责描述词与说明文字，出不出图不靠「劝」。
+
+_TABLE_EXT = {"csv", "xlsx", "xls", "json"}
+_IMAGE_WORDS = ("生成图", "生成一张", "生图", "画一张", "画个", "画出", "画张", "做张图",
+                "做图", "出图", "绘图", "配图", "示意图", "插图", "可视化", "来张图",
+                "generate image", "draw a figure", "make a figure", "plot a figure")
+_PLOT_WORDS = ("折线图", "柱状图", "条形图", "散点图", "饼图", "曲线图", "画成图",
+               "数据图", "统计图", "line chart", "bar chart", "scatter", "pie chart")
+# 模块十二链路 B 的触发词：只要出现这些词且有数值表，就绝不能再交给 sd-cpp 画示意图
+_SURFACE_WORDS = ("3d", "三维", "曲面", "网格面", "mesh", "surface", "热力面", "立体图",
+                  "响应面", "平滑曲面", "3D")
+
+_INTENT_EXTRACT = (
+    "你是「科研绘图」模块的动作判定器，只做选择，不写正文，不写代码。\n"
+    "规则：\n"
+    "1) 用户想要一张示意图/机制图/封面配图，且没有可读取的数值表 -> "
+    'action=generate_image，并在 prompt 给 40-160 词英文图像描述词（scientific figure 风格、'
+    "构图、配色、白底），描述词里不得出现代码、文件名或用户未提供的实验数值。\n"
+    "2) 用户上传了 CSV 数据表并要求画折线图/柱状图/散点图/饼图 -> action=plot_data。\n"
+    "3) 用户上传了 CSV 且要求「3D/三维/曲面/响应面/mesh/平滑曲面/热力面」-> "
+    "action=plot_surface_3d（后端用 scipy 插值 + matplotlib 渲染，绝不走文生图）。\n"
+    "4) 只是在咨询图型、版式、期刊规范 -> action=advise。\n"
+    "caption 用一句不超过 40 字的中文说明画面内容。任何情况下都不得输出绘图代码。"
+)
+
+
+def _keyword_action(message: str, has_csv: bool) -> str:
+    """模型不守规矩时的确定性兜底：出图意图由后端判定，不指望 prompt 一定生效。
+
+    这也是 mock 模式下唯一可用的路径——本地 qwen3:4b 经常把 action 写成自由文本，
+    若只信模型输出，用户就会再次看到「只吐代码不出图」的老毛病。
+    """
+    low = (message or "").lower()
+    # 模块十二的边界：带数值的 3D/曲面请求必须走 scipy+matplotlib，扩散模型画不出可信坐标
+    if has_csv and any(w in low for w in _SURFACE_WORDS):
+        return "plot_surface_3d"
+    if has_csv and any(w in low for w in _PLOT_WORDS):
+        return "plot_data"
+    if any(w in low for w in _IMAGE_WORDS) or any(w in message for w in _IMAGE_WORDS):
+        return "generate_image"
+    if any(w in low for w in _PLOT_WORDS):
+        return "advise"
+    return "advise"
+
+
+async def _with_beat(tr: StepTracker, coro):
+    """纯 CPU 出图 1~2 分钟全程无事件，不补心跳就会被看门狗按「静默」误杀。"""
+    async def _tick():
+        while True:
+            await asyncio.sleep(5)
+            tr.beat()
+
+    t = asyncio.create_task(_tick(), name=f"beat-{tr.jid[:8]}")
+    try:
+        return await coro
+    finally:
+        t.cancel()
+
+
+async def _figure_intent(jid: str, service, message: str, has_csv: bool,
+                         tr: StepTracker) -> dict:
+    """层 2：强制结构化输出 {"action": ..., "prompt": ..., "caption": ...}。
+
+    用 JSON schema 而不是 function calling：本项目适配器只提供
+    chat(messages, schema=...)，没有 tools= 通道（llm/base.py），
+    本地小模型也扛不住 tool_choice=required。提示词允许「两种方案至少实现其一」。
+    任何失败都降级为关键词判定，绝不让这一步把回答打死。
+    """
+    tr.start("intent")
+    budget = _node_budget("intent", 30.0)
+    obj: dict = {}
+    try:
+        res = await asyncio.wait_for(service.chat(
+            "format",
+            [{"role": "system", "content": _INTENT_EXTRACT},
+             {"role": "user", "content": f"用户需求：{(message or '')[:1500]}\n"
+                                         f"附件：{'含 CSV 数据表' if has_csv else '无数值表'}"}],
+            schema=FIGURE_INTENT_SCHEMA, level="instant",
+            num_predict=_settings.max_tokens_summary if _settings else None,
+            timeout=budget), timeout=budget + 15)
+        if isinstance(res, dict) and isinstance(res.get("data"), dict):
+            obj = res["data"]
+    except asyncio.TimeoutError:
+        logger.warning("[JOB %s] 绘图意图判定超过 %.0fs 未返回，改用关键词兜底", jid, budget)
+    except Exception as exc:
+        logger.warning("[JOB %s] 绘图意图判定异常，改用关键词兜底：%s: %s",
+                       jid, type(exc).__name__, exc)
+    action = str(obj.get("action") or "").strip()
+    if action not in ("generate_image", "plot_data", "plot_surface_3d", "advise"):
+        action = _keyword_action(message, has_csv)
+        obj = {**obj, "action": action}
+        if action != "advise":
+            emit(jid, {"type": "notice",
+                       "message": "模型未按约定返回动作 JSON，后端已按关键词判定为需要出图"})
+    if action in ("plot_data", "plot_surface_3d") and not has_csv:
+        emit(jid, {"type": "notice",
+                   "message": ("真实数据的 3D 曲面需要可读取的数值表：请先上传含 X/Y/Z 三列的 CSV"
+                               if action == "plot_surface_3d" else
+                               "真实数据图需要可读取的数值表：请先上传 CSV 再要求「画成折线图」")})
+        action = "advise"
+    prompt = str(obj.get("prompt") or "").strip()
+    if action == "generate_image" and not prompt:
+        # 描述词缺失就用用户原话顶上，宁可画面糙一点，也不能「说生成了却没调引擎」
+        prompt = (message or "").strip()[:800]
+        obj = {**obj, "prompt": prompt}
+    obj["action"] = action
+    tr.finish("intent", {"generate_image": "需要本地生图",
+                         "plot_data": "用真实数据绘图",
+                         "plot_surface_3d": "用真实数据渲染 3D 曲面",
+                         "advise": "仅文字建议"}[action])
+    return obj
+
+
+def _auto_cols(rows: list[dict]) -> tuple[str, str] | None:
+    """给「把这份数据画成折线图」自动选列：优先文本列当 X，第一个全数值列当 Y。"""
+    cols = [c for c in (rows[0].keys() if rows else []) if c]
+    if not cols:
+        return None
+
+    def is_num(c: str) -> bool:
+        vals = [_num(r.get(c)) for r in rows]
+        return any(v is not None for v in vals) and all(v is not None for v in vals)
+
+    num = [c for c in cols if is_num(c)]
+    if not num:
+        return None
+    txt = [c for c in cols if c not in num]
+    if txt:
+        return txt[0], num[0]
+    x = cols[0]
+    y = next((c for c in num if c != x), None)
+    return (x, y) if y else None
+
+
+def _chart_kind_of(message: str) -> str:
+    low = (message or "").lower()
+    if any(w in low for w in ("柱状", "条形", "bar")):
+        return "bar"
+    if any(w in low for w in ("散点", "scatter")):
+        return "scatter"
+    if any(w in low for w in ("饼图", "占比", "pie")):
+        return "pie"
+    return "line"
+
+
+async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
+                        message: str, tr: StepTracker) -> tuple[str, str]:
+    """层 3：真正调引擎。返回 (要追加到正文的 Markdown, 给用户的诚实说明)。
+
+    三轨：有真实数值表 + 要 3D -> scipy 插值渲染曲面（链路 B）；
+    有真实数值表 + 要 2D -> matplotlib 画精确坐标图；
+    没有数据、只要示意画面 -> 本地 sd-cpp 文生图（链路 A）。绝不把示意图冒充真实数据。
+    """
+    action = intent.get("action")
+    if action not in ("generate_image", "plot_data", "plot_surface_3d"):
+        tr.skip("image", "本次不需要产图")
+        return "", ""
+    tr.start("image", {"plot_data": "正在用真实数据绘制坐标图",
+                       "plot_surface_3d": "正在插值平滑并渲染 3D 曲面…"}
+             .get(action, "AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待…"))
+    caption = (str(intent.get("caption") or "").strip()
+               or ("AI 生成的科研示意图" if action == "generate_image" else "真实数据 3D 曲面"))[:40]
+    if action == "plot_surface_3d":
+        csv_file = next((f for f in files if f.get("ext") == "csv"), None)
+        if not csv_file:
+            tr.fail("image", "附件中没有 CSV")
+            return "", ("3D 曲面必须由真实数值插值而来，扩散模型画不出可信坐标轴。"
+                        "请先上传含 X/Y/Z 三列的 CSV 再要求「画成 3D 曲面」。")
+        try:
+            text, cut = await _await_thread(storage.read_head, str(csv_file["path"]),
+                                            8 * 1024 * 1024, node="load", default=60)
+        except asyncio.TimeoutError:
+            tr.fail("image", "CSV 读取超时")
+            return "", "数据表读取超时，已只给文字建议；请把数据另存为较小的 CSV 再试。"
+        try:
+            picked = plot_3d.xyz_from_rows(list(csv.DictReader(io.StringIO(text))))
+            req = plot_3d.Surface3DRequest(
+                x=picked["x"], y=picked["y"], z=picked["z"],
+                title=(str(intent.get("caption") or "").strip() or f"{csv_file['name']} 3D 曲面")[:80],
+                xlabel=picked["columns"]["x"], ylabel=picked["columns"]["y"],
+                zlabel=picked["columns"]["z"])
+            info = await _with_beat(tr, plot_3d.render_surface(uid, req))
+        except (plot_3d.SurfaceError, asyncio.TimeoutError) as exc:
+            reason = str(exc) or "数据不足以插值成曲面"
+            logger.error("[JOB %s] 聊天内 3D 曲面未产出：%s", jid, reason)
+            tr.fail("image", reason[:160])
+            return "", f"3D 曲面未能生成：{reason}。文字建议仍然有效，可调整数据后重试。"
+        url = str(info["image_url"])
+        emit(jid, {"type": "artifact", "kind": "png", "name": url.rsplit("/", 1)[-1],
+                   "url": url})
+        tr.finish("image", f"{info['method_used']} · {info['points_used']} 点")
+        note = (f"已用真实数值渲染 3D 曲面：{picked['note']}；实际插值方法 "
+                f"{info['method_used']}，网格 {info['grid_shape'][0]}×{info['grid_shape'][1]}，"
+                f"耗时 {info['elapsed_seconds']} 秒。"
+                + (f"补充说明：{info['note']}。" if info.get("note") else ""))
+        return f"\n\n![{caption}]({url})\n\n[📥 保存到本地]({url})", note
+    if action == "plot_data":
+        csv_file = next((f for f in files if f.get("ext") == "csv"), None)
+        if not csv_file:
+            tr.fail("image", "附件中没有 CSV")
+            return "", "没有找到可解析的 CSV 数据表，已只给文字建议；请上传 CSV 后重试。"
+        try:
+            text, cut = await _await_thread(storage.read_head, str(csv_file["path"]),
+                                            8 * 1024 * 1024, node="load", default=60)
+        except asyncio.TimeoutError:
+            tr.fail("image", "CSV 读取超时")
+            return "", "数据表读取超时，已只给文字建议；请把待作图的列另存为较小的 CSV 再试。"
+        rows = list(csv.DictReader(io.StringIO(text)))
+        picked = _auto_cols(rows)
+        if not rows or not picked:
+            tr.fail("image", "CSV 无可绘制的数值列")
+            return "", (f"「{csv_file['name']}」里没找到可用的数值列"
+                        + ("（文件过大已截断）" if cut else "") + "，已只给文字建议。")
+        x_col, y_col = picked
+        # 逐行配对再筛，避免「跳过空值」把 X/Y 拉错位画出不存在的趋势
+        pairs = [(r.get(x_col), _num(r.get(y_col))) for r in rows]
+        pairs = [(a, b) for a, b in pairs if b is not None]
+        if len(pairs) < 2:
+            tr.fail("image", "有效数值行不足 2 行")
+            return "", f"「{csv_file['name']}」的「{y_col}」列有效数值不足 2 行，无法绘图。"
+        xs_raw = [a for a, _ in pairs]
+        ys = [float(b) for _, b in pairs]
+        xs_num = [_num(v) for v in xs_raw]
+        png = await run_in_threadpool(
+            _chart_png, _chart_kind_of(message), csv_file["name"], x_col, y_col,
+            xs_raw, xs_num, ys)
+        url = storage.write_artifact(jid, "chart.png", png)
+        emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url})
+        tr.finish("image", f"{len(ys)} 个点 · 真实数据")
+        note = (f"已用真实数值绘制：X={x_col}、Y={y_col}，共 {len(ys)} 个点"
+                f"{'（超大文件只取前 8MB）' if cut else ''}。")
+        return f"\n\n![{caption}]({url})\n\n[📥 保存到本地]({url})", note
+    raw_prompt = str(intent.get("prompt") or "").strip() or (message or "").strip()
+    req = image_gen.ImageRequest(prompt=(raw_prompt or "scientific figure illustration")[:800])
+    try:
+        resp = await _with_beat(tr, image_gen.generate(uid, req))
+    except Exception as exc:
+        logger.error("[JOB %s] sd-cpp 生图异常：%s: %s", jid, type(exc).__name__, exc)
+        tr.fail("image", f"生图异常：{type(exc).__name__}")
+        return "", f"本地生图过程中出现异常（{type(exc).__name__}），文字建议仍已给出。"
+    if not resp.ok or not resp.url:
+        tr.fail("image", resp.message[:120])
+        return "", f"本地生图未完成：{resp.message}"
+    emit(jid, {"type": "artifact", "kind": "png", "name": resp.url.rsplit("/", 1)[-1],
+               "url": resp.url})
+    tr.finish("image", f"耗时 {resp.elapsed_seconds:.0f}s")
+    note = (f"图已由本地 sd-cpp 生成（耗时 {resp.elapsed_seconds:.0f} 秒）。"
+            "这是按描述词画出的**示意图**，不是真实数据的精确图表。")
+    return f"\n\n![{caption}]({resp.url})\n\n[📥 保存到本地]({resp.url})", note
+
+
 async def run_chat(jid: str, p: dict, service) -> None:
     uid = db.get_job(jid)["user_id"]
     module = p.get("module", "agent")
@@ -420,13 +689,36 @@ async def run_chat(jid: str, p: dict, service) -> None:
     if not cid:
         cid = db.create_conversation(module, message.splitlines()[0], uid)
     history = db.history_for_llm(cid) if p.get("conversation_id") else []
-    tr = StepTracker(jid, "chat")
+    is_figure = module == "figure"
+    tr = StepTracker(jid, "figure" if is_figure else "chat")
 
     file_ids = [x for x in (p.get("file_ids") or []) if isinstance(x, str)]
+    files = [f for f in (db.get_file(x) for x in file_ids[:5])
+             if f and f.get("user_id") == uid]
     excerpt, notes, names = await _attach_block(uid, file_ids, message, 1400, tr)
 
     user_text = message + (f"\n\n{excerpt}" if excerpt else "")
-    messages = [{"role": "system", "content": build_system_prompt(module, uid)}]
+    system = build_system_prompt(module, uid)
+    intent: dict = {}
+    if is_figure:
+        # 层 2：先拿到动作对象，再由后端决定要不要调本地引擎
+        intent = await _figure_intent(jid, service, message,
+                                      any(f.get("ext") == "csv" for f in files), tr)
+        if intent["action"] == "generate_image":
+            system += ("\n\n后端本轮已判定为「需要示意图」，将由系统调用本地 sd-cpp 出图。"
+                       "你的正文只写：这张图要表达什么、建议的图型与版式、以及它是示意图而非"
+                       "真实数据图这一事实；不得输出任何绘图代码。")
+        elif intent["action"] == "plot_data":
+            system += ("\n\n后端本轮已判定为「用真实数据绘图」，将由系统读取 CSV 用真实数值画坐标图。"
+                       "你的正文只写：坐标轴与图型建议、读图要点；不得输出任何绘图代码。")
+        elif intent["action"] == "plot_surface_3d":
+            system += ("\n\n后端本轮已判定为「用真实数据渲染 3D 曲面」，将由系统用 scipy 插值、"
+                       "matplotlib 渲染出平滑曲面 PNG。你的正文只写：该曲面的坐标轴含义、"
+                       "插值方法选择（cubic/linear/nearest）与读图要点、边界外是外推这一限制；"
+                       "不得输出任何 Python/matplotlib 代码，也不要让用户自己去画。")
+        else:
+            system += "\n\n本轮判定为「仅需文字建议」，不要声称已经生成图片，也不得输出绘图代码。"
+    messages = [{"role": "system", "content": system}]
     messages += history
     messages.append({"role": "user", "content": user_text})
     shown = message + (f"\n\n📎 已按问题检索附件片段：{'、'.join(names)}" if names else "")
@@ -442,7 +734,16 @@ async def run_chat(jid: str, p: dict, service) -> None:
         collect_reasoning=bool(prefs.get("show_process", True)), tr=tr,
         deadline=_node_budget("reason", 300.0))
     tr.finish("reason", f"{len(content)} 字")
-    if content and not db.cancel_requested(jid):
+    if is_figure and content and not db.cancel_requested(jid):
+        # 层 3：正文先流式给用户看，随后由后端亲自出图（纯 CPU 慢，放在最后不阻塞阅读）
+        block, note = await _figure_image(jid, uid, intent, files, message, tr)
+        if block:
+            content += block
+            emit(jid, {"type": "content", "delta": block})
+        if note:
+            emit(jid, {"type": "notice", "message": note})
+            content += f"\n\n{note}"
+    elif content and not db.cancel_requested(jid):
         extra = await diagrams.audit(service, module=module, question=message, answer=content)
         if extra:
             tr.start("audit", "已补充示意图")
@@ -594,6 +895,256 @@ def _num(v: str) -> float | None:
         return None
 
 
+def _chart_png(kind: str, title: str, x_col: str, y_col: str,
+               xs_raw: list[str], xs_num: list[float | None], ys: list[float]) -> bytes:
+    """唯一的真实数据绘图实现：/api/jobs(chart) 与科研绘图的 plot_data 共用同一套坐标逻辑。"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
+    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
+    if kind == "pie":
+        ax.pie(ys, labels=xs_raw, autopct="%1.1f%%",
+               colors=palette[:len(ys)], wedgeprops={"linewidth": 1, "edgecolor": "white"})
+        ax.set_title(title)
+    else:
+        xs = xs_num if all(v is not None for v in xs_num) else list(range(len(ys)))
+        if kind == "line":
+            ax.plot(xs, ys, marker="o", ms=4, lw=1.6, color=palette[0])
+        elif kind == "bar":
+            ax.bar([str(v) for v in xs_raw], ys, color=palette[1], width=0.62)
+        else:
+            ax.scatter(xs, ys, s=28, color=palette[2], alpha=0.85)
+        ax.set_xlabel(x_col)
+        ax.set_ylabel(y_col)
+        ax.set_title(title)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(alpha=0.3, lw=0.6)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+async def run_image(jid: str, p: dict, service) -> None:
+    """问题 A 层 3：文生图走任务队列，返回 task_id 对接折叠进度面板。
+
+    出图实现仍然只有 image_gen.generate() 这一份——排队、Host/Origin 伪造头、
+    落盘、记历史都在里面，这里只负责把它挂到 jobs 的生命周期上。
+    """
+    uid = db.get_job(jid)["user_id"]
+    prompt = str(p.get("prompt") or "").strip()
+    if len(prompt) < 2:
+        raise ValueError("请先填写画面描述（至少 2 个字）")
+    tr = StepTracker(jid, "image")
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    tr.start("image", "AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待…")
+    # 尺寸与步长一律取 IMAGE_WIDTH/HEIGHT/STEPS，不接受前端覆写，避免越界参数把队列堵死
+    req = image_gen.ImageRequest(prompt=prompt[:800],
+                                 negative_prompt=str(p.get("negative_prompt") or "")[:400])
+    resp = await _with_beat(tr, image_gen.generate(uid, req))
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    if not resp.ok or not resp.url:
+        tr.fail("image", resp.message[:120])
+        raise ValueError(resp.message)
+    emit(jid, {"type": "artifact", "kind": "png", "name": resp.url.rsplit("/", 1)[-1],
+               "url": resp.url})
+    tr.finish("image", "耗时 " + format(resp.elapsed_seconds, ".0f") + "s")
+    tr.close(terminal=True)
+    emit(jid, {"type": "done", "model": "sd-cpp", "status": "ok", "url": resp.url,
+               "elapsed_seconds": resp.elapsed_seconds})
+
+
+def _surface_rows(text: str) -> list[dict]:
+    """把粘贴的表格文本切成 [{列名: 值}]：自动嗅探分隔符，首行非全数值就当表头。
+
+    只认 CSV/TSV 这类二维文本，Excel 二进制不在这里处理（那是文件解析层的事）。
+    """
+    lines = [ln for ln in (text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
+    if not lines:
+        raise plot_3d.SurfaceError("没有可解析的数据行")
+    head = lines[0]
+    delim = ","
+    for cand in ("\t", ";", "|"):
+        if head.count(cand) > head.count(delim):
+            delim = cand
+    if delim == "," and head.count("\t") >= 2:      # 制表符分隔最常见，优先于逗号
+        delim = "\t"
+
+    def split(line: str) -> list[str]:
+        try:
+            return [c.strip() for c in next(csv.reader([line], delimiter=delim), [])]
+        except Exception:
+            return [c.strip() for c in line.split(delim)]
+
+    cells = split(head)
+
+    def is_num(s: str) -> bool:
+        try:
+            float(s)
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    if len(cells) >= 3 and all(is_num(c) for c in cells):
+        header = [f"列{i + 1}" for i in range(len(cells))]
+        body = lines
+    else:
+        header = cells
+        body = lines[1:]
+    if len(header) < 3:
+        raise plot_3d.SurfaceError(f"数据只有 {len(header)} 列（{', '.join(header) or '空'}），"
+                                   f"3D 曲面至少需要 X/Y/Z 三列")
+    rows = []
+    for line in body:
+        vals = split(line)
+        if not vals:
+            continue
+        vals = (vals + [""] * len(header))[:len(header)]
+        rows.append(dict(zip(header, vals)))
+    if not rows:
+        raise plot_3d.SurfaceError("只有表头没有数据行，请在表头下面粘贴数值")
+    return rows
+
+
+def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
+    """把三种入参形态（file_id / text / x,y,z 数组）统一成 Surface3DRequest。
+
+    渲染层只认一个数据结构，接口、聊天、技能页才能共用同一套护栏与同一张图。
+    """
+    method = str(p.get("method") or "cubic").strip().lower()
+    if method not in ("cubic", "linear", "nearest"):
+        method = "cubic"
+    try:
+        grid = int(p.get("grid_resolution") or plot_3d.DEFAULT_GRID)
+    except (TypeError, ValueError):
+        grid = plot_3d.DEFAULT_GRID
+    try:
+        elev = float(p.get("view_elev", 28.0))
+        azim = float(p.get("view_azim", -60.0))
+    except (TypeError, ValueError):
+        elev, azim = 28.0, -60.0
+    common = dict(method=method, grid_resolution=grid,
+                  title=str(p.get("title") or "")[:80],
+                  xlabel=str(p.get("xlabel") or "X")[:40],
+                  ylabel=str(p.get("ylabel") or "Y")[:40],
+                  zlabel=str(p.get("zlabel") or "Z")[:40],
+                  cmap=str(p.get("cmap") or "viridis")[:40],
+                  view_elev=max(-90.0, min(90.0, elev)),
+                  view_azim=max(-360.0, min(360.0, azim)))
+
+    def lists_from_rows(rows: list[dict], note_prefix: str) -> tuple[list, str]:
+        picked = plot_3d.xyz_from_rows(rows, str(p.get("x_col") or ""),
+                                       str(p.get("y_col") or ""),
+                                       str(p.get("z_col") or ""))
+        return picked, f"{note_prefix}，{picked['note']}"
+
+    if p.get("file_id"):
+        f = db.get_file(str(p["file_id"]))
+        if not f:
+            raise plot_3d.SurfaceError("未找到数据文件，请重新上传 CSV")
+        if f["ext"] != "csv":
+            raise plot_3d.SurfaceError("3D 曲面任务目前只支持 CSV 文件；其它格式请先另存为 CSV")
+        text, cut = storage.read_head(str(f["path"]), 8 * 1024 * 1024)
+        rows = list(csv.DictReader(io.StringIO(text)))
+        picked, note = lists_from_rows(rows, f"数据源：{f['name']}"
+                                       + ("（超过 8MB 已截断）" if cut else ""))
+        return plot_3d.Surface3DRequest(x=picked["x"], y=picked["y"], z=picked["z"],
+                                        **common), f"{note} · {picked['rows']} 行"
+
+    if p.get("text"):
+        rows = _surface_rows(str(p["text"]))
+        picked, note = lists_from_rows(rows, "数据源：粘贴的表格")
+        return plot_3d.Surface3DRequest(x=picked["x"], y=picked["y"], z=picked["z"],
+                                        **common), f"{note} · {picked['rows']} 行"
+
+    pts = p.get("points")
+    if isinstance(pts, list) and pts:
+        xs: list[float] = []
+        ys: list[float] = []
+        zs: list[float] = []
+        for i, row in enumerate(pts[:plot_3d.MAX_POINTS + 1], 1):
+            if isinstance(row, dict):
+                vals = [row.get("x"), row.get("y"), row.get("z")]
+            elif isinstance(row, (list, tuple)):
+                vals = list(row[:3]) + [None] * max(0, 3 - len(row))
+            else:
+                vals = [None, None, None]
+            num = [_num(v) for v in vals]
+            if any(v is None for v in num):
+                raise plot_3d.SurfaceError(f"第 {i} 个点不是三个数值：{vals}")
+            xs.append(float(num[0]))
+            ys.append(float(num[1]))
+            zs.append(float(num[2]))
+        return plot_3d.Surface3DRequest(x=xs, y=ys, z=zs, **common), \
+            f"数据源：{len(xs)} 个 (x,y,z) 点"
+
+    raw = {"x": p.get("x"), "y": p.get("y"), "z": p.get("z")}
+    if all(isinstance(v, list) and v for v in raw.values()):
+        out = {}
+        for axis, arr in raw.items():
+            nums = [_num(v) for v in arr]
+            if any(v is None for v in nums):
+                raise plot_3d.SurfaceError(f"{axis.upper()} 数组里含非数值元素")
+            out[axis] = [float(v) for v in nums]
+        return plot_3d.Surface3DRequest(x=out["x"], y=out["y"], z=out["z"], **common), \
+            f"数据源：前端传入的 {len(out['z'])} 个点"
+
+    raise plot_3d.SurfaceError("没有收到数据：请上传 CSV、粘贴表格文本，或直接提供 x/y/z 三列数值")
+
+
+async def run_surface3d(jid: str, p: dict, service) -> None:
+    """模块十二链路 B 的任务化入口：离散点 -> scipy 插值 -> matplotlib 3D 曲面。
+
+    为什么秒级任务也要走 jobs：折叠面板、取消、断线恢复、看门狗全部自动生效，
+    而且渲染排队可能远超 90 秒（并发闸门只有 2），同步 await 会把前端连接占死。
+    任何异常都必须落 error/timeout 终态，绝不允许永远 running。
+    """
+    uid = db.get_job(jid)["user_id"]
+    tr = StepTracker(jid, "surface3d")
+    tr.start("load")
+    try:
+        req, src_note = _surface_request(p)
+    except plot_3d.SurfaceError as exc:
+        tr.fail("load", str(exc)[:160])
+        raise ValueError(str(exc))
+    tr.finish("load", src_note)
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    tr.start("render3d", "正在插值平滑并渲染 3D 曲面…")
+    try:
+        info = await _with_beat(tr, plot_3d.render_surface(uid, req))
+    except plot_3d.SurfaceError as exc:
+        logger.error("[JOB %s] 3D 曲面渲染失败：%s", jid, exc)
+        tr.fail("render3d", str(exc)[:160])
+        raise ValueError(str(exc))
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    url = str(info["image_url"])
+    emit(jid, {"type": "artifact", "kind": "png", "name": url.rsplit("/", 1)[-1], "url": url})
+    filled = int(info.get("extrapolated_cells") or 0)
+    tr.finish("render3d", f"{info['method_used']} · {info['grid_shape'][0]}² 网格 · "
+                          f"{info['points_used']} 点"
+                          + (f" · 边界外 {filled} 格为外推填充，不可作科学解读" if filled else ""))
+    tr.start("save")
+    tr.finish("save", "已写入历史记录")
+    tr.close(terminal=True)
+    emit(jid, {"type": "done", "model": "scipy+matplotlib", "status": "ok", "url": url,
+               "method_used": info["method_used"], "grid_shape": list(info["grid_shape"]),
+               "points_used": info["points_used"], "extrapolated_cells": filled,
+               "note": info.get("note", ""),
+               "elapsed_seconds": info["elapsed_seconds"]})
+
+
 async def run_chart(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "chart")
     tr.start("load")
@@ -625,40 +1176,9 @@ async def run_chart(jid: str, p: dict, service) -> None:
     xs_raw = [r[x_col] for r in rows]
     xs_num = [_num(v) for v in xs_raw]
     tr.start("plot")
-
-    def _draw() -> bytes:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
-        plt.rcParams["axes.unicode_minus"] = False
-        palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
-        fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
-        title = p.get("title") or f["name"]
-        if kind == "pie":
-            ax.pie(ys, labels=xs_raw, autopct="%1.1f%%",
-                   colors=palette[:len(ys)], wedgeprops={"linewidth": 1, "edgecolor": "white"})
-            ax.set_title(title)
-        else:
-            xs = xs_num if all(v is not None for v in xs_num) else list(range(len(rows)))
-            if kind == "line":
-                ax.plot(xs, ys, marker="o", ms=4, lw=1.6, color=palette[0])
-            elif kind == "bar":
-                ax.bar([str(v) for v in xs_raw], ys, color=palette[1], width=0.62)
-            else:
-                ax.scatter(xs, ys, s=28, color=palette[2], alpha=0.85)
-            ax.set_xlabel(x_col)
-            ax.set_ylabel(y_col)
-            ax.set_title(title)
-            ax.spines[["top", "right"]].set_visible(False)
-            ax.grid(alpha=0.3, lw=0.6)
-        fig.tight_layout()
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png")
-        plt.close(fig)
-        return buf.getvalue()
-
-    png = await run_in_threadpool(_draw)
+    png = await run_in_threadpool(
+        _chart_png, kind, p.get("title") or f["name"], x_col, y_col, xs_raw, xs_num,
+        [float(v) for v in ys])
     tr.finish("plot", f"{len(rows)} 个点")
     tr.start("export")
     url = storage.write_artifact(jid, "chart.png", png)
@@ -765,6 +1285,8 @@ RUNNERS = {
     "food": lambda j, p, s: run_doc(j, p, s, "food"),
     "inspiration": lambda j, p, s: run_doc(j, p, s, "inspiration"),
     "chart": run_chart,
+    "image": run_image,
+    "surface3d": run_surface3d,
     "research": run_research_job,
 }
 
@@ -783,9 +1305,21 @@ def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
         _job_timeout = float(job_timeout_seconds)
 
 
-def budget_for(kind: str) -> float:
+def budget_kind(kind: str, payload: dict | None) -> str:
+    """科研绘图复用 kind=chat，但要多等一次意图判定 + 一张纯 CPU 慢图，预算必须换档。
+
+    不换的话：sd-cpp 正常排队 3 分钟，看门狗会按 chat 的 435s 把它判成僵尸回收，
+    前端也会先弹「任务超时」——这正是上一轮死锁修复要避免的误杀。
+    """
+    if kind == "chat" and isinstance(payload, dict) and payload.get("module") == "figure":
+        return "figure"
+    return kind
+
+
+def budget_for(kind: str, payload: dict | None = None) -> float:
     """该 kind 的墙上时间预算，前端熔断与看门狗共用同一个数，避免「后端还在跑前端先判死」。"""
-    return _settings.job_budget(kind) if _settings else float(_job_timeout)
+    key = budget_kind(kind, payload)
+    return _settings.job_budget(key) if _settings else float(_job_timeout)
 
 
 def _finish(jid: str, status: str) -> str:
@@ -877,7 +1411,7 @@ def start_job(kind: str, payload: dict, uid: str, service) -> str:
     _tasks.add(task)
     _job_tasks[jid] = task
     task.add_done_callback(_tasks.discard)
-    logger.info("任务启动 jid=%s kind=%s 预算=%.0fs", jid, kind, budget_for(kind))
+    logger.info("任务启动 jid=%s kind=%s 预算=%.0fs", jid, kind, budget_for(kind, payload))
     return jid
 
 
@@ -897,7 +1431,7 @@ def reap_stale_jobs() -> int:
     idle_lim = float(_settings.job_idle_seconds)
     reaped = 0
     for job in db.list_jobs("running", None, 500):
-        budget = budget_for(job["kind"])
+        budget = budget_for(job["kind"], job.get("payload"))
         age = now - (job.get("created_at") or now)
         quiet = now - (job.get("updated_at") or job.get("created_at") or now)
         if age < budget and quiet < idle_lim:
@@ -941,6 +1475,8 @@ async def create_job(req: JobRequest, request: Request):
             not isinstance(ids, list) or len(ids) > 5
             or any(not isinstance(x, str) for x in ids)):
         raise HTTPException(422, "file_ids 最多 5 个字符串")
+    if req.kind == "image" and len(str(p.get("prompt") or "").strip()) < 2:
+        raise HTTPException(422, "prompt 至少 2 个字")
     if req.kind == "chat":
         if p.get("module") not in {"agent", "figure", "polish", "translate"}:
             raise HTTPException(422, "module 非法")
@@ -954,7 +1490,10 @@ async def create_job(req: JobRequest, request: Request):
             raise HTTPException(422, "level 非法")
     if p.get("model_override") not in OVERRIDES:
         raise HTTPException(422, "model_override 须为 fast/big 或省略")
-    return {"id": start_job(req.kind, p, u["id"], request.app.state.llm)}
+    jid = start_job(req.kind, p, u["id"], request.app.state.llm)
+    # 把后端真正采用的墙上预算回给前端：科研绘图多出一次意图判定 + 一张纯 CPU 慢图，
+    # 前端若还按通用 chat 的秒数熔断，就会出现「后端在正常出图、前端先判死」。
+    return {"id": jid, "budget_seconds": round(budget_for(req.kind, p))}
 
 
 @router.get("/api/jobs")
@@ -1015,6 +1554,7 @@ def job_status(jid: str, request: Request):
         "id": job["id"], "kind": job["kind"], "status": job["status"],
         "steps": list(steps.values()), "progress": progress, "artifacts": artifacts,
         "error": error, "elapsed_seconds": round(max(0.0, ended - job["created_at"]), 1),
+        "budget_seconds": round(budget_for(job["kind"], job.get("payload"))),
         "content_chars": content_chars,
     }
 

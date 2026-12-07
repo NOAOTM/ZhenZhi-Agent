@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, diagrams, image_gen, plot_3d, storage
+from . import dataflow, db, diagrams, image_gen, plot_3d, storage
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -23,7 +23,7 @@ logger = logging.getLogger("keyan.jobs")
 router = APIRouter()
 
 KINDS = {"chat", "lit-guide", "chart", "image", "surface3d", "knowledge-front", "food",
-         "inspiration", "research"}
+         "inspiration", "research", "dataflow"}
 LEVELS = {"instant", "light", "standard", "deep", "research", "ultra"}
 OVERRIDES = {None, "fast", "big"}
 
@@ -107,6 +107,11 @@ STEP_PLANS = {
                   ("save", "保存图片")],
     "research": [("search", "联网检索"), ("retrieve", "文献要点"), ("reason", "深度分析"),
                  ("diagram", "论证逻辑图"), ("export", "导出 PDF")],
+    # DataFlow 五阶段：步骤 id 必须与 dataflow.PHASE_IDS 逐字相同，
+    # 老的 step/progress 事件和新的 step.start/step.end 才会落在同一个骨架上。
+    "dataflow": [("intake", "文件准入检查"), ("parse", "解析为统一中间表示"),
+                 ("recommend", "图表类型推荐"), ("build", "构建图表规格"),
+                 ("verify", "五项校验与导出")],
 }
 
 # RESEARCH_MODE=deep 时在五节点前后各挂一步。fast 档继续用上面那张表，
@@ -139,7 +144,8 @@ def _fence_obj(content: str, key: str):
 
 class JobRequest(BaseModel):
     kind: str = Field(
-        pattern="^(chat|lit-guide|chart|image|surface3d|knowledge-front|food|inspiration|research)$")
+        pattern="^(chat|lit-guide|chart|image|surface3d|knowledge-front|food|inspiration|research"
+                "|dataflow)$")
     payload: dict = Field(default_factory=dict)
 
 
@@ -169,6 +175,8 @@ class StepTracker:
              "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0,
              "search": 8.0, "diagram": 16.0, "intent": 6.0, "image": 40.0,
              "render3d": 3.0, "save": 1.0,
+             # DataFlow 五阶段：解析是唯一可能慢的一步（大表 + 公式二次读），其余都是纯 CPU 秒级
+             "intake": 0.6, "parse": 6.0, "recommend": 0.4, "build": 1.2, "verify": 4.0,
              # deep 科研链路多出的两步：拆题用小模型，自查 + 定向补写共享 reflect 预算
              "plan": 6.0, "reflect": 12.0}
 
@@ -1002,13 +1010,37 @@ def _num(v: str) -> float | None:
         return None
 
 
+_FONT_STACK: list[str] | None = None
+
+
+def _png_font_stack() -> list[str]:
+    """只写 matplotlib 真能解析到的字体名。
+
+    原先直接把 ["Noto Sans CJK SC", "DejaVu Sans"] 塞进 rcParams：本机没有 Noto，
+    每画一张图就刷几十行 findfont 警告，日志里根本看不清发生了什么。探测结果交给
+    pdf_report.cjk_font()——容器里是 Noto，Windows 上是微软雅黑。
+    """
+    global _FONT_STACK
+    if _FONT_STACK is not None:
+        return _FONT_STACK
+    from matplotlib.font_manager import fontManager
+
+    from .pdf_report import cjk_font
+    probed, _ = cjk_font()
+    have = {f.name for f in fontManager.ttflist}
+    wanted = [n for n in ([probed] if probed else [])
+              + ["Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", "SimHei"] if n in have]
+    _FONT_STACK = list(dict.fromkeys(wanted)) + ["DejaVu Sans"]
+    return _FONT_STACK
+
+
 def _chart_png(kind: str, title: str, x_col: str, y_col: str,
                xs_raw: list[str], xs_num: list[float | None], ys: list[float]) -> bytes:
     """唯一的真实数据绘图实现：/api/jobs(chart) 与科研绘图的 plot_data 共用同一套坐标逻辑。"""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
+    plt.rcParams["font.family"] = _png_font_stack()
     plt.rcParams["axes.unicode_minus"] = False
     palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
     fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
@@ -1017,13 +1049,18 @@ def _chart_png(kind: str, title: str, x_col: str, y_col: str,
                colors=palette[:len(ys)], wedgeprops={"linewidth": 1, "edgecolor": "white"})
         ax.set_title(title)
     else:
-        xs = xs_num if all(v is not None for v in xs_num) else list(range(len(ys)))
+        numeric_x = all(v is not None for v in xs_num)
+        xs = xs_num if numeric_x else list(range(len(ys)))
         if kind == "line":
             ax.plot(xs, ys, marker="o", ms=4, lw=1.6, color=palette[0])
         elif kind == "bar":
             ax.bar([str(v) for v in xs_raw], ys, color=palette[1], width=0.62)
         else:
             ax.scatter(xs, ys, s=28, color=palette[2], alpha=0.85)
+        if not numeric_x and kind != "bar":
+            # 横轴是文本/日期时，位置只能用序号；不把真实标签贴回去，读者看到的就是一串 0.0/0.5/1.0
+            ax.set_xticks(list(range(len(ys))))
+            ax.set_xticklabels([str(v) for v in xs_raw], rotation=30, ha="right", fontsize=8)
         ax.set_xlabel(x_col)
         ax.set_ylabel(y_col)
         ax.set_title(title)
@@ -1414,6 +1451,8 @@ RUNNERS = {
     "image": run_image,
     "surface3d": run_surface3d,
     "research": run_research_job,
+    # DataFlow 编排的实现在 dataflow.py：那里是协议与 IR 的归属地，这里只负责挂进生命周期
+    "dataflow": dataflow.run_dataflow,
 }
 
 _tasks: set[asyncio.Task] = set()
@@ -1429,6 +1468,8 @@ def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
     _settings = settings
     if job_timeout_seconds > 0:
         _job_timeout = float(job_timeout_seconds)
+    # DataFlow 的扫描政策/行数是进程级事实，随主配置一起下发，避免两处读数打架
+    dataflow.configure(settings)
 
 
 def budget_kind(kind: str, payload: dict | None) -> str:
@@ -1619,6 +1660,12 @@ async def create_job(req: JobRequest, request: Request):
             raise HTTPException(422, "query 至少 4 个字")
         if p.get("level", "deep") not in LEVELS:
             raise HTTPException(422, "level 非法")
+    if req.kind == "dataflow":
+        if not str(p.get("file_id") or "").strip():
+            raise HTTPException(422, "dataflow 需要 file_id，请先上传数据文件")
+        ct = str(p.get("chart_type") or "").strip()
+        if ct and ct not in dataflow.SUPPORTED_CHARTS:
+            raise HTTPException(422, f"chart_type 仅支持 {'/'.join(dataflow.SUPPORTED_CHARTS)}")
     if p.get("model_override") not in OVERRIDES:
         raise HTTPException(422, "model_override 须为 fast/big 或省略")
     jid = start_job(req.kind, p, u["id"], request.app.state.llm)
@@ -1655,7 +1702,8 @@ def job_status(jid: str, request: Request):
     artifacts: list[dict] = []
     error: str | None = None
     content_chars = 0
-    for ev in db.job_events_from(jid, 1):
+    events = db.job_events_from(jid, 1)
+    for ev in events:
         t = ev.get("type")
         if t == "step":
             steps[ev["stepId"]] = {
@@ -1671,7 +1719,10 @@ def job_status(jid: str, request: Request):
         elif t == "content":
             content_chars += len(ev.get("delta") or "")
         elif t == "error":
-            error = ev.get("message")
+            # recoverable 的 error 是思考协议里的「这一步没成，还能继续」，不是任务失败
+            if not ev.get("recoverable"):
+                error = ev.get("message")
+    thinking = dataflow.fold_thinking(events)
     terminal = job["status"] != "running"
     ended = job["updated_at"] if terminal else time.time()
     if not progress:
@@ -1687,6 +1738,7 @@ def job_status(jid: str, request: Request):
         "error": error, "elapsed_seconds": round(max(0.0, ended - job["created_at"]), 1),
         "budget_seconds": round(budget_for(job["kind"], job.get("payload"))),
         "content_chars": content_chars,
+        **({"thinking": thinking} if dataflow.has_thinking(thinking) else {}),
     }
 
 

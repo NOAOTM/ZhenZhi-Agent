@@ -2,6 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { API_BASE, ApiError, FALLBACK_BREAK_MS, JobArtifact, JobKind, JobProgress, JobStatus, JobStep, fetchJobStatus, fetchJobs, jobBreakMs, rememberJobBudget, startJob, cancelJob, UNAUTHORIZED_EVENT } from '@/lib/api';
+import { ThinkGraph, applyThinkingEvent, thinkingFromSnapshot } from '@/lib/thinking';
 import { useApp } from './Shell';
 
 export interface JobRuntime {
@@ -19,6 +20,8 @@ export interface JobRuntime {
   artifacts: JobArtifact[];
   /** SSE step 事件按 stepId 覆盖合并，保留首次出现顺序 */
   steps: JobStep[];
+  /** DataFlow 思考协议折叠出的推理图；老 kind 恒为 null，画布继续走 steps 线性布局 */
+  thinking: ThinkGraph | null;
   progress: JobProgress | null;
   startedAt: number;
   endedAt: number | null;
@@ -38,6 +41,23 @@ const Ctx = createContext<JobsCtx>({ jobs: {}, start: async () => '', adopt: () 
 export const useJobs = () => useContext(Ctx);
 
 const TERMINAL: JobStatus[] = ['done', 'error', 'timeout', 'cancelled'];
+
+/**
+ * 这条事件是否该收口 SSE。error 只有在「不是可恢复错误」时才算终态：
+ * 思考协议里的 error{recoverable:true} 意思是「这一步没成、图还能继续长」，
+ * 停流会让后面的 chart.spec / final 永远收不到，画布就冻在半路。
+ */
+function stopsStream(ev: any): boolean {
+  if (!TERMINAL.includes(ev?.type as JobStatus)) return false;
+  return !(ev.type === 'error' && ev.recoverable === true && !ev.terminal_status);
+}
+
+/** 思考协议事件：全部并进 thinking 图，与 steps 双轨共存，老 kind 一条都不会命中。 */
+const THINKING_EVENTS = new Set([
+  'step.start', 'thinking.delta', 'tool.call', 'tool.result', 'phase.awaiting_tool',
+  'graph.node', 'graph.edge', 'ir.ready', 'chart.candidates', 'chart.spec',
+  'verify.result', 'final',
+]);
 /** SSE 断线重连退避：1s → 2s → 3s → 封顶 5s（固定 1.5s 重连是「疯狂轮询」的一半成因） */
 const BACKOFF_MS = [1000, 2000, 3000, 5000];
 
@@ -57,6 +77,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
 
   const apply = useCallback((id: string, ev: any) => {
     if (typeof ev.seq === 'number') seqRef.current[id] = ev.seq;
+    if (THINKING_EVENTS.has(ev?.type)) {
+      patch(id, j => ({ ...j, thinking: applyThinkingEvent(j.thinking, ev) }));
+    }
     switch (ev.type) {
       case 'meta':
         patch(id, j => ({ ...j, conversationId: ev.conversation_id }));
@@ -71,7 +94,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         patch(id, j => ({ ...j, notices: [...j.notices.slice(-2), ev.message] }));
         break;
       case 'artifact':
-        patch(id, j => ({ ...j, artifacts: [...j.artifacts, { kind: ev.kind, name: ev.name, url: ev.url }] }));
+        // 刷新后 SSE 会从 seq=1 重放，同一个产物会再来一次事件，按 url 去重才不会成双
+        patch(id, j => (j.artifacts.some(a => a.url === ev.url) ? j
+          : { ...j, artifacts: [...j.artifacts, { kind: ev.kind, name: ev.name, url: ev.url }] }));
         break;
       case 'step':
         patch(id, j => {
@@ -122,6 +147,14 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         bumpConv();
         break;
       case 'error':
+        // 可恢复错误只记一条提示：判任务失败会让后面的产物永远显示不出来
+        if (ev.recoverable === true && !ev.terminal_status) {
+          patch(id, j => ({
+            ...j,
+            notices: [...j.notices.slice(-2), ev.message || '该步骤未完成，后续步骤继续'],
+          }));
+          break;
+        }
         // 后端把超时也作为 error 事件下发，terminal_status 决定卡片是「失败」还是「超时」
         patch(id, j => (j.status === 'cancelled' ? j : {
           ...j,
@@ -214,7 +247,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         id, kind, payload, status: 'running', content: '', reasoning: '', model: '',
         llmStatus: '', conversationId: (payload.conversation_id as string) || null,
         error: null, notices: [], artifacts: [],
-        steps: [], progress: null, startedAt: Date.now(), endedAt: null,
+        steps: [], thinking: null, progress: null, startedAt: Date.now(), endedAt: null,
       },
     }));
     const startedAt = Date.now();
@@ -223,7 +256,20 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     void safeStatus(id).then(st => {
       if (!st) return;
       if (TERMINAL.includes(st.status)) {
-        patch(id, j => ({ ...j, status: st.status, endedAt: Date.now(), error: j.error || st.error || null }));
+        // 终态任务也得把折叠好的思考图捞回来：否则刷新后悬浮窗退回线性视图，
+        // 而 startedAt 停在「点刷新那一刻」，卡片会显示「用时 0.1 秒」。
+        const ended = Date.now();
+        const secs = typeof st.elapsed_seconds === 'number' ? st.elapsed_seconds : null;
+        patch(id, j => ({
+          ...j,
+          status: st.status, endedAt: ended,
+          startedAt: secs != null ? ended - secs * 1000 : j.startedAt,
+          steps: j.steps.length ? j.steps : (st.steps || []).map(s => ({ ...s, startedAt: null })),
+          progress: st.progress || j.progress,
+          artifacts: j.artifacts.length ? j.artifacts : (st.artifacts || []),
+          thinking: j.thinking || thinkingFromSnapshot(st.thinking) || null,
+          error: j.error || st.error || null,
+        }));
         stop(id);
         return;
       }
@@ -233,6 +279,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
       patch(id, j => ({
         ...j,
         steps: j.steps.length ? j.steps : (st.steps || []).map(s => ({ ...s, startedAt: null })),
+        // 刷新页面时 SSE 是从 from_seq=1 重放的，但快照先到；先用后端折好的图占位，
+        // 后面的重放是幂等 upsert，不会出现两份节点。
+        thinking: j.thinking || thinkingFromSnapshot(st.thinking),
         progress: st.progress || j.progress,
         error: j.error || st.error || null,
         startedAt: real,
@@ -270,7 +319,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
             try {
               const ev = JSON.parse(chunk.slice(5).trim());
               apply(id, ev);
-              if (TERMINAL.includes(ev.type)) terminal = true;
+              if (stopsStream(ev)) terminal = true;
             } catch { /* 半截 JSON：下一拍补齐即可，不值得打断流 */ }
           }
         }

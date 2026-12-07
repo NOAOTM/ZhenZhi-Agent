@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import db, image_gen, pdf_report, plot_3d, storage, web_search
+from . import dataflow, db, image_gen, pdf_report, plot_3d, storage, web_search
 from .config import load_settings
 from .llm import make_service
 from . import jobs
@@ -190,13 +190,14 @@ async def health():
                                              ("chat", "figure", "image", "surface3d",
                                               "research", "lit-guide",
                                               "knowledge-front", "food", "inspiration",
-                                              "chart")}},
+                                              "chart", "dataflow")}},
                    "image": image_gen.status(),
                    "excel": storage.excel_settings(),
                    "research": {"mode": settings.research_mode,
                                 "subquestions": settings.research_max_subquestions,
                                 "reflect_rounds": settings.research_reflect_rounds},
-                   "surface3d": plot_3d.status()},
+                   "surface3d": plot_3d.status(),
+                   "dataflow": dataflow.status()},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)
 

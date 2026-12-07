@@ -142,6 +142,18 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   渲染时透明回落 matplotlib 并在图片说明里写明「本次已改用 matplotlib」。`/health` 的
   `config.surface3d.engine_effective` 是唯一的生效口径。选型证据与无头渲染审计报告在
   `tools/pyvista-headless/`，接入说明与实测/推断分档见 `docs/PYVISTA_HEADLESS.md`。
+- **数据编排 DataFlow**（模块十三）：侧栏「数据图表」新增「自动编排」档——上传任意表格文件
+  （CSV/TSV/JSON/Markdown/XLSX/XLS，或带文本层的 PDF），后端按五阶段跑一条**确定性、不调大模型**的链路：
+  准入（白名单 + Magic Bytes + NUL 截断符 + 扫描状态）→ 解析为统一 IR（保存单元格**原文**，缺失与零值分开计数，
+  合并单元格/多级表头/公式口径显式记进 `IR.quality`）→ 图型推荐（候选带置信度、排除带理由）→ 构建 spec
+  （聚合只在原文精度上用 Decimal 算、默认不截断坐标轴、缺失编码为 null）→ 五项校验（单位/精度/轴范围/缺失与零/可复现，
+  不过则机械修复后复核，最多两轮）。产物是 `chart.png` + `chart.json`（内含 `spec`、标准 ECharts `echarts_option`、IR 质量结论、
+  `pipeline_version`/`ir_version`/`dataset_id`/`checksum` 可复现指纹）。
+  同一批事件（`step.start` / `thinking.delta` / `tool.call` / `phase.awaiting_tool` / `tool.result` / `ir.ready` /
+  `chart.spec` / `verify.result` / `final`）被前端折叠成**思考逻辑图**悬浮窗：阶段主干 + 候选/校验/缺口分支节点、
+  带关系标签的连线（目标细化、归因、实现方案、方案整合、上下文支持、技术可行性、扩展能力、最终回答）、
+  左侧统计栏与底部工具控制台，支持缩放/拖动/小地图，刷新或 SSE 重连后图形不变。
+  协议、字段与环境变量见 `docs/DATAFLOW.md`；旧的「选列出图」手动档原样保留，两档共用同一份画图实现。
 - **深度科研分析工作流升级**（模块十的内部重构，接口与库结构不变）：
   - **链路从 5 节点变 7 节点**：`plan → search → retrieve → reason → reflect → diagram → export`。
     `RESEARCH_MODE=fast` 时完全等于升级前的五节点，是**不改代码就能回滚**的那一档。
@@ -189,6 +201,7 @@ cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模
 curl http://localhost:8100/health
 :: config.search.enabled / config.pdf.weasyprint_ready / config.image.configured
 :: 本次升级新增：config.excel.effective / config.research.mode / config.pdf.preface / config.pdf.cjk_font
+:: 数据编排：config.dataflow.scan_policy / scan_available / pipeline_version（没装 clamav 时 scan_available=false 是如实上报）
 :: 熔断是否生效：config.pdf.reports_writable（PDF 目录可写）/ config.limits.node_timeouts / config.limits.job_budget
 :: 收口痕迹：docker logs -f keyan-backend | findstr /C:"[WATCHDOG]" /C:"[NODE" /C:"CRASHED" /C:"[JOB"
 ```
@@ -202,6 +215,7 @@ docs/ui/    参考截图 + tokens.md（样式唯一真相源）
 docs/api.yaml  接口契约
 docs/       UPGRADE_BASELINE.md（升级前事实核查）+ 本次升级四篇：
             GRAPH_REFACTOR / PDF_REPORT / EXCEL_MIGRATION / PROMPTS / RUNBOOK
+            后续模块追加：PYVISTA_HEADLESS（3D 双引擎）/ DATAFLOW（数据编排与思考协议）
 tests/      pytest（unit/ + integration/ + fixtures/，夹具运行时生成，仓库不留二进制）
 pytest.ini  测试配置（pythonpath=backend，默认 deselect -m network）
 scripts/    start/stop/logs/reset/doctor
@@ -244,3 +258,15 @@ scripts/    start/stop/logs/reset/doctor
 - **思考窗的数字有两处是「估」和「猜」**：`SOURCES` 是从 search 步骤的完成文案里正则取出来的
   （SSE 事件本身没有来源计数，取不到就显示「—」，不会拿步骤数冒充），`BURN` 由字符数÷用时换算，
   不是模型真实 token 计量。窗口是只读的：取消与重试仍走任务中心，关闭后同一任务不再自动弹出。
+- **DataFlow 的病毒扫描是「三态如实」而不是「扫过了」**：开发机与当前镜像都没有 clamav，
+  所以 `scan_status=skipped` + 一条 notice，默认政策 `DATAFLOW_SCAN_POLICY=degrade`。
+  任务书原口径（`scan_status != available` 一律拒绝）已经实现，装上 `clamscan`/`clamdscan`
+  或指定 `DATAFLOW_AV_COMMAND` 后改成 `reject` 即生效——没装引擎就切 `reject` 会让所有上传被拒。
+- **ECharts 只交付 option，不负责在页面里画**：本部署没有引入 `echarts` npm 依赖（也不新增 UI 组件库），
+  标准形状的 option 作为 `chart.json` 产物下载，页面上的位图仍由 `matplotlib` 画。
+  两者是同一份数据的两种画法，但位图画不出断点，所以 PNG 会跳过缺失类别并**公告跳过了几个**——
+  这是唯一被允许的口径差异，且只以 notice 出现，不静默。
+- **图片表格不做视觉猜数**：没有 OCR 通道（也不允许走云端图像 API），图片输入在 `parser.parse`
+  阶段直接拒绝并给中文补救建议（另存 CSV/XLSX 或上传带文本层的 PDF）。
+- **推荐的图型只有四种**：`line/bar/scatter/pie` 是后端真能同时出 option 与位图的类型；
+  箱线图/热力图/堆叠柱进 `excluded` 并带理由，不用「只有协议、没有产物」的建议冒充能力。

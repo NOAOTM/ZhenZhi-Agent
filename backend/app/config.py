@@ -144,6 +144,17 @@ class Settings(BaseSettings):
     # 选型与实测证据见 tools/pyvista-headless/output/report.md，接入说明见 docs/PYVISTA_HEADLESS.md。
     surface3d_engine: str = "matplotlib"
 
+    # ===== 模块十三：DataFlow 编排（准入 → 统一 IR → 推荐 → spec → 五项校验）=====
+    # 扫描引擎缺失时的口径：degrade = 如实标注「未扫描」后继续解析，reject = 一律拒绝。
+    # 裸机没有 clamav，reject 会让每个文件都卡在 intake，所以默认 degrade，装上引擎再切。
+    dataflow_scan_policy: str = "degrade"
+    # 解析行数上限，与 storage.TABLE_MAX_ROWS 同口径；截断必须落到 IR.quality.truncated
+    dataflow_max_rows: int = 20000
+    # 整文件体积上限（Magic Bytes 只读文件头，这条是挡巨型文件、保护 4 核 8G 机器）
+    dataflow_max_mb: int = 50
+    # 自定义扫描命令；留空则自动探测 clamscan / clamdscan。命令按参数列表执行，不经 shell
+    dataflow_av_command: str = ""
+
     frontend_port: int = 3100
     backend_port: int = 8100
     cors_origins: str = "http://localhost:3100"
@@ -229,6 +240,12 @@ class Settings(BaseSettings):
         if self.surface3d_engine not in ("matplotlib", "pyvista"):
             errors.append("SURFACE3D_ENGINE 只能是 matplotlib 或 pyvista"
                           "（pyvista 需要镜像里有 pyvista+libgl，缺失时会自动回落 matplotlib）")
+        if self.dataflow_scan_policy not in ("degrade", "reject"):
+            errors.append("DATAFLOW_SCAN_POLICY 必须为 degrade|reject")
+        if not 100 <= self.dataflow_max_rows <= 200000:
+            errors.append("DATAFLOW_MAX_ROWS 必须在 100~200000 之间")
+        if not 1 <= self.dataflow_max_mb <= 500:
+            errors.append("DATAFLOW_MAX_MB 必须在 1~500 之间（MB）")
         if self.watchdog_period_seconds < 5:
             errors.append("WATCHDOG_PERIOD_SECONDS 不得小于 5")
         if self.job_idle_seconds < 10:
@@ -283,6 +300,15 @@ class Settings(BaseSettings):
             # 3D 曲面：渲染本身秒级，但同机最多 2 个并发渲染，排队要算进节点预算
             "render3d": float(self.surface3d_timeout) * 2 + 30.0,
             "save": 15.0,
+            # DataFlow 五阶段全本地、无 LLM。这里的数字是极端数据的天花板
+            # （扫描子进程、20k 行 XLSX、matplotlib 出图），不是预期耗时——预期耗时由
+            # StepTracker 的 db.step_stats() 平滑值给出。
+            "intake": 25.0,
+            "parse": 90.0,
+            "recommend": 10.0,
+            "build": 20.0,
+            # verify 里还包含 chart.png / chart.json 落盘，按一次 plot 的量级给
+            "verify": 90.0,
         }
 
     def job_budget(self, kind: str) -> float:
@@ -312,6 +338,8 @@ class Settings(BaseSettings):
             "image": ("image",),
             # 3D 曲面：读数据 + 排队渲染 + 落盘记历史，预算比文生图小一个量级
             "surface3d": ("load", "render3d", "save"),
+            # DataFlow：五个阶段串行，全本地；verify 那一档已经把出图落盘算进去了
+            "dataflow": ("intake", "parse", "recommend", "build", "verify"),
         }.get(kind, ("reason",))
         total = sum(nt[s] for s in plan) + 60.0
         if kind == "research" and self.research_mode == "deep":

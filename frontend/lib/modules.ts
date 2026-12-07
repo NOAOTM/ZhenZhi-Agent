@@ -208,6 +208,7 @@ export const JOB_LABELS: Record<string, string> = {
   food: '美食推荐',
   inspiration: '灵感前沿',
   research: '深度联网分析',
+  dataflow: '数据编排',
 };
 
 export const REASONING_LEVELS = [

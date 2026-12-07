@@ -2,7 +2,8 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { FileMeta, artifactUrl, isTableFile, jobStatusLabel, listFiles, tableInfo, uploadFile } from '@/lib/api';
-import { useJobs } from '../Jobs';
+import { ThinkGraph, hasThinking } from '@/lib/thinking';
+import { JobRuntime, useJobs } from '../Jobs';
 import { Icon } from '../Icons';
 
 const CHART_TYPES = [
@@ -10,6 +11,26 @@ const CHART_TYPES = [
   { id: 'bar', label: '柱状图' },
   { id: 'scatter', label: '散点图' },
   { id: 'pie', label: '饼图' },
+];
+
+const CHART_CN: Record<string, string> = {
+  line: '折线图', bar: '柱状图', scatter: '散点图', pie: '饼图',
+  'stacked-bar': '堆叠柱状图', boxplot: '箱线图', heatmap: '热力图',
+};
+
+const AGGS = [
+  { id: 'none', label: '不聚合（逐行出点）' },
+  { id: 'sum', label: '按类别求和' },
+  { id: 'mean', label: '按类别取均值' },
+  { id: 'min', label: '按类别取最小' },
+  { id: 'max', label: '按类别取最大' },
+];
+
+const SORTS = [
+  { id: 'source', label: '保持原始行序' },
+  { id: 'asc', label: '按数值升序' },
+  { id: 'desc', label: '按数值降序' },
+  { id: 'x_asc', label: '按横轴字典序' },
 ];
 
 /** 与后端 storage.TABLE_EXT 对齐的口径说明，避免用户以为传什么都能画 */
@@ -24,16 +45,23 @@ export default function DataChart() {
   const [yCol, setYCol] = useState('');
   const [chartType, setChartType] = useState('line');
   const [title, setTitle] = useState('');
+  /** auto = 走 DataFlow 编排（后端推荐图型并出五项校验）；manual = 原来那条手选列链路 */
+  const [mode, setMode] = useState<'auto' | 'manual'>('auto');
+  const [dfType, setDfType] = useState('');
+  const [agg, setAgg] = useState('none');
+  const [sort, setSort] = useState('source');
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const loadFiles = useCallback(() => {
-    // 不再只看 .csv：XLSX/TSV/JSON 由后端统一解析成行列，前端只按「能不能解析成表」筛候选
-    listFiles().then(fs => setFiles(fs.filter(f => isTableFile(f.ext)))).catch(() => {});
+    // 自动编排链路连 PDF 表格也要能选，所以这里不再按扩展名筛；筛法挪到列表渲染处
+    listFiles().then(setFiles).catch(() => {});
   }, []);
   useEffect(loadFiles, [loadFiles]);
+  /** 手动链路只列能被 tableInfo 读出列的文件；自动链路全放出来，能不能解析由后端说了算 */
+  const shownFiles = mode === 'auto' ? files : files.filter(f => isTableFile(f.ext));
 
   const loadCols = useCallback(async (fid: string) => {
     try {
@@ -54,14 +82,21 @@ export default function DataChart() {
 
   useEffect(() => {
     if (jobId) return;
-    const mine = Object.values(jobs).filter(j => j.kind === 'chart');
+    const mine = Object.values(jobs).filter(j => j.kind === 'dataflow' || j.kind === 'chart');
     const running = mine.filter(j => j.status === 'running');
     const j = running.length ? running[running.length - 1] : mine[mine.length - 1];
     if (j) {
       setJobId(j.id);
+      setMode(j.kind === 'dataflow' ? 'auto' : 'manual');
       const fid = j.payload.file_id as string | undefined;
-      if (fid) { setFileId(fid); void loadCols(fid); }
+      if (fid) {
+        setFileId(fid);
+        // DataFlow 任务的列在后端 IR 里，不必（也无法对 PDF）再走一次前端读列
+        if (j.kind === 'chart') void loadCols(fid);
+      }
     } else {
+      // 刷新页面后两种链路都要捞：DataFlow 是新的默认入口，chart 是老链路
+      void restoreLatest('dataflow');
       void restoreLatest('chart');
     }
   }, [jobs, jobId, loadCols, restoreLatest]);
@@ -72,7 +107,9 @@ export default function DataChart() {
   const pick = (fid: string | null) => {
     setFileId(fid);
     setError(null);
-    if (fid) void loadCols(fid);
+    if (!fid) { setCols([]); return; }
+    // 自动链路的列由后端 IR 决定，不需要前端先读出列名（PDF 更是读不出来）
+    if (mode === 'manual') void loadCols(fid);
     else setCols([]);
   };
 
@@ -95,18 +132,26 @@ export default function DataChart() {
   const submit = useCallback(async () => {
     setError(null);
     if (!fileId) { setError('请先上传或选择一个数据文件。'); return; }
-    if (!cols.length) { setError('尚未识别到数据列，请重新选择文件或检查首行表头。'); return; }
+    if (mode === 'manual' && !cols.length) {
+      setError('尚未识别到数据列，请重新选择文件或检查首行表头。');
+      return;
+    }
     try {
-      const id = await start('chart', {
-        file_id: fileId, x_col: xCol, y_col: yCol, chart_type: chartType, title,
-      });
+      const id = mode === 'auto'
+        // 自动链路不传列名：横纵轴由后端 IR 的字段角色决定，前端不该替它猜
+        ? await start('dataflow', { file_id: fileId, chart_type: dfType, aggregate: agg, sort, title })
+        : await start('chart', {
+            file_id: fileId, x_col: xCol, y_col: yCol, chart_type: chartType, title,
+          });
       setJobId(id);
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
     }
-  }, [fileId, cols, xCol, yCol, chartType, title, start]);
+  }, [fileId, cols, mode, xCol, yCol, chartType, dfType, agg, sort, title, start]);
 
   const png = job?.artifacts.find(a => a.kind === 'png');
+  const json = job?.artifacts.find(a => a.kind === 'json');
+  const graph: ThinkGraph | null = job?.thinking || null;
 
   return (
     <div className="skill-wrap">
@@ -114,15 +159,28 @@ export default function DataChart() {
         <span className="skill-head-icon"><Icon name="chart" size={20} /></span>
         <div>
           <h1 className="skill-head-title">数据图表</h1>
-          <p className="skill-head-desc">上传表格文件（CSV / XLSX / TSV / JSON），选择横纵列与图表类型，由后端 matplotlib 用真实数值渲染出版级 PNG（含中文字体）。</p>
+          <p className="skill-head-desc">自动编排链路由后端做准入检查、解析成统一中间表示、推荐图型并逐项校验；手动链路仍然由你自己选横纵列。两条链路的 PNG 出自同一套绘图代码。</p>
         </div>
       </div>
 
       <div className="skill-card">
+        <div className="seg-row" role="radiogroup" aria-label="出图链路">
+          <button type="button" role="radio" aria-checked={mode === 'auto'}
+                  className={`seg-btn ${mode === 'auto' ? 'is-on' : ''}`}
+                  onClick={() => setMode('auto')}>自动编排（DataFlow）</button>
+          <button type="button" role="radio" aria-checked={mode === 'manual'}
+                  className={`seg-btn ${mode === 'manual' ? 'is-on' : ''}`}
+                  onClick={() => setMode('manual')}>手动选列</button>
+          <span className="seg-hint">
+            {mode === 'auto'
+              ? '任意数据文件：类型判定只信文件头，图型与横纵轴由后端推荐，过程在右下角思考浮窗里可视化展开。'
+              : '自己指定横纵列与图型，后端直接渲染，不做推荐与校验。'}
+          </span>
+        </div>
         <div className="skill-field-label">数据文件</div>
         <div className="skill-files">
-          {files.length === 0 && <div className="skill-empty">暂无可解析为表格的文件，请上传。</div>}
-          {files.map(f => (
+          {shownFiles.length === 0 && <div className="skill-empty">还没有数据文件，请先上传。</div>}
+          {shownFiles.map(f => (
             <button
               key={f.id}
               type="button"
@@ -149,7 +207,7 @@ export default function DataChart() {
         <div className="chat-notice">支持选择任意文件，服务端处理能力以实际上传结果为准。{TABLE_HINT}</div>
         {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
 
-        {cols.length > 0 && (
+        {mode === 'manual' && cols.length > 0 && (
           <div className="chart-controls">
             <label className="skill-field">
               <span className="skill-field-label">X 轴 / 分类列</span>
@@ -176,10 +234,42 @@ export default function DataChart() {
           </div>
         )}
 
+        {mode === 'auto' && (
+          <div className="chart-controls">
+            <label className="skill-field">
+              <span className="skill-field-label">图型偏好</span>
+              <select className="skill-input" value={dfType} onChange={e => setDfType(e.target.value)}>
+                <option value="">交给后端推荐</option>
+                {CHART_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}（若被排除会说明原因）</option>)}
+              </select>
+            </label>
+            <label className="skill-field">
+              <span className="skill-field-label">聚合方式</span>
+              <select className="skill-input" value={agg} onChange={e => setAgg(e.target.value)}>
+                {AGGS.map(a => <option key={a.id} value={a.id}>{a.label}</option>)}
+              </select>
+            </label>
+            <label className="skill-field">
+              <span className="skill-field-label">排序</span>
+              <select className="skill-input" value={sort} onChange={e => setSort(e.target.value)}>
+                {SORTS.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+              </select>
+            </label>
+            <label className="skill-field">
+              <span className="skill-field-label">标题（可选）</span>
+              <input className="skill-input" value={title} placeholder="默认「Y 列 vs X 列」" onChange={e => setTitle(e.target.value)} />
+            </label>
+          </div>
+        )}
+
         <div className="skill-toolbar">
-          <span className="skill-toolbar-hint">Y 列必须为数值；饼图以 X 列为标签。</span>
+          <span className="skill-toolbar-hint">
+            {mode === 'auto'
+              ? '缺失值以断点表示、不按 0 处理；聚合在原始精度上做，只在渲染时舍入。'
+              : 'Y 列必须为数值；饼图以 X 列为标签。'}
+          </span>
           <button className="send-btn skill-run" type="button" disabled={running || !fileId} onClick={() => void submit()}>
-            <Icon name="send" size={14} /> {running ? '渲染中……' : '生成图表'}
+            <Icon name="send" size={14} /> {running ? '渲染中……' : mode === 'auto' ? '开始编排' : '生成图表'}
           </button>
         </div>
       </div>
@@ -199,16 +289,164 @@ export default function DataChart() {
             )}
           </div>
           {job.error && <div className="chat-error">{job.error}</div>}
-          {running && !png && <div className="chat-notice">正在读取数据并渲染图表……</div>}
-          {png && (
+          {running && !png && (
+            <div className="chat-notice">
+              {job.kind === 'dataflow' ? '正在做准入检查与解析，进度见右下角「思考中」浮窗……' : '正在读取数据并渲染图表……'}
+            </div>
+          )}
+          {job.kind === 'dataflow' && hasThinking(graph) && <DataFlowResult graph={graph} />}          {png && (
             <>
               <img className="chart-img" src={artifactUrl(png.url)} alt="生成的图表" />
-              <a className="btn-secondary" href={artifactUrl(png.url)} download={png.name}>
-                <Icon name="doc" size={14} /> 下载 chart.png
-              </a>
+              <div className="df-acts">
+                <a className="btn-secondary" href={artifactUrl(png.url)} download={png.name}>
+                  <Icon name="doc" size={14} /> 下载 chart.png
+                </a>
+                {json && (
+                  <a className="btn-secondary" href={artifactUrl(json.url)} download={json.name}>
+                    <Icon name="doc" size={14} /> 下载 chart.json
+                  </a>
+                )}
+              </div>
             </>
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+const s = (v: unknown): string => (typeof v === 'string' ? v : v == null ? '' : String(v));
+const n = (v: unknown): string => (typeof v === 'number' ? String(v) : v == null ? '—' : s(v));
+
+/**
+ * DataFlow 的结构化结论：图型与理由、IR 字段摘要、五项校验逐项、可复现指纹。
+ *
+ * 顺序照任务书的输出要求来（结论 → 依据 → 校验 → 产物），一条都不自己编：
+ * 所有字段都来自后端事件，页面只做排版与截断。
+ */
+function DataFlowResult({ graph }: { graph: ThinkGraph }) {
+  const spec = graph.spec;
+  const rec = graph.candidates;
+  const prof = (graph.ir?.profile || {}) as Record<string, any>;
+  const fields = graph.ir?.fields || [];
+  const checks = graph.verify?.checks || [];
+  const notices = graph.final?.notices || [];
+  const optionText = graph.echartsOption ? JSON.stringify(graph.echartsOption, null, 1) : '';
+  const GRADE_CN: Record<string, string> = { ok: '良好', warn: '有告警', poor: '不达标' };
+  const aggNote = s(spec?.aggregate?.note);
+  const missingNote = s(spec?.missing?.note);
+  const truncNote = s(spec?.axis?.y?.truncation_note) || s(spec?.axis?.x?.truncation_note);
+  const reproducible = Boolean(s(spec?.checksum) || Object.keys(spec?.provenance || {}).length);
+
+  return (
+    <div className="df-report">
+      <div className="df-h">图型结论</div>
+      <div className="df-lead">
+        <b>{CHART_CN[s(spec?.chart_type)] || s(spec?.chart_type) || '尚未选定'}</b>
+        {spec ? ` · ${spec.data?.categories?.length ?? 0} 个数据点` : ''}
+        {spec?.title ? ` · 「${s(spec.title)}」` : ''}
+      </div>
+      <div className="df-kv">
+        <span>横轴</span><b>{s(spec?.x?.axis_name) || '—'}</b>
+        <span>纵轴</span><b>{s(spec?.y?.axis_name) || '—'}</b>
+        <span>聚合</span><b>{s(spec?.aggregate?.mode) || '—'}</b>
+        <span>排序</span><b>{s(spec?.sort?.mode) || '—'}</b>
+      </div>
+      {aggNote && <div className="df-sub">{aggNote}</div>}
+      {missingNote && (
+        <div className="df-sub">缺失 {n(spec?.missing?.cell_count)} 格、图上留 {n(spec?.missing?.count)} 个断点；零值 {n(spec?.zero?.count)} 格分开计数。</div>
+      )}
+      {truncNote && <div className="chat-notice">轴范围：{truncNote}</div>}
+
+      {rec && (rec.candidates.length > 0 || rec.excluded.length > 0) && (
+        <>
+          <div className="df-h">推荐理由（含排除项）</div>
+          {rec.note && <div className="df-sub">{rec.note}</div>}
+          <div className="df-cands">
+            {rec.candidates.map(c => (
+              <div key={c.chart_type} className="df-cand is-accept">
+                <span className="df-cand-name">{CHART_CN[c.chart_type] || c.chart_type}</span>
+                <span className="df-cand-bar"><i style={{ width: `${Math.round((c.confidence || 0) * 100)}%` }} /></span>
+                <span className="df-cand-conf">{(c.confidence || 0).toFixed(2)}</span>
+                <span className="df-cand-why">{c.reason}</span>
+              </div>
+            ))}
+            {rec.excluded.map(c => (
+              <div key={c.chart_type} className="df-cand is-reject">
+                <span className="df-cand-name">{CHART_CN[c.chart_type] || c.chart_type}</span>
+                <span className="df-cand-tag">排除</span>
+                <span className="df-cand-why">{c.exclude_reason || c.reason}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {fields.length > 0 && (
+        <>
+          <div className="df-h">IR 字段摘要（{prof.row_count ?? fields.length} 行 × {fields.length} 列）</div>
+          <table className="df-fields">
+            <thead>
+              <tr><th>字段</th><th>角色</th><th>类型</th><th>单位</th><th>有效</th><th>缺失</th><th>零值</th><th>基数</th><th>范围</th></tr>
+            </thead>
+            <tbody>
+              {fields.map(f => (
+                <tr key={f.name}>
+                  <td title={f.name}>{f.name}</td>
+                  <td>{f.role}</td>
+                  <td>{f.dtype}</td>
+                  <td>{f.unit || '—'}</td>
+                  <td>{f.numeric ?? 0}/{f.count ?? 0}</td>
+                  <td className={f.missing ? 'is-warn' : ''}>{f.missing ?? 0}</td>
+                  <td className={f.zero ? 'is-warn' : ''}>{f.zero ?? 0}</td>
+                  <td>{f.distinct ?? '—'}</td>
+                  <td>{f.min == null && f.max == null ? '—' : `${f.min} ~ ${f.max}`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="df-sub">
+            数据质量 {GRADE_CN[s(prof.grade)] || s(prof.grade) || '未知'} · 缺失 {n(prof.missing_cells)} 格 · 零值 {n(prof.zero_cells)} 格
+            · 重复行 {n(prof.duplicate_rows)} · 合并单元格 {n(prof.merged_cells)} · 公式格 {n(prof.formula_cells)}
+            · 最多小数位 {n(prof.precision_max_decimals)}
+          </div>
+          {(prof.issues || []).length > 0 && (
+            <ul className="df-issues">{(prof.issues as string[]).map((x, i) => <li key={i}>{x}</li>)}</ul>
+          )}
+        </>
+      )}
+
+      {checks.length > 0 && (
+        <>
+          <div className="df-h">五项校验{graph.verify?.retry ? ` · 第 ${Number(graph.verify.retry) + 1} 轮` : ''}</div>
+          <ul className="df-checks">
+            {checks.map(c => (
+              <li key={c.id} className={c.passed ? 'is-ok' : 'is-bad'}>
+                <b>{c.passed ? '✓' : '✗'} {c.name}</b>
+                <span>{c.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      {reproducible && (
+        <div className="df-repro">
+          <span>pipeline {s(spec?.pipeline_version)}</span>
+          <span>IR {s(spec?.ir_version)}</span>
+          <span>dataset {s(spec?.dataset_id || graph.ir?.dataset_id)}</span>
+          <span>checksum <code>{s(spec?.checksum)}</code></span>
+          {(spec?.repair_log || []).length > 0 && <span>已修复 {(spec?.repair_log as string[]).join(' / ')}</span>}
+        </div>
+      )}
+
+      {notices.map((x, i) => <div key={i} className="chat-notice">{x}</div>)}
+
+      {optionText && (
+        <details className="df-opt">
+          <summary>查看 ECharts option（{optionText.length.toLocaleString()} 字符 · 本部署未引入 echarts 依赖，产物为 chart.json）</summary>
+          <pre>{optionText.slice(0, 6000)}{optionText.length > 6000 ? '\n… 完整内容见 chart.json' : ''}</pre>
+        </details>
       )}
     </div>
   );

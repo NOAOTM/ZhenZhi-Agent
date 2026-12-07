@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { JobStep, artifactUrl, jobStatusLabel } from '@/lib/api';
+import { ThinkGraph, ThinkNode, hasThinking } from '@/lib/thinking';
 import { JobRuntime, useJobs } from './Jobs';
 import { Icon } from './Icons';
 
@@ -16,6 +17,7 @@ const KIND_LABELS: Record<string, string> = {
   research: '深度文献分析',
   image: '文生图',
   'surface3d': '3D 曲面',
+  dataflow: '数据编排',
 };
 
 const DOT: Record<JobStep['status'], string> = {
@@ -34,6 +36,10 @@ const ROW_Y = [34, 34 + CARD_H + 46];
 const PAD = 18;
 const ZOOM_MIN = 0.55;
 const ZOOM_MAX = 2.2;
+/** 分支卡（候选/校验/缺口）比阶段卡矮：它们承载的是「为什么选它」的一句话，不是阶段结论。 */
+const BR_W = 158;
+const BR_H = 46;
+const BR_GAP_Y = 12;
 
 function fmt(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -53,7 +59,14 @@ interface Card {
   elapsed: number | null;
   x: number;
   y: number;
+  w: number;
+  h: number;
   answer?: boolean;
+  /** 思考协议节点类型：决定卡片配色与小徽标；线性布局没有这个字段 */
+  kind?: ThinkNode['kind'] | 'step';
+  confidence?: number | null;
+  pendingTool?: string | null;
+  reasoning?: string;
 }
 
 interface Edge {
@@ -61,6 +74,8 @@ interface Edge {
   to: Card;
   label: string;
   status: JobStep['status'];
+  /** 反向边（最终回答 → 被扩展的候选）：走卡片下方的弧，别画成穿过整张图的倒钩 */
+  back?: boolean;
 }
 
 /**
@@ -77,6 +92,9 @@ function layout(steps: JobStep[], answer: Card | null): { cards: Card[]; edges: 
     elapsed: s.elapsed ?? null,
     x: PAD + i * (CARD_W + GAP_X),
     y: ROW_Y[i % ROW_Y.length],
+    w: CARD_W,
+    h: CARD_H,
+    kind: 'step',
   }));
   const chain = answer ? [...cards, answer] : cards;
   const edges: Edge[] = [];
@@ -94,7 +112,7 @@ function layout(steps: JobStep[], answer: Card | null): { cards: Card[]; edges: 
   }
   const cols = chain.length;
   // 高度按真实卡片位置算，别写死常数：单行任务留一大片空白会把小地图的比例也带歪。
-  const bottom = chain.reduce((m, c) => Math.max(m, c.y + CARD_H), ROW_Y[0] + CARD_H);
+  const bottom = chain.reduce((m, c) => Math.max(m, c.y + c.h), ROW_Y[0] + CARD_H);
   return {
     cards: chain,
     edges,
@@ -103,18 +121,109 @@ function layout(steps: JobStep[], answer: Card | null): { cards: Card[]; edges: 
   };
 }
 
+const NODE_KIND_CN: Record<string, string> = {
+  phase: '阶段', candidate: '候选', check: '校验', answer: '结论', gap: '信息缺失', pending: '待复核',
+};
+
+/**
+ * 思考协议图 → 画布坐标：阶段链占第一行，候选/校验/缺口按所属阶段挂在同一列的下方。
+ *
+ * 参考图的关键不是"好看"，而是让人看见「为什么排除了另外三种」——所以被排除的候选
+ * 也必须成为节点（skipped 灰色），只在理由里写一句是不夠的。
+ */
+function graphLayout(g: ThinkGraph): { cards: Card[]; edges: Edge[]; w: number; h: number } {
+  const byId = new Map<string, ThinkNode>(g.nodes.map(n => [n.id, n]));
+  const phaseStep = (n: ThinkNode) => (typeof n.step === 'number' && n.step > 0 ? n.step : 1);
+  const maxPhase = g.nodes.reduce((m, n) => Math.max(m, n.kind === 'phase' ? phaseStep(n) : 0), 1);
+  const colOf = (n: ThinkNode): number => {
+    if (n.kind === 'answer') return maxPhase + 1;
+    if (n.kind === 'phase') return phaseStep(n);
+    return phaseStep(n);                       // 分支节点挂在所属阶段那一列
+  };
+  const cards: Card[] = [];
+  // 先排阶段（决定列宽与首行），再按列把分支节点往下堆
+  const phases = g.nodes.filter(n => n.kind === 'phase')
+    .sort((a, b) => phaseStep(a) - phaseStep(b));
+  const answer = g.nodes.find(n => n.kind === 'answer') || null;
+  const colX = (col: number) => PAD + (col - 1) * (CARD_W + GAP_X);
+  const bottomOf: Record<number, number> = {};
+  for (const n of phases) {
+    const col = colOf(n);
+    const card: Card = {
+      id: n.id, title: n.title, msg: n.summary, status: n.status, elapsed: null,
+      x: colX(col), y: PAD + 16, w: CARD_W, h: CARD_H + 12, kind: n.kind,
+      reasoning: n.reasoning,
+    };
+    cards.push(card);
+    bottomOf[col] = card.y + card.h;
+  }
+  const branches = g.nodes.filter(n => n.kind !== 'phase' && n.kind !== 'answer');
+  for (const n of branches) {
+    const col = colOf(n);
+    const top = (bottomOf[col] ?? PAD + CARD_H + 28) + BR_GAP_Y;
+    const card: Card = {
+      id: n.id, title: n.title, msg: n.summary, status: n.status, elapsed: null,
+      x: colX(col) + 10, y: top, w: BR_W, h: BR_H, kind: n.kind,
+      confidence: n.confidence, pendingTool: n.pendingTool, reasoning: n.reasoning,
+    };
+    cards.push(card);
+    bottomOf[col] = top + BR_H;
+  }
+  if (answer) {
+    const col = colOf(answer);
+    cards.push({
+      id: answer.id, title: answer.title, msg: answer.summary, status: answer.status,
+      elapsed: null, x: colX(col), y: PAD + 16, w: CARD_W, h: CARD_H + 26,
+      kind: 'answer', answer: true, reasoning: answer.reasoning,
+    });
+  }
+  const index = new Map(cards.map(c => [c.id, c]));
+  const edges: Edge[] = [];
+  for (const e of g.edges) {
+    const from = index.get(e.from);
+    const to = index.get(e.to);
+    if (!from || !to) continue;               // 悬空箭头宁可不上画布，也不画到不存在的节点上
+    edges.push({ from, to, label: e.label, status: e.status, back: to.x < from.x });
+  }
+  // 后端漏发 graph.node 时（只有 step.start），也要能把阶段链连起来
+  if (!edges.length) {
+    for (let i = 0; i < phases.length - 1; i += 1) {
+      const from = index.get(phases[i].id);
+      const to = index.get(phases[i + 1].id);
+      if (from && to) edges.push({ from, to, label: g.phases[i + 1]?.relation || '', status: to.status });
+    }
+  }
+  const maxCol = Math.max(maxPhase, answer ? maxPhase + 1 : maxPhase);
+  const w = PAD * 2 + (maxCol - 1) * (CARD_W + GAP_X) + CARD_W;
+  const h = Math.max(260, Object.values(bottomOf).reduce((m, b) => Math.max(m, b), PAD + CARD_H) + PAD + 30);
+  return { cards, edges, w, h };
+}
+
 /** 连线路径：从左卡右边中点到右卡左边中点的三次贝塞尔，双行错位时自然弯成 S 形。 */
 function edgePath(e: Edge): string {
-  const x1 = e.from.x + CARD_W;
-  const y1 = e.from.y + CARD_H / 2;
+  if (e.back) {
+    // 反向边从两张卡的底边中点之间绕过：横穿画布的倒箭头会把阅读顺序彻底打乱
+    const x1 = e.from.x + e.from.w / 2;
+    const y1 = e.from.y + e.from.h;
+    const x2 = e.to.x + e.to.w / 2;
+    const y2 = e.to.y + e.to.h;
+    const dip = Math.max(y1, y2) + 34;
+    return `M ${x1} ${y1} C ${x1} ${dip}, ${x2} ${dip}, ${x2} ${y2}`;
+  }
+  const x1 = e.from.x + e.from.w;
+  const y1 = e.from.y + e.from.h / 2;
   const x2 = e.to.x;
-  const y2 = e.to.y + CARD_H / 2;
+  const y2 = e.to.y + e.to.h / 2;
   const mx = (x1 + x2) / 2;
   return `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
 }
 
 function edgeLabelAt(e: Edge): { x: number; y: number } {
-  return { x: (e.from.x + CARD_W + e.to.x) / 2, y: (e.from.y + e.to.y) / 2 + CARD_H / 2 - 5 };
+  if (e.back) {
+    const dip = Math.max(e.from.y + e.from.h, e.to.y + e.to.h) + 34;
+    return { x: (e.from.x + e.from.w / 2 + e.to.x + e.to.w / 2) / 2, y: dip + 4 };
+  }
+  return { x: (e.from.x + e.from.w + e.to.x) / 2, y: (e.from.y + e.to.y) / 2 + CARD_H / 2 - 5 };
 }
 
 /**
@@ -132,7 +241,7 @@ export default function ThinkingWindow() {
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
   const [focus, setFocus] = useState<string | null>(null);
-  const [tab, setTab] = useState<'console' | 'reason'>('console');
+  const [tab, setTab] = useState<'console' | 'log' | 'reason'>('console');
   const [vp, setVp] = useState({ l: 0, t: 0, w: 0, h: 0 });
   const dragRef = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
   const panRef = useRef<{ px: number; py: number; sl: number; st: number } | null>(null);
@@ -163,8 +272,9 @@ export default function ThinkingWindow() {
 
   useEffect(() => {
     const el = streamRef.current;
-    if (el && tab === 'reason') el.scrollTop = el.scrollHeight;
-  }, [job?.reasoning, job?.content, tab]);
+    if (el && tab !== 'console') el.scrollTop = el.scrollHeight;
+    // 依赖只碰 job：graph 常量在下面的 useMemo 附近才声明，写进依赖数组会踩 TDZ
+  }, [job?.reasoning, job?.content, tab, job?.thinking?.console.length]);
 
   const steps = job?.steps || [];
   const running = job?.status === 'running';
@@ -173,7 +283,10 @@ export default function ThinkingWindow() {
 
   // 步骤总数在 plan/search 之前只有 5 个（deep 是 7）：最终回答节点跟着实际序列走，
   // 不写死步数，否则换 RESEARCH_MODE 就会多出一根悬空的箭头。
+  const graph = job?.thinking || null;
+  const isGraph = hasThinking(graph);
   const geom = useMemo(() => {
+    if (isGraph && graph) return graphLayout(graph);
     const answer: Card | null = job ? {
       id: '__answer__',
       title: '最终回答',
@@ -184,10 +297,12 @@ export default function ThinkingWindow() {
       elapsed: null,
       x: PAD + steps.length * (CARD_W + GAP_X),
       y: steps.length % ROW_Y.length === 0 ? ROW_Y[0] : ROW_Y[ROW_Y.length - 1],
+      w: CARD_W,
+      h: CARD_H,
       answer: true,
     } : null;
     return layout(steps, answer);
-  }, [steps, job, running, pdf]);
+  }, [steps, job, running, pdf, isGraph, graph]);
 
   const fit = useCallback(() => {
     const el = viewRef.current;
@@ -286,6 +401,13 @@ export default function ThinkingWindow() {
   const failed = job.status === 'error' || job.status === 'timeout';
   const burn = used > 4 ? (chars * 0.7) / (used / 60) : 0;
   const focused = steps.find(s => s.id === focus) || null;
+  const fcard = geom.cards.find(c => c.id === focus) || null;
+  // 思考图模式下的真实数据摘要：列数/点数/校验通过数，全部取自后端事件，页面不自己算
+  const irFields = graph?.ir?.fields.length ?? 0;
+  const irRows = graph?.ir?.row_count ?? null;
+  const dataPts = graph?.spec?.data?.series?.[0]?.values.length ?? null;
+  const checksPassed = graph?.verify?.checks.filter(c => c.passed).length ?? null;
+  const checksTotal = graph?.verify?.checks.length ?? null;
   // 缩得很小时，内容层也得铺满视口：否则点阵背景只盖住左上角一块，下方露出一片死白。
   const scaleW = Math.max(geom.w, (vp.w || 0) / zoom);
   const scaleH = Math.max(geom.h, (vp.h || 0) / zoom);
@@ -356,9 +478,21 @@ export default function ThinkingWindow() {
           <div className="tw-map">
             <aside className="tw-stats">
               <div><span>BURN</span><b>{burn ? `${fmt(burn)}` : '—'}<i>tok/min</i></b></div>
-              <div><span>SOURCES</span><b>{sources == null ? '—' : sources}<i>条</i></b></div>
+              {isGraph ? (
+                <div><span>DATA</span><b>{irFields || '—'}<i>{irRows == null ? '列' : `列 · ${irRows} 行`}</i></b></div>
+              ) : (
+                <div><span>SOURCES</span><b>{sources == null ? '—' : sources}<i>条</i></b></div>
+              )}
+              {isGraph && (
+                <div><span>POINTS</span><b>{dataPts == null ? '—' : dataPts}<i>个数据点</i></b></div>
+              )}
               <div><span>REMAINING</span><b>{eta == null ? '—' : sec(eta)}</b></div>
               <div><span>TIME</span><b>{sec(used)}</b></div>
+              {isGraph && checksTotal != null && (
+                <div className={`tw-checks${checksPassed === checksTotal ? ' is-ok' : checksPassed == null ? '' : ' is-bad'}`}>
+                  五项校验 {checksPassed ?? 0}/{checksTotal}
+                </div>
+              )}
               <div className="tw-bar"><i style={{ width: `${Math.min(100, Math.max(0, pct))}%` }} /></div>
               <button className="tw-jump" type="button" onClick={openReport}>
                 {pdf ? '下载 PDF 报告' : job.kind === 'research' ? '打开报告页' : '查看回答'}
@@ -384,21 +518,34 @@ export default function ThinkingWindow() {
                     </svg>
                     {geom.cards.map(c => (
                       <div key={c.id}
-                           className={`tw-card tw-card-${c.status}${c.answer ? ' is-answer' : ''}${focus === c.id ? ' is-focus' : ''}`}
-                           style={{ left: c.x, top: c.y, width: CARD_W, minHeight: CARD_H }}
+                           className={`tw-card tw-card-${c.status}${c.answer ? ' is-answer' : ''}`
+                             + `${c.kind && c.kind !== 'step' ? ` tw-k-${c.kind}` : ''}`
+                             + `${focus === c.id ? ' is-focus' : ''}`}
+                           style={{ left: c.x, top: c.y, width: c.w, minHeight: c.h }}
                            role="button" tabIndex={0}
+                           title={c.reasoning || c.msg || c.title}
                            onClick={() => setFocus(f => (f === c.id ? null : c.id))}
                            onKeyDown={ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setFocus(f => (f === c.id ? null : c.id)); } }}>
                         <span className="tw-card-dot" style={{ background: DOT[c.status] }} />
+                        {c.kind && c.kind !== 'step' && (
+                          <span className="tw-card-kind">{NODE_KIND_CN[c.kind] || c.kind}</span>
+                        )}
                         <span className="tw-card-title">{c.title}</span>
+                        {c.confidence != null && (
+                          <span className="tw-card-conf">{c.confidence.toFixed(2)}</span>
+                        )}
                         {c.elapsed != null && <span className="tw-card-time">{c.elapsed}s</span>}
-                        <span className="tw-card-msg">{c.msg}</span>
+                        <span className={`tw-card-msg${c.pendingTool ? ' is-wait' : ''}`}>
+                          {c.pendingTool ? `等待 ${c.pendingTool} 返回…` : c.msg}
+                        </span>
                         {c.answer && (
                           <span className="tw-card-acts">
                             <button type="button" onClick={ev => { ev.stopPropagation(); setTab(t => (t === 'reason' ? 'console' : 'reason')); }}>
-                              研究思路
+                              {isGraph ? '思考过程' : '研究思路'}
                             </button>
-                            <button type="button" onClick={ev => { ev.stopPropagation(); openReport(); }}>查看报告</button>
+                            <button type="button" onClick={ev => { ev.stopPropagation(); openReport(); }}>
+                              {job.kind === 'dataflow' ? '查看图表' : '查看报告'}
+                            </button>
                           </span>
                         )}
                       </div>
@@ -421,7 +568,7 @@ export default function ThinkingWindow() {
                      jumpTo((ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height);
                    }}>
                 {geom.cards.map(c => (
-                  <rect key={c.id} x={c.x} y={c.y} width={CARD_W} height={CARD_H} rx={7}
+                  <rect key={c.id} x={c.x} y={c.y} width={c.w} height={c.h} rx={7}
                         className={`tw-mm tw-mm-${c.status}`} />
                 ))}
                 <rect x={vp.l / zoom} y={vp.t / zoom}
@@ -434,29 +581,59 @@ export default function ThinkingWindow() {
 
           <div className="tw-tabs">
             <button type="button" className={tab === 'console' ? 'is-on' : ''} onClick={() => setTab('console')}>控制台</button>
+            {isGraph && (
+              <button type="button" className={tab === 'log' ? 'is-on' : ''} onClick={() => setTab('log')}>
+                工具日志{graph?.console.length ? ` · ${graph.console.length}` : ''}
+              </button>
+            )}
             <button type="button" className={tab === 'reason' ? 'is-on' : ''} onClick={() => setTab('reason')}>
-              研究思路{job.reasoning ? ` · ${fmt(job.reasoning.length)} 字` : ''}
+              {isGraph ? '思考过程' : '研究思路'}
+              {isGraph
+                ? ` · ${(graph?.nodes || []).filter(n => n.reasoning).length} 段`
+                : (job.reasoning ? ` · ${fmt(job.reasoning.length)} 字` : '')}
             </button>
-            {focused && (
+            {(focused || fcard) && (
               <button type="button" className="tw-clear" onClick={() => setFocus(null)}>清除选中</button>
             )}
           </div>
 
           {tab === 'console' ? (
             <div className="tw-console">
-              <span>Keyan.Think({job.kind})</span>
+              <span>{isGraph ? `> DataFlow.Thinking(${job.kind})` : `Keyan.Think(${job.kind})`}</span>
               <span className={running ? 'is-run' : failed ? 'is-err' : 'is-ok'}>
                 {running ? 'RUNNING' : job.status.toUpperCase()}
               </span>
-              <span>Time: {sec(used)} · chars: {fmt(chars)}{job.model ? ` · ${job.model}` : ''}</span>
+              <span>Time: {sec(used)} · {isGraph
+                ? `nodes ${geom.cards.length} · edges ${geom.edges.length}`
+                : `chars: ${fmt(chars)}`}{job.model ? ` · ${job.model}` : ''}</span>
               <span className="tw-con-msg">
-                {focused ? `${focused.name}：${focused.message || focused.status}`
-                  : (job.notices[job.notices.length - 1] || (running ? (cur?.message || '等待模型返回…') : (job.error || '已完成')))}
+                {fcard ? `${fcard.title}：${fcard.msg || fcard.status}`
+                  : focused ? `${focused.name}：${focused.message || focused.status}`
+                  : (isGraph && graph?.console.length ? graph.console[graph.console.length - 1].text
+                    : (job.notices[job.notices.length - 1]
+                      || (running ? (cur?.message || '等待模型返回…') : (job.error || '已完成'))))}
               </span>
+            </div>
+          ) : tab === 'log' ? (
+            <div className="tw-stream tw-log" ref={streamRef}>
+              {(graph?.console || []).map((l, i) => (
+                <div key={i} className={`tw-log-${l.kind}`}>{l.text}</div>
+              ))}
+              {!graph?.console.length && <div className="tw-idle">还没有工具事件：链路尚未开始执行。</div>}
             </div>
           ) : (
             <div className="tw-stream" ref={streamRef}>
-              {job.reasoning
+              {isGraph ? (
+                (graph?.nodes || []).filter(n => n.reasoning).length
+                  ? (graph?.nodes || []).filter(n => n.reasoning).map(n => (
+                    <div key={n.id} className="tw-reason">
+                      <b>{n.title}</b>
+                      <p>{n.reasoning}</p>
+                      {n.summary && <i className="tw-reason-dec">结论：{n.summary}</i>}
+                    </div>
+                  ))
+                  : <div className="tw-idle">后端还没发出 thinking.delta：第一阶段正在做文件准入检查。</div>
+              ) : job.reasoning
                 ? <div className="tw-reason">{job.reasoning}</div>
                 : job.content
                   ? <div className="tw-reason is-answer">{job.content}</div>

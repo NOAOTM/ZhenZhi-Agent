@@ -1,7 +1,8 @@
 # RUNBOOK —— 升级后的安装、验证、排障与回滚
 
 部署与启动的完整步骤仍以 [README.md](file:///D:/Backup/Python/Competition/README.md) 为准，本文件只写这次升级新增的部分。
-深度链路结构见 `docs/GRAPH_REFACTOR.md`，排版见 `docs/PDF_REPORT.md`，提示词见 `docs/PROMPTS.md`，表格见 `docs/EXCEL_MIGRATION.md`。
+深度链路结构见 `docs/GRAPH_REFACTOR.md`，排版见 `docs/PDF_REPORT.md`，提示词见 `docs/PROMPTS.md`，表格见 `docs/EXCEL_MIGRATION.md`，
+3D 双引擎见 `docs/PYVISTA_HEADLESS.md`，数据编排（DataFlow）见 `docs/DATAFLOW.md`。
 
 ---
 
@@ -33,9 +34,10 @@ apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 fonts-noto-cjk
 
 ```bash
 cd D:/Backup/Python/Competition
-python -m pytest                 # 116 passed, 1 deselected（约 35s）
+python -m pytest                 # 155 passed, 1 deselected（约 40s）
 python -m pytest -m network -v   # 需要 Tavily key，默认不跑（会真扣额度）
 python -m pytest tests/unit/test_pdf_renderer.py -v
+python -m pytest tests/unit/test_dataflow.py -v   # 准入 / IR / 推荐 / 构建 / 五项校验 / 事件协议
 ```
 
 - 测试**不碰生产库**：`tests/integration` 全用替身 settings 与 `tmp_path`，
@@ -64,6 +66,10 @@ curl -s localhost:8100/health | python -m json.tool
 | `config.surface3d.engine` / `engine_effective` | 两者相同 | 不同就是回落了，`engine_note` 给原因；只看 `engine` 会被配置值骗到 |
 | `config.surface3d.pyvista_window_ok` | 启用 pyvista 时为 `true` | `null`=本次没启用 pyvista（未探测，不是失败）；`false`=VTK 建不出离屏窗口，装 `libgl1` |
 | `config.surface3d.cjk_font` | 非空 | 空串时 pyvista 图内一律 ASCII 标注，matplotlib 图内中文会是方块 → 装 `fonts-noto-cjk` |
+| `config.dataflow.scan_policy` | `degrade` | 装上 clamav 后才可切 `reject`（任务书原口径：扫描不可用一律拒绝）；没装就切 `reject` 会让所有上传被拒 |
+| `config.dataflow.scan_available` | 本机常为 `false` | `false` 时 `scan_engine=""` + `scan_reason` 给原因，事件里 `scan_status=skipped` 是**如实上报**，不是扫描失败 |
+| `config.dataflow.pipeline_version` / `ir_version` | `dataflow-1.0` / `ir-1.0` | 每个 `chart.json` 的 `spec.provenance` 里都带着，对不上就是产物与代码版本混用了 |
+| `config.limits.job_budget.dataflow` | 5 阶段合计 | 前端熔断与看门狗以它为准 |
 
 ## 4 排障
 
@@ -79,6 +85,14 @@ curl -s localhost:8100/health | python -m json.tool
 | 同一问题改了检索口径却没生效 | `/health` 的 `config.search` | 缓存 key 已编码口径，但仍可能命中 `SEARCH_CACHE_HOURS` 内的旧结果；调小或清缓存 |
 | 配了 `SURFACE3D_ENGINE=pyvista` 但图仍是 matplotlib 画的 | `config.surface3d.engine_effective` + 图片 `note` | `note` 里有「已改用 matplotlib」就是引擎侧失败（缺 libgl / 建不出窗口 / 取图为空），按第 3 节处置，别先改渲染代码 |
 | 3D 图里中文轴名整段消失 | 图内顶部有没有中文行；`config.surface3d.cjk_font` | VTK 的轴标题只认 arial/courier/times，中文只能走 `add_text(font_file=…)`；没中文字体文件时后端刻意只用 ASCII 并写进 `note`，不是 bug |
+| DataFlow 报「改后缀伪装」 | `chart.json` 的 `ir.security.detected_mime` 与 `mime_evidence` | 真是用户改错了后缀（常见：把 xlsx 改名成 csv）→ 让他改回来；真是我们判错 → 只有在这种情况下才动 `_SIGNATURES`/`expected_mime`，别放宽校验 |
+| DataFlow 出图点数比行数少 | `spec.aggregate.grouped` 与 `spec.missing` | `aggregate=none` 才逐行出点；饼图按定义强制按类别合并求和（note 里写明了）。缺失点以 null 存在 option 里、PNG 中被跳过并公告数量 |
+| DataFlow 五项校验有 ✗ | 悬浮窗「五项校验」逐项 detail + `spec.repair_log` | `unit`/`precision`/`axis`/`missing_zero`/`reproducible` 都是机械可修的，两轮内没修好才降级为 notice + 「结论待完善」节点。 ✗ 的产物仍可下载，但结论要人工复核 |
+| 悬浮窗停在「等待 X 返回…」不动 | 该事件的 `phase.awaiting_tool` 之后有没有 `tool.result` | 占位事件是刻意设计（工具参数阶段非流式）。真悬着就是该工具超时/异常：`tool.result` 的 `status=error` 里带中文原因，按对应 `NODE_TIMEOUT_*` 处置 |
+| PNG 每次渲染刷几十行 `findfont` 警告 | 是否有人往 `plt.rcParams["font.family"]` 塞了未安装字体名 | `jobs._png_font_stack()` 只写 matplotlib 真能解析到的名字（探测结果进程内缓存）；字体没装是 `fonts-noto-cjk` 的事，不是渲染代码的事 |
+| 刷新后悬浮窗退回线性视图、下载按钮没了 | `/api/jobs/{id}/status` 里有没有 `thinking` / `artifacts` | 终态任务的恢复只能靠快照（SSE 已不再连），`Jobs.tsx` 的 TERMINAL 分支必须把 `thinking`、`artifacts`、`elapsed_seconds` 都补上；快照有而页面没有才是前端问题 |
+| 「工具日志」行数比 `/status` 的 `console` 多 | `thinking.last_seq` 是否随快照返回 | 快照已折过的事件必须按 `seq<=lastSeq` 丢弃，否则 SSE 从 `from_seq=1` 重放时控制台会被拼两遍（节点/连线幂等，追加语义的只有控制台与 reasoning） |
+| 轴标签像「批 / 次」这样把列名拆了 | `ir.fields[].unit` 与 `spec.x.unit` | `extract_unit()` 对汉字单位要求前面有分隔符（`_tail_unit_ok`）；出现词尾误剥说明单位表加了不该加的词，宁可少剥也别拆列名 |
 
 ## 5 离线复现（不用启服务）
 
@@ -102,10 +116,12 @@ EXCEL_PARSER=stdlib
 REPORT_PREFACE=false
 SURFACE3D_ENGINE=matplotlib   # 3D 曲面退回唯一保底引擎，pyvista 装了也不用
 PDF_ENGINE=matplotlib        # 或直接 TAVILY_API_KEY= 关掉联网
+DATAFLOW_SCAN_POLICY=degrade # 装了 clamav 才会用 reject；degrade 只多一条 notice，不改判定逻辑
 docker compose up -d backend
 ```
 
 数据层零迁移：`job_events` / `files` / 报告目录的结构都没改，回滚不需要清库。
+DataFlow 的思考协议事件走同一张 `job_events`（`payload` 是自由 JSON），新增事件类型同样不需要迁移。
 唯一不可逆的是已经生成的 PDF 产物——它们只按 `REPORT_RETAIN_HOURS` 过期清理。
 
 ## 7 安全红线（每次交付都重申）

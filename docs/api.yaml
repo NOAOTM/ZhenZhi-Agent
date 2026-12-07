@@ -71,6 +71,21 @@ paths:
                           pyvista_window_ok: { type: boolean, nullable: true, description: VTK 能否建出离屏渲染窗口；null=本次没启用 pyvista，未探测 }
                           pyvista_window_type: { type: string, description: 渲染窗口类名，用于区分 GPU / llvmpipe / 建不出窗口 }
                           cjk_font: { type: string, description: 探到的中文字体名，空串=图内中文会是方块（pyvista 侧没字体时改用 ASCII 标注） }
+                      dataflow:
+                        type: object
+                        description: DataFlow 编排器自述（docs/DATAFLOW.md）——政策与扫描器事实，前端不猜、运维不用翻日志
+                        properties:
+                          pipeline_version: { type: string, description: 如 dataflow-1.0，写进每个 spec 的可复现指纹 }
+                          ir_version: { type: string, description: IR 结构版本，spec 与产物同时携带 }
+                          spec_version: { type: string }
+                          phases: { type: array, items: { type: string }, description: intake/parse/recommend/build/verify，与 STEP_PLANS 逐字一致 }
+                          scan_policy: { type: string, enum: [degrade, reject], description: reject=任务书原口径（扫描不可用一律拒绝），需先装 clamav }
+                          scan_engine: { type: string, description: clamscan/clamdscan/自定义命令名，空串=没探到 }
+                          scan_available: { type: boolean, description: 探到可用扫描器才 true；false 时扫描状态只会是 skipped，不会被谎报成 available }
+                          scan_reason: { type: string, description: 探不到扫描器时的中文原因 }
+                          max_rows: { type: integer, description: 解析行数上限，超出即 quality.truncated=true }
+                          max_bytes: { type: integer, description: 单文件字节上限 }
+                          charts: { type: array, items: { type: string }, description: 只列真能同时出 option 与位图的四种图型 }
                       pdf:
                         type: object
                         description: 启动时探一次报告目录（不在每次请求里探），PDF 降级原因可直接读
@@ -248,7 +263,7 @@ paths:
               type: object
               required: [kind, payload]
               properties:
-                kind: { type: string, enum: [chat, image, surface3d, lit-guide, chart, knowledge-front, food, inspiration, research] }
+                kind: { type: string, enum: [chat, image, surface3d, lit-guide, chart, knowledge-front, food, inspiration, research, dataflow] }
                 payload:
                   type: object
                   properties:
@@ -286,9 +301,21 @@ paths:
                     cmap: { type: string, maxLength: 40, default: viridis }
                     view_elev: { type: number, default: 28.0 }
                     view_azim: { type: number, default: -60.0 }
+                    # kind=dataflow（模块十三：DataFlow Orchestrator）：file_id 必填 + 可选口径
+                    #   后端按 Magic Bytes 判真实类型，解析成统一 IR，再推荐图型、构建 spec、跑五项校验。
+                    #   整条链路确定性、不调大模型（任务书「不得编造数据」）。详见 docs/DATAFLOW.md。
+                    chart_type: { type: string, enum: [line, bar, scatter, pie], default: "" }
+                    # 留空 = 用规则首选；指定值被规则排除时改用置信度最高者并下发 notice + 图上「结论待完善」节点
+                    # 聚合只在单元格原文上用 Decimal 计算，仅渲染时舍入；none = 逐行出点（不替用户求和）
+                    aggregate: { type: string, enum: [none, mean, sum, min, max], default: none }
+                    # source = 保持文件行序（默认，不引入排序暗示）；缺失点排序时固定排末尾
+                    sort: { type: string, enum: [source, asc, desc, x_asc], default: source }
+                    # top_n 截断聚合后的类别数（0 = 不截断）；title 留空则用「Y vs X」
+                    top_n: { type: integer, minimum: 0, maximum: 500, default: 0 }
+                    title: { type: string, maxLength: 120, default: "" }
       responses:
         "200": { description: "{id, budget_seconds}：budget_seconds = 该任务 kinds/module 对应的整任务熔断预算，前端据此设超时" }
-        "422": { description: module/level/model_override/file_ids 非法，或 kind=image 时 prompt 少于 2 字 }
+        "422": { description: module/level/model_override/file_ids 非法，kind=image 时 prompt 少于 2 字，或 kind=dataflow 时缺 file_id / chart_type 不在 line|bar|scatter|pie }
   /api/jobs/{id}/events:
     get:
       summary: SSE 事件流（?from_seq=N 续传，支持断线重连）
@@ -299,6 +326,22 @@ paths:
             {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
              stepIndex, stepTotal, elapsed, message}
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}
+            kind=dataflow 另发「思考过程」协议事件（每行一个 data: {...}，前端 lib/thinking.ts 增量折叠）：
+            {type:"step.start", step, phase(intake|parse|recommend|build|verify), title, parent, relation, ts}
+            {type:"thinking.delta", step, phase, delta, confidence}
+            {type:"tool.call", tool, call_id, args} → 紧接
+            {type:"phase.awaiting_tool", tool, call_id, reason}（工具参数阶段非流式，必须先给占位事件）→
+            {type:"tool.result", tool, call_id, status(ok|error), summary, latency_ms}
+            {type:"graph.node", id, kind(phase|candidate|check|gap|pending|answer), title, summary, status, confidence}
+            {type:"graph.edge", from, to, label(目标细化|归因|实现方案|方案整合|上下文支持|技术可行性|扩展能力|最终回答|通过|排除|信息缺失|待复核), status}
+            {type:"ir.ready", dataset_id, ir_version, fields, quality, profile, row_count}
+            {type:"chart.candidates", candidates[], excluded[], x_field, y_field, note}
+            {type:"chart.spec", spec, echarts_option}
+            {type:"verify.result", retry, checks[{id,name,passed,detail}], fixes, passed, summary}
+            {type:"step.end", step, phase, decision, ts}
+            {type:"final", chart_id, download_url, json_url, chart_type, spec, echarts_option, verify, notices, dataset_id}
+            {type:"error", step, code, message, recoverable} —— recoverable=true 时前端不终止流，只转成 notice
+            （E_NO_FILE / E_INTAKE_REJECTED / E_PARSE_EMPTY / E_PARSE_CRASH / E_NO_CANDIDATE）
             etaSeconds 取值优先级：本次任务该步骤的实测耗时 > step_stats 表的指数平滑均值（样本≥3 才采信）
             > 代码内置估算表。步骤完成时把真实耗时写回 step_stats。
             任务状态机只有四个终态：pending → running → (done | error | timeout | cancelled)。
@@ -314,7 +357,10 @@ paths:
       summary: 折叠后的任务快照（前端本地无 job 时用于恢复进度面板）
       responses:
         "200":
-          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,budget_seconds,content_chars}；job_id 为空或不存在一律 404，前端不得对空 id 轮询（连续 3 次 404 即停表）"
+          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,budget_seconds,content_chars}；job_id 为空或不存在一律 404，前端不得对空 id 轮询（连续 3 次 404 即停表）。
+            kind=dataflow 额外带 thinking:{nodes,edges,console,ir,candidates,spec,echarts_option,verify,final,phases,last_seq}——
+            由 fold_thinking(events) 从同一批事件折叠，节点/连线是幂等 upsert，SSE 断线或事件重放都得到同一张逻辑图。
+            last_seq 是快照折到第几号事件；控制台与 reasoning 是追加语义，前端据此丢弃 seq<=last_seq 的重放事件。"
 
   # ===== 模块十：深度联网文献分析（传输层复用上面的 jobs/SSE，kind=research） =====
   /api/advanced-research:

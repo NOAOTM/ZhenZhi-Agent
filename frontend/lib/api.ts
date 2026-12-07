@@ -226,7 +226,7 @@ export async function savePrefs(p: Prefs): Promise<Prefs> {
 }
 
 export type JobKind = 'chat' | 'lit-guide' | 'chart' | 'knowledge-front' | 'food' | 'inspiration'
-  | 'image' | 'surface3d' | 'research';
+  | 'image' | 'surface3d' | 'research' | 'dataflow';
 /** timeout = 后端节点超时/看门狗回收；cancelled = 用户取消。两者都必须让前端停表。 */
 export type JobStatus = 'running' | 'done' | 'error' | 'timeout' | 'cancelled';
 
@@ -305,6 +305,9 @@ export interface JobStatusInfo {
   /** 后端该任务实际采用的墙上预算（秒），用于前端熔断与进度面板提示 */
   budget_seconds?: number | null;
   content_chars?: number | null;
+  /** DataFlow 任务的思考协议快照（backend fold_thinking 的原样输出），老 kind 不带。
+   *  结构见 lib/thinking.ts 的 ThinkGraph；这里保持松类型以免 api ↔ thinking 互相引用。 */
+  thinking?: Record<string, unknown> | null;
 }
 
 export interface Stats {

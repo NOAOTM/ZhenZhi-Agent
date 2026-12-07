@@ -5,6 +5,10 @@
   链路 B / 本文件：离散 (x,y,z) 点 -> griddata 插值平滑 -> plot_surface，同输入必同输出。
 带坐标轴的科学图**禁止**走 sd-cpp，本文件也**绝不**碰 sd-cpp 的任何代码与配置。
 
+渲染引擎由 SURFACE3D_ENGINE 选择（matplotlib | pyvista，默认 matplotlib）：两个引擎共用
+同一条「清洗 -> 插值」数值链路，只换画法；pyvista 缺库或缺 libgl 时透明回落并在 note 留痕。
+无头渲染的选型依据与实测报告在 tools/pyvista-headless/，接入说明在 docs/PYVISTA_HEADLESS.md。
+
 三条活命约束（4 核 8G 无 GPU 容器）：
   1. `matplotlib.use("Agg")` 必须在 `import pyplot` 之前执行，否则无 display 直接崩；
   2. 每张图结束必须 `plt.close(fig)` 并释放大数组，否则连续请求把 8G 内存吃光；
@@ -46,6 +50,22 @@ except Exception as exc:                        # ImportError / 原生库缺失�
     _IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
     logger.error("3D 曲面渲染依赖不可用，/api/generate-3d-surface 将返回中文错误：%s", _IMPORT_ERROR)
 
+# pyvista/VTK 是**可选**的第二引擎（SURFACE3D_ENGINE=pyvista）：老镜像没装也照常启动，
+# 渲染时透明回落 matplotlib。探测放在模块级是有意的——import pyvista 会拉起整个 VTK，
+# 每次请求再试一次会把 90 秒超时预算白吃掉，启动时一次性判定就够。
+try:
+    import pyvista as _pv
+
+    _HAVE_PV = True
+    _PV_IMPORT_ERROR = ""
+    _PV_VERSION = str(getattr(_pv, "__version__", "") or "")
+except Exception as exc:                        # 缺包 / 缺 libgl / VTK 自身崩，都按不可用处理
+    _pv = None                                  # type: ignore[assignment]
+    _HAVE_PV = False
+    _PV_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+    _PV_VERSION = ""
+    logger.info("pyvista 不可用，3D 曲面只用 matplotlib：%s", _PV_IMPORT_ERROR)
+
 # 输入与资源的硬上限：越界的请求根本进不了 matplotlib
 MIN_POINTS = 4
 MAX_POINTS = 20000
@@ -53,9 +73,28 @@ MAX_GRID = 200
 MIN_GRID = 8
 DEFAULT_GRID = 120
 _CHAIN = ("cubic", "linear", "nearest")         # 2.2 的降级链顺序
+_ENGINES = ("matplotlib", "pyvista")            # SURFACE3D_ENGINE 的合法取值
+_pv_probe: dict[str, Any] | None = None         # VTK 离屏窗口的一次性探测缓存
 
 _cfg: dict[str, Any] = {"timeout": 90.0, "dpi": 300, "default_grid": DEFAULT_GRID,
-                        "max_points": MAX_POINTS, "concurrency": 2}
+                        "max_points": MAX_POINTS, "concurrency": 2,
+                        "engine": "matplotlib", "engine_effective": "matplotlib",
+                        "engine_note": ""}
+
+
+def _resolve_engine(raw: Any) -> tuple[str, str, str]:
+    """把 SURFACE3D_ENGINE 拆成（请求值 / 实际生效值 / 回落原因）三件套。
+
+    必须三件都留痕：只报「配置了 pyvista」而实际用 matplotlib 画图，等于骗运维。
+    """
+    want = str(raw or "matplotlib").strip().lower()
+    if want not in _ENGINES:
+        return want, "matplotlib", (f"SURFACE3D_ENGINE={want or '（空）'} 不是合法取值"
+                                    f"（可选 {'/'.join(_ENGINES)}），本次按 matplotlib 跑")
+    if want == "pyvista" and not _HAVE_PV:
+        return want, "matplotlib", (f"请求 pyvista 但导入失败，已回落 matplotlib"
+                                    f"（{_PV_IMPORT_ERROR}）")
+    return want, want, ""
 
 
 def configure(settings) -> None:
@@ -63,6 +102,7 @@ def configure(settings) -> None:
     global _cfg
     grid = int(getattr(settings, "surface3d_grid", DEFAULT_GRID) or DEFAULT_GRID)
     conc = int(min(4, max(1, int(getattr(settings, "surface3d_concurrency", 2) or 2))))
+    want, eff, note = _resolve_engine(getattr(settings, "surface3d_engine", "matplotlib"))
     _cfg = {
         "timeout": float(max(10, int(getattr(settings, "surface3d_timeout", 90) or 90))),
         "dpi": int(min(600, max(80, int(getattr(settings, "surface3d_dpi", 300) or 300)))),
@@ -70,25 +110,119 @@ def configure(settings) -> None:
         "max_points": int(min(MAX_POINTS, max(64, int(getattr(settings, "surface3d_max_points",
                                                               MAX_POINTS) or MAX_POINTS)))),
         "concurrency": conc,
+        "engine": want, "engine_effective": eff, "engine_note": note,
     }
     _gate.reset(conc)
-    logger.info("3D 曲面渲染已配置 available=%s timeout=%.0fs dpi=%d grid=%d 上限=%d 点/%d 并发",
-                _HAVE_STACK, _cfg["timeout"], _cfg["dpi"], _cfg["default_grid"],
+    if note:
+        logger.warning("3D 曲面引擎回落：%s", note)
+    logger.info("3D 曲面渲染已配置 engine=%s(生效=%s) available=%s pyvista=%s "
+                "timeout=%.0fs dpi=%d grid=%d 上限=%d 点/%d 并发",
+                want, eff, _HAVE_STACK, _PV_VERSION or "未装",
+                _cfg["timeout"], _cfg["dpi"], _cfg["default_grid"],
                 _cfg["max_points"], _cfg["concurrency"])
 
 
+def _pv_render_window(plotter) -> Any:
+    """取渲染窗口对象：pyvista 0.49 里 render_window 是**属性**，老版本是方法。
+
+    真 VTK 实测过：把它当方法调会 TypeError，探测失败 → 整条 pyvista 路径永远静默回落，
+    这种「看起来兼容其实从没启用」的状态必须靠两种形态都接住来避免。
+    """
+    rw = getattr(plotter, "render_window", None)
+    return rw() if callable(rw) else rw
+
+
+def _pv_window_probe() -> dict:
+    """一次性确认 VTK 真能建出离屏渲染窗口（缺 libgl 的镜像只会在这一步暴露）。
+
+    结果缓存：建渲染窗口是几百毫秒的活儿，不能挂在 /health 的每次调用上。
+    """
+    global _pv_probe
+    if _pv_probe is not None:
+        return _pv_probe
+    info: dict[str, Any] = {"window_ok": False, "window_type": "", "error": ""}
+    if not _HAVE_PV:
+        info["error"] = _PV_IMPORT_ERROR or "pyvista 未安装"
+        _pv_probe = info
+        return info
+    plotter = None
+    try:
+        _pv.OFF_SCREEN = True                   # 与渲染路径同一口径，探测通过≈渲染可用
+        plotter = _pv.Plotter(off_screen=True, window_size=(64, 64))
+        win = _pv_render_window(plotter)
+        if win is None:
+            raise RuntimeError("Plotter 未暴露 render_window 公开属性")
+        info["window_type"] = type(win).__name__
+        info["window_ok"] = True
+    except Exception as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        logger.error("VTK 离屏渲染窗口探测失败，3D 曲面将回落 matplotlib：%s", info["error"])
+    finally:
+        if plotter is not None:
+            try:
+                plotter.close()
+            except Exception:                   # 关不掉也不能把探测判成崩溃
+                pass
+    _pv_probe = info
+    return info
+
+
 def status() -> dict:
-    return {"engine": "scipy+matplotlib", "backend": "Agg", "available": _HAVE_STACK,
+    probe = _pv_window_probe() if _cfg["engine_effective"] == "pyvista" else {}
+    return {"engine": _cfg["engine"], "engine_effective": _cfg["engine_effective"],
+            "engine_note": _cfg["engine_note"],
+            "backend": "Agg", "available": _HAVE_STACK,
             "error": _IMPORT_ERROR, "timeout_seconds": int(_cfg["timeout"]),
             "dpi": _cfg["dpi"], "default_grid": int(_cfg["default_grid"]),
             "max_grid": MAX_GRID, "max_points": int(_cfg["max_points"]),
             "concurrency": int(_cfg["concurrency"]),
+            # pyvista 侧只报能核实的事实：版本、能否建窗口、窗口类型。没探测过就留空。
+            "pyvista_available": _HAVE_PV, "pyvista_version": _PV_VERSION,
+            "pyvista_error": _PV_IMPORT_ERROR,
+            "pyvista_window_ok": bool(probe.get("window_ok")) if probe else None,
+            "pyvista_window_type": probe.get("window_type", "") if probe else "",
             # 容器里到底有没有吃到 fonts-noto-cjk，运维只需看 /health 这一个字段
             "cjk_font": _apply_fonts() if _HAVE_STACK else ""}
 
 
 class SurfaceError(ValueError):
     """可以被翻译成中文提示的渲染失败——继承 ValueError 让 jobs 的 _run 也能收口。"""
+
+
+class _EngineError(SurfaceError):
+    """引擎本身的问题（库缺失、建不出渲染窗口、截图为空）——这类失败能被 matplotlib 兜底。
+
+    数据问题仍然抛普通 SurfaceError：换引擎救不了坏数据，兜底只是把同一句错误再算一遍。
+    """
+
+
+# --------------------------------------------------------------------- 数值准备
+
+def _prepare_surface(x, y, z, method: str, grid_resolution: int, cmap: str) -> dict[str, Any]:
+    """引擎无关的数值段：清洗 -> 建网格 -> 插值降级链 -> 配色兜底。
+
+    两个引擎必须共用这一段，否则同一个 CSV 在 matplotlib 和 pyvista 下会得到不同的曲面，
+    用户就无从判断哪张才代表数据——换引擎只能换画法，不能换数值。
+    """
+    max_points = int(_cfg.get("max_points") or MAX_POINTS)
+    xs, ys, zs, dropped = _clean(x, y, z, max_points)
+    Xg, Yg = _grid(int(grid_resolution or _cfg["default_grid"]), xs, ys)
+    Zg, used, filled, note = _interpolate(xs, ys, zs, Xg, Yg, method, max_points)
+    # 三次样条在稀疏采样上会过冲（边界翘成"鳍"），画面平滑但不等于数据。
+    # 与其悄悄换成 linear 假装没事，不如把风险写进 note 让用户自己决定。
+    if used == "cubic" and len(xs) < 30:
+        note = "；".join(v for v in (note, f"只有 {len(xs)} 个采样点，三次样条可能在边界过冲，"
+                                        "建议改用 linear 或补采样") if v)
+    cmap_used = str(cmap or "viridis")
+    try:
+        matplotlib.colormaps[cmap_used]
+    except Exception:
+        logger.warning("未知 colormap=%s，回退 viridis", cmap_used)
+        cmap_used = "viridis"
+        note = "；".join(v for v in (note, f"配色 {cmap} 不存在，已改用 viridis") if v)
+    return {"xs": xs, "Xg": Xg, "Yg": Yg, "Zg": Zg, "method_used": used,
+            "filled": int(filled), "dropped": int(dropped), "note": note,
+            "cmap_used": cmap_used, "grid": int(grid_resolution or _cfg["default_grid"])}
 
 
 # --------------------------------------------------------------------- 数据清洗
@@ -239,24 +373,11 @@ def generate_smooth_3d_surface(x, y, z, output_path,
         raise SurfaceError("服务端缺少 scipy/numpy/matplotlib，请重建后端镜像后再试"
                            f"（导入错误：{_IMPORT_ERROR}）")
     t0 = time.monotonic()
-    max_points = int(_cfg.get("max_points") or MAX_POINTS)
-    xs, ys, zs, dropped = _clean(x, y, z, max_points)
-    Xg, Yg = _grid(int(grid_resolution or _cfg["default_grid"]), xs, ys)
-    Zg, used, filled, note = _interpolate(xs, ys, zs, Xg, Yg, method, max_points)
-    # 三次样条在稀疏采样上会过冲（边界翘成"鳍"），画面平滑但不等于数据。
-    # 与其悄悄换成 linear 假装没事，不如把风险同时写进 note 和图内角标，让用户自己决定。
-    sparse_cubic = used == "cubic" and len(xs) < 30
-    if sparse_cubic:
-        note = "；".join(v for v in (note, f"只有 {len(xs)} 个采样点，三次样条可能在边界过冲，"
-                                        "建议改用 linear 或补采样") if v)
-
-    cmap_used = str(cmap or "viridis")
-    try:
-        matplotlib.colormaps[cmap_used]
-    except Exception:
-        logger.warning("未知 colormap=%s，回退 viridis", cmap_used)
-        cmap_used = "viridis"
-        note = "；".join(v for v in (note, f"配色 {cmap} 不存在，已改用 viridis") if v)
+    d = _prepare_surface(x, y, z, method, grid_resolution, cmap)
+    Xg, Yg, Zg = d["Xg"], d["Yg"], d["Zg"]
+    xs, used, filled = d["xs"], d["method_used"], d["filled"]
+    note, cmap_used, dropped = d["note"], d["cmap_used"], d["dropped"]
+    grid_resolution = d["grid"]
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -318,6 +439,219 @@ def generate_smooth_3d_surface(x, y, z, output_path,
         "image_url": f"/api/images/{name}",
         "grid_shape": (int(grid_resolution), int(grid_resolution)),
         "method_used": used,
+        "engine_used": "matplotlib",
+        "points_used": int(len(xs)),
+        "dropped_points": int(dropped),
+        "extrapolated_cells": int(filled),
+        "cmap_used": cmap_used,
+        "note": note,
+        "elapsed_seconds": round(cost, 2),
+    }
+
+
+# ------------------------------------------------------------- 引擎二：pyvista/VTK
+
+_PV_MAX_WINDOW = (2400, 1800)       # VTK 的 window_size 就是真实像素，不像 matplotlib 还能靠 dpi 压
+
+
+def _has_cjk(text: Any) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in str(text or ""))
+
+
+def _pv_window_size(dpi: int | None) -> tuple[int, int]:
+    """按 matplotlib 那套 8x6 英寸口径换算像素，再夹到显存/内存扛得住的范围。
+
+    4 核 8G 无 GPU：300dpi 已经是 2400x1800，再大就是拿软渲染换 OOM。
+    """
+    d = int(dpi or _cfg["dpi"])
+    return (max(640, min(_PV_MAX_WINDOW[0], int(8 * d))),
+            max(480, min(_PV_MAX_WINDOW[1], int(6 * d))))
+
+
+def _pv_camera(view_elev: float, view_azim: float, bounds, center) -> tuple[Any, ...]:
+    """把 matplotlib 的 (elev, azim) 译成 VTK 的机位三元组，两个引擎视角对齐才可比。"""
+    dx = max(float(bounds[1] - bounds[0]), 1e-6)
+    dy = max(float(bounds[3] - bounds[2]), 1e-6)
+    dz = max(float(bounds[5] - bounds[4]), 1e-6)
+    dist = 2.6 * math.sqrt(dx * dx + dy * dy + dz * dz)      # 含 perspective 余量
+    elev = math.radians(max(-89.0, min(89.0, float(view_elev))))
+    azim = math.radians(float(view_azim))
+    return (center[0] + dist * math.cos(elev) * math.cos(azim),
+            center[1] + dist * math.cos(elev) * math.sin(azim),
+            center[2] + dist * math.sin(elev))
+
+
+def _pv_screenshot(plotter, out: Path) -> bool:
+    """主路径 plotter.screenshot，失败再走 vtkWindowToImageFilter —— 与工具包 compat.py 同口径。
+
+    两条路都不通就返回 False 并清掉半成品：宁可报「没出图」，也不留一张空 PNG 冒充成功。
+    """
+    try:
+        out.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        plotter.screenshot(str(out))
+    except Exception as exc:
+        logger.warning("plotter.screenshot 失败，改用 VTK 原生取图：%s: %s", type(exc).__name__, exc)
+    if out.is_file() and out.stat().st_size > 1024:
+        return True
+    try:
+        from vtkmodules.vtkIOImage import vtkPNGWriter
+        from vtkmodules.vtkRenderingCore import vtkWindowToImageFilter
+
+        plotter.render()
+        w2i = vtkWindowToImageFilter()
+        w2i.SetInput(_pv_render_window(plotter))
+        w2i.ReadFrontBufferOff()                # 离屏必须读后台缓冲，否则拿到空白（工具包同口径）
+        w2i.Update()
+        writer = vtkPNGWriter()
+        writer.SetFileName(str(out))
+        writer.SetInputConnection(w2i.GetOutputPort())
+        writer.Write()
+    except Exception as exc:
+        logger.error("VTK 原生取图同样失败：%s: %s", type(exc).__name__, exc)
+    if out.is_file() and out.stat().st_size > 1024:
+        return True
+    try:
+        out.unlink(missing_ok=True)             # 0 字节的半成品不能留在 /data/images 里当产物
+    except OSError:
+        pass
+    return False
+
+
+def _pv_text_font() -> str:
+    """给 VTK 的 2D 文字找一个真实存在的中文字体**文件**，返回路径（空串=没有）。
+
+    真 VTK 实测（pyvista 0.49.3 / VTK 9.7）：
+      * `global_theme.font.family = "Microsoft YaHei"` 直接 ValueError——族名只认 arial/courier/times；
+      * `show_bounds(xtitle="水胶比")` 不报错但汉字整段消失（VTK 轴标题走受限族名）；
+      * `add_text(..., font_file=<ttf 路径>)` 汉字完整渲染。
+    所以中文只能走 font_file，且轴标题必须挪到顶部的 add_text 行里。
+    """
+    name = _apply_fonts()                       # matplotlib 侧已经扫过一遍，别重复扫
+    if not name:
+        return ""
+    try:
+        from matplotlib import font_manager
+
+        path = Path(font_manager.findfont(font_manager.FontProperties(family=name),
+                                         fallback_to_default=False))
+    except Exception as exc:
+        logger.warning("解析不到中文字体文件，3D 图内只用 ASCII 标注：%s: %s",
+                       type(exc).__name__, exc)
+        return ""
+    return str(path) if path.is_file() else ""
+
+
+def generate_smooth_3d_surface_pyvista(x, y, z, output_path,
+                                       method: str = "cubic",
+                                       grid_resolution: int = DEFAULT_GRID,
+                                       title: str = "", xlabel: str = "X", ylabel: str = "Y",
+                                       zlabel: str = "Z", cmap: str = "viridis",
+                                       view_elev: float = 28.0, view_azim: float = -60.0,
+                                       dpi: int | None = None) -> dict:
+    """同一份数值准备，改用 VTK 离屏渲染成 PNG；返回结构与 matplotlib 版完全同形。
+
+    引擎侧的任何失败都抛 _EngineError，交给 render_surface 兜底回 matplotlib——
+    数值段失败（数据不够、越界）抛 SurfaceError，那种问题换引擎也解决不了。
+    """
+    if not _HAVE_PV:
+        raise _EngineError(f"pyvista 不可用（{_PV_IMPORT_ERROR}）")
+    t0 = time.monotonic()
+    d = _prepare_surface(x, y, z, method, grid_resolution, cmap)
+    Xg, Yg, Zg = d["Xg"], d["Yg"], d["Zg"]
+    xs, used, filled = d["xs"], d["method_used"], d["filled"]
+    note, cmap_used, dropped = d["note"], d["cmap_used"], d["dropped"]
+    grid_resolution = d["grid"]
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    probe = _pv_window_probe()
+    if not probe["window_ok"]:
+        raise _EngineError(f"VTK 建不出离屏渲染窗口（{probe['error'] or probe['window_type']}）")
+
+    font_file = _pv_text_font()
+    cjk_ok = bool(font_file)
+    if not cjk_ok and any(_has_cjk(v) for v in (title, xlabel, ylabel, zlabel)):
+        note = "；".join(v for v in (note, "系统里没有可用的中文字体文件（容器需安装 fonts-noto-cjk），"
+                                        "3D 图内标注已改用英文，中文标签见图片说明") if v)
+
+    def _axis(value: Any, dflt: str) -> str:
+        """轴标题只能用 ASCII：show_bounds 没有 font_file 通道，汉字在那里会被整段丢掉。"""
+        s = str(value or dflt)[:40]
+        return s if not _has_cjk(s) else dflt
+
+    def _name(value: Any) -> str:
+        return str(value or "")[:24]
+
+    plotter = None
+    try:
+        _pv.OFF_SCREEN = True                                  # 声明一：全局开关
+        mesh = _pv.StructuredGrid(Xg, Yg, Zg)
+        # 标量数组名固定用 ASCII 的 "Z"：色表标题就是数组名，中文会渲染成空白（工具包实测）。
+        mesh["Z"] = np.asarray(Zg, dtype=np.float64).ravel()
+        plotter = _pv.Plotter(off_screen=True, window_size=_pv_window_size(dpi))   # 声明二
+        try:
+            plotter.add_mesh(mesh, scalars="Z", cmap=cmap_used, show_edges=False,
+                             show_scalar_bar=False, lighting=True)
+        except Exception as exc:
+            raise _EngineError(f"pyvista 配色 {cmap_used} 不被接受：{type(exc).__name__}: {exc}") from exc
+        # 色表竖排放右侧：默认的底部横条会压住 Z 轴刻度（实测），
+        # 且不加标题——0.49 的 add_scalar_bar(title=...) 会把标题画进刻度数字同一行（工具包实测）
+        plotter.add_scalar_bar(vertical=True, position_x=0.90, position_y=0.20,
+                               height=0.6, n_labels=5)
+        # pyvista 0.49 没有 add_bounds_axes，轴与刻度走 show_bounds；
+        # location="outer" 把轴推到包围盒外侧，否则刻度数字会压在曲面上（实测重叠不可读）
+        plotter.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
+                            ztitle=_axis(zlabel, "Z"), fmt="%.3g", location="outer")
+        caps: list[str] = []
+        if title and (cjk_ok or not _has_cjk(title)):
+            # 没中文字体时 VTK 把汉字画成空白，宁可不写标题，也不留一行看不懂的方块
+            caps.append(str(title)[:80])
+        if cjk_ok:
+            # 中文轴名挪进顶部文字行：add_text 有 font_file 通道，show_bounds 没有
+            pairs = [f"{a}={_name(v)}" for a, v in
+                     (("X", xlabel), ("Y", ylabel), ("Z", zlabel)) if _has_cjk(v)]
+            if pairs:
+                caps.append("   ".join(pairs))
+        if filled:
+            caps.append(f"边界外 {filled} 格为外推" if cjk_ok else f"extrapolated: {filled} cells")
+        text = "\n".join(caps)
+        if text:
+            kw = {"font_file": font_file} if font_file else {}
+            plotter.add_text(text, position="upper_edge", font_size=13, color="#222222", **kw)
+        bounds = list(mesh.bounds)
+        center = ((bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2,
+                  (bounds[4] + bounds[5]) / 2)
+        plotter.camera_position = _pv_camera(view_elev, view_azim, bounds, center)
+        plotter.reset_camera()
+        if not _pv_screenshot(plotter, out):                   # 声明三：只走 screenshot/原生取图，绝不 plot()
+            raise _EngineError("pyvista 未产出非空 PNG（screenshot 与 VTK 原生取图都失败）")
+    except SurfaceError:
+        raise
+    except Exception as exc:
+        raise _EngineError(f"pyvista 渲染失败：{type(exc).__name__}: {exc}") from exc
+    finally:
+        if plotter is not None:
+            try:
+                plotter.close()
+            except Exception as exc:
+                logger.warning("pyvista Plotter 关闭异常（不影响已产出的图）：%s: %s",
+                               type(exc).__name__, exc)
+        del Xg, Yg, Zg
+
+    cost = time.monotonic() - t0
+    if not out.is_file() or out.stat().st_size < 1024:
+        raise _EngineError("pyvista 的 PNG 落盘校验失败，渲染未真正产出图片")
+    logger.info("3D 曲面完成 engine=pyvista points=%d grid=%dx%d method=%s size=%s cost=%.2fs",
+                len(xs), grid_resolution, grid_resolution, used,
+                storage.human_size(out.stat().st_size), cost)
+    return {
+        "image_url": f"/api/images/{out.name}",
+        "grid_shape": (int(grid_resolution), int(grid_resolution)),
+        "method_used": used,
+        "engine_used": "pyvista",
         "points_used": int(len(xs)),
         "dropped_points": int(dropped),
         "extrapolated_cells": int(filled),
@@ -461,12 +795,28 @@ async def render_surface(uid: str, req: Surface3DRequest) -> dict:
 
     def _run() -> dict:
         # 闸门在工作线程里：超时后线程仍会跑完，靠排队而不是靠杀线程兜底
+        kwargs = dict(method=req.method, grid_resolution=int(req.grid_resolution),
+                      title=req.title, xlabel=req.xlabel, ylabel=req.ylabel,
+                      zlabel=req.zlabel, cmap=req.cmap,
+                      view_elev=req.view_elev, view_azim=req.view_azim)
         with _gate:
-            return generate_smooth_3d_surface(
-                req.x, req.y, req.z, path, method=req.method,
-                grid_resolution=int(req.grid_resolution),
-                title=req.title, xlabel=req.xlabel, ylabel=req.ylabel, zlabel=req.zlabel,
-                cmap=req.cmap, view_elev=req.view_elev, view_azim=req.view_azim)
+            if _cfg["engine_effective"] != "pyvista":
+                return generate_smooth_3d_surface(req.x, req.y, req.z, path, **kwargs)
+            try:
+                return generate_smooth_3d_surface_pyvista(req.x, req.y, req.z, path, **kwargs)
+            except _EngineError as exc:
+                # 兜底必须留痕：图确实是 matplotlib 画的，就不能对外说成 pyvista 出的图
+                logger.error("pyvista 渲染未成功，已回落 matplotlib：%s", exc)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                info = generate_smooth_3d_surface(req.x, req.y, req.z, path, **kwargs)
+                info["engine_fallback_reason"] = str(exc)[:200]
+                info["note"] = "；".join(v for v in (
+                    info.get("note"),
+                    f"pyvista 引擎本次不可用（{str(exc)[:120]}），已改用 matplotlib 出图") if v)
+                return info
 
     timeout = float(_cfg["timeout"])
     n = len(req.x or [])

@@ -61,6 +61,9 @@ curl -s localhost:8100/health | python -m json.tool
 | `pdf.preface` | `true` | 目录页码错位时先关成 `false` 再排查 |
 | `pdf.reports_writable` | `true` | `reports_error` 里是给用户的中文原因（挂载权限/磁盘） |
 | `limits.job_budget.research` | deep 档约 900s | 前端熔断与看门狗都以它为准，改节点超时会自动跟着算 |
+| `config.surface3d.engine` / `engine_effective` | 两者相同 | 不同就是回落了，`engine_note` 给原因；只看 `engine` 会被配置值骗到 |
+| `config.surface3d.pyvista_window_ok` | 启用 pyvista 时为 `true` | `null`=本次没启用 pyvista（未探测，不是失败）；`false`=VTK 建不出离屏窗口，装 `libgl1` |
+| `config.surface3d.cjk_font` | 非空 | 空串时 pyvista 图内一律 ASCII 标注，matplotlib 图内中文会是方块 → 装 `fonts-noto-cjk` |
 
 ## 4 排障
 
@@ -74,6 +77,8 @@ curl -s localhost:8100/health | python -m json.tool
 | Tavily 4xx | 日志 `SearchError` 的分类 | key 无效 / 额度用尽 / 超时是三类不同提示，`TAVILY_TIMEOUT` 可调；并发由 `TAVILY_CONCURRENCY` 夹住 |
 | 换模型后第一次调用特别慢 | 日志换模记录；`llm_first_budget()` | 首 token 红线 = `LLM_FIRST_TOKEN_SECONDS + LLM_LOAD_ALLOWANCE`（60+150s），别把它调小 |
 | 同一问题改了检索口径却没生效 | `/health` 的 `config.search` | 缓存 key 已编码口径，但仍可能命中 `SEARCH_CACHE_HOURS` 内的旧结果；调小或清缓存 |
+| 配了 `SURFACE3D_ENGINE=pyvista` 但图仍是 matplotlib 画的 | `config.surface3d.engine_effective` + 图片 `note` | `note` 里有「已改用 matplotlib」就是引擎侧失败（缺 libgl / 建不出窗口 / 取图为空），按第 3 节处置，别先改渲染代码 |
+| 3D 图里中文轴名整段消失 | 图内顶部有没有中文行；`config.surface3d.cjk_font` | VTK 的轴标题只认 arial/courier/times，中文只能走 `add_text(font_file=…)`；没中文字体文件时后端刻意只用 ASCII 并写进 `note`，不是 bug |
 
 ## 5 离线复现（不用启服务）
 
@@ -95,6 +100,7 @@ python -m app.agent.cli --query "..." --file "D:/data/文献.pdf" -v            
 RESEARCH_MODE=fast
 EXCEL_PARSER=stdlib
 REPORT_PREFACE=false
+SURFACE3D_ENGINE=matplotlib   # 3D 曲面退回唯一保底引擎，pyvista 装了也不用
 PDF_ENGINE=matplotlib        # 或直接 TAVILY_API_KEY= 关掉联网
 docker compose up -d backend
 ```

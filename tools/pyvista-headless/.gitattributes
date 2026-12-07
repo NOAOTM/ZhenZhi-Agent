@@ -1,0 +1,23 @@
+# 仓库默认 core.autocrlf=true，Windows 侧检出会把 .sh 变成 CRLF。
+# 这个工具包的目标场景是 Linux 无头渲染，CRLF 的 shebang 会让 bash 直接报
+# "bad interpreter: /bin/bash^M"，所以在此把文本文件钉死为 LF。
+*.sh    text eol=lf
+*.py    text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.json  text eol=lf
+*.log   text eol=lf
+
+# 图片与 VTK 网格（含二进制数据段）不参与换行符转换。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.vtk binary
+*.vtp binary
+*.vtu binary
+*.ply binary
+*.stl binary
+*.obj binary

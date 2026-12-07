@@ -137,6 +137,11 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   `POST /api/jobs {kind:"surface3d"}`（走折叠面板/取消/断线恢复，页面默认用这条）。
   数据点 <4、长度不一致、网格越界是渲染前置拦截 → HTTP 422 中文原因；渲染本身失败/超时/缺依赖 →
   HTTP 200 + `{ok:false,error:"中文原因"}`，绝不返回空 `image_url`。这条链路完全不碰 sd-cpp。
+- **3D 曲面的第二引擎（可选）**：`SURFACE3D_ENGINE=pyvista` 改走 VTK 离屏渲染，稠密曲面更快、立体感更强。
+  两个引擎共用同一条「清洗 → 插值」数值链路，只换画法；缺 pyvista 或缺 libgl 时后端照常启动，
+  渲染时透明回落 matplotlib 并在图片说明里写明「本次已改用 matplotlib」。`/health` 的
+  `config.surface3d.engine_effective` 是唯一的生效口径。选型证据与无头渲染审计报告在
+  `tools/pyvista-headless/`，接入说明与实测/推断分档见 `docs/PYVISTA_HEADLESS.md`。
 - **深度科研分析工作流升级**（模块十的内部重构，接口与库结构不变）：
   - **链路从 5 节点变 7 节点**：`plan → search → retrieve → reason → reflect → diagram → export`。
     `RESEARCH_MODE=fast` 时完全等于升级前的五节点，是**不改代码就能回滚**的那一档。

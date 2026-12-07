@@ -139,6 +139,10 @@ class Settings(BaseSettings):
     surface3d_max_points: int = 20000
     # 同时渲染的图数：matplotlib 建 3D figure 很吃内存，8G 机器两个已经到顶
     surface3d_concurrency: int = 2
+    # 渲染引擎：matplotlib 是默认且唯一的保底路径；pyvista 走 VTK 离屏，
+    # 稠密曲面更快、立体感更强，但镜像里必须有 pyvista + libgl，缺了会自动回落（见 /health.surface3d）。
+    # 选型与实测证据见 tools/pyvista-headless/output/report.md，接入说明见 docs/PYVISTA_HEADLESS.md。
+    surface3d_engine: str = "matplotlib"
 
     frontend_port: int = 3100
     backend_port: int = 8100
@@ -222,6 +226,9 @@ class Settings(BaseSettings):
             errors.append("SURFACE3D_MAX_POINTS 必须在 64~20000 之间")
         if not 1 <= self.surface3d_concurrency <= 4:
             errors.append("SURFACE3D_CONCURRENCY 必须在 1~4 之间（8G 内存建议 2）")
+        if self.surface3d_engine not in ("matplotlib", "pyvista"):
+            errors.append("SURFACE3D_ENGINE 只能是 matplotlib 或 pyvista"
+                          "（pyvista 需要镜像里有 pyvista+libgl，缺失时会自动回落 matplotlib）")
         if self.watchdog_period_seconds < 5:
             errors.append("WATCHDOG_PERIOD_SECONDS 不得小于 5")
         if self.job_idle_seconds < 10:

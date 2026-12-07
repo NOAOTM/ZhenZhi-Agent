@@ -57,6 +57,20 @@ paths:
                           mode: { type: string, enum: [deep, fast], description: fast 完全等于升级前的五节点链路 }
                           subquestions: { type: integer, description: 子问题数量硬上限，每个子问题多一次检索 }
                           reflect_rounds: { type: integer, enum: [0, 1] }
+                      surface3d:
+                        type: object
+                        description: 3D 曲面渲染引擎口径（双引擎，数值链路共用，只换画法）
+                        properties:
+                          engine: { type: string, description: SURFACE3D_ENGINE 原值（matplotlib|pyvista），照抄配置不伪装 }
+                          engine_effective: { type: string, enum: [matplotlib, pyvista], description: 真正在画的引擎；与 engine 不同必有 engine_note }
+                          engine_note: { type: string, description: 回落原因（缺 pyvista / 缺 libgl / 取值非法），空串=没回落 }
+                          available: { type: boolean, description: scipy/numpy/matplotlib 是否可用；false 时接口只回中文错误不 500 }
+                          pyvista_available: { type: boolean }
+                          pyvista_version: { type: string, description: 空串=没装 }
+                          pyvista_error: { type: string, description: import pyvista 的原始失败原因 }
+                          pyvista_window_ok: { type: boolean, nullable: true, description: VTK 能否建出离屏渲染窗口；null=本次没启用 pyvista，未探测 }
+                          pyvista_window_type: { type: string, description: 渲染窗口类名，用于区分 GPU / llvmpipe / 建不出窗口 }
+                          cjk_font: { type: string, description: 探到的中文字体名，空串=图内中文会是方块（pyvista 侧没字体时改用 ASCII 标注） }
                       pdf:
                         type: object
                         description: 启动时探一次报告目录（不在每次请求里探），PDF 降级原因可直接读

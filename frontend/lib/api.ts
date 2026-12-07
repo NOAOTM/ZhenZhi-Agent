@@ -73,9 +73,14 @@ export interface Health {
     };
     /** 模块十二：3D 曲面渲染引擎状态（available=false 时接口只回中文错误，不 500） */
     surface3d?: {
-      engine: string; backend: string; available: boolean; error: string;
+      /** SURFACE3D_ENGINE 原值；真正画图用的是 engine_effective，两者不同时看 engine_note */
+      engine: string; engine_effective?: string; engine_note?: string;
+      backend: string; available: boolean; error: string;
       timeout_seconds: number; dpi: number; default_grid: number; max_grid: number;
       max_points: number; concurrency: number; cjk_font?: string;
+      /** pyvista 侧只报探测过的事实：没启用该引擎时 pyvista_window_ok 为 null（未探测） */
+      pyvista_available?: boolean; pyvista_version?: string; pyvista_error?: string;
+      pyvista_window_ok?: boolean | null; pyvista_window_type?: string;
     };
   };
 }

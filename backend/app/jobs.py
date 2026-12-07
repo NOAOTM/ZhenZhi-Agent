@@ -682,7 +682,8 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
                    "url": url})
         tr.finish("image", f"{info['method_used']} · {info['points_used']} 点")
         note = (f"已用真实数值渲染 3D 曲面：{picked['note']}；实际插值方法 "
-                f"{info['method_used']}，网格 {info['grid_shape'][0]}×{info['grid_shape'][1]}，"
+                f"{info['method_used']}（渲染引擎 {info.get('engine_used') or 'matplotlib'}），"
+                f"网格 {info['grid_shape'][0]}×{info['grid_shape'][1]}，"
                 f"耗时 {info['elapsed_seconds']} 秒。"
                 + (f"补充说明：{info['note']}。" if info.get("note") else ""))
         return f"\n\n![{caption}]({url})\n\n[📥 保存到本地]({url})", note
@@ -1248,7 +1249,8 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
     tr.start("save")
     tr.finish("save", "已写入历史记录")
     tr.close(terminal=True)
-    emit(jid, {"type": "done", "model": "scipy+matplotlib", "status": "ok", "url": url,
+    emit(jid, {"type": "done", "model": f"scipy+{info.get('engine_used') or 'matplotlib'}",
+               "status": "ok", "url": url,
                "method_used": info["method_used"], "grid_shape": list(info["grid_shape"]),
                "points_used": info["points_used"], "extrapolated_cells": filled,
                "note": info.get("note", ""),

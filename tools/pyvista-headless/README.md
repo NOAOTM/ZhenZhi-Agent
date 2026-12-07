@@ -164,3 +164,17 @@ compat.close_quietly(plotter)
 
 > 本目录不含任何凭据；`env.json` 与报告只有版本号、路径、SHA256、主机名。
 > `setup_env.sh` 从不写 `sudo` 以外的隐式操作，且默认连 `sudo` 都不执行。
+
+## 行尾与换行符
+
+本仓库 `core.autocrlf=true`，Windows 侧检出会把 `.sh` 转成 CRLF，而 CRLF 的 shebang 在
+Linux 下直接报 `bad interpreter: /bin/bash^M`。因此本目录用 `.gitattributes` 把
+`.sh/.py/.md/.txt/.json/.log` 钉成 LF，图片与网格文件标 `binary` 不参与转换。
+若你的全局配置也是 `autocrlf=true`，请确认检出后 `file env/setup_env.sh` 不含 CRLF 再上服务器。
+
+## 与后端的关系
+
+这个目录**不是**后端依赖，也不需要装进镜像。后端 `SURFACE3D_ENGINE=pyvista` 走的是
+`backend/app/plot_3d.py` 里自己的一小段离屏渲染代码（不 import 本目录的 `compat.py`，
+避免跨目录路径依赖把 Docker 构建搞复杂）。本目录提供的是它的**选型证据**：
+无头能力探测、兼容矩阵、降级决策与 12 章审计报告。接入口径见 `docs/PYVISTA_HEADLESS.md`。

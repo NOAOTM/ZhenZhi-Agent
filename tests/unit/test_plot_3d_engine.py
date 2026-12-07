@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -352,13 +353,13 @@ def _sparse() -> tuple[list[float], list[float], list[float]]:
 
 def test_interpolate_keeps_cubic_cells_instead_of_throwing_them_away() -> None:
     x, y, z = _sparse()
-    xs, ys, zs, _dropped = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    xs, ys, zs, _dropped, diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
     Xg, Yg = plot_3d._grid(60, xs, ys)
-    Zg, used, filled, note, bands, padded = plot_3d._interpolate(
+    Zg, used, filled, note, bands, padded, idiag = plot_3d._interpolate(
         xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS)
 
     assert np.isfinite(Zg).all(), "分带填充之后不该再有 NaN"
-    assert bands.get("cubic", 0) > 0, "cubic 算出来的内区格必须保留，不能被 linear 整段覆盖"
+    assert bands.get("cubic", 0) > 0, "cubic 算出来的内区格必须保留，不能被下一档整段覆盖"
     assert used in plot_3d._CHAIN
     # 旧文案「cubic 插值不可用，已自动降级为 …」是这次要消灭的误导：只要 cubic 补出过格子就不许出现
     assert "不可用" not in note, note
@@ -366,6 +367,10 @@ def test_interpolate_keeps_cubic_cells_instead_of_throwing_them_away() -> None:
     assert filled == int(padded.sum()) if padded is not None else filled == 0
     if filled:
         assert "外推" in note, note
+    assert idiag["hull_ok"] is True and idiag["scaled"] is True
+    assert idiag["interior_cells"] + idiag["exterior_cells"] == idiag["grid_cells"]
+    assert idiag["exterior_cells"] >= filled, "外推格只能来自凸包外或兜底档，不许凭空多出来"
+    assert diag["duplicate_merged"] == 0 and diag["non_finite_dropped"] == 0
 
 
 def test_interpolate_reports_full_downgrade_when_primary_yields_nothing() -> None:
@@ -375,10 +380,11 @@ def test_interpolate_reports_full_downgrade_when_primary_yields_nothing() -> Non
     zs = xs + ys
     Xg, Yg = plot_3d._grid(24, xs, ys)
     try:
-        _Zg, used, _filled, note, bands, _p = plot_3d._interpolate(
+        _Zg, used, _filled, note, bands, _p, _d = plot_3d._interpolate(
             xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS)
     except plot_3d.SurfaceError as exc:          # 近共线直接被判定做不到，同样算如实反馈
-        pytest.skip(f"该数据集被判为不可插值：{exc}")
+        assert "共线" in str(exc), exc
+        return
     assert used in plot_3d._CHAIN
     if "cubic" not in bands:
         assert "补不出" in note, note
@@ -394,6 +400,214 @@ def test_prepare_surface_exposes_bands_and_ext_mask() -> None:
         assert ext is not None and int(ext.sum()) == d["filled"]
     else:
         assert ext is None or int(ext.sum()) == 0
+    assert d["diag"]["chain"] == list(plot_3d._chain_for("cubic"))
+    assert d["provenance"]["requested"] == "cubic"
+
+
+# ------------------------------------------------ 诊断：降级要能追溯到原始异常
+
+def test_clean_rejects_collinear_without_faking_structure() -> None:
+    """共线数据必须直接拒，且明说「不会加扰动伪造二维结构」——拒绝 PDF §7 的 jitter 方案。"""
+    t = np.linspace(0, 5, 14)
+    with pytest.raises(plot_3d.SurfaceError) as exc:
+        plot_3d._clean(t.tolist(), (2 * t + 1).tolist(), np.sin(t).tolist(), plot_3d.MAX_POINTS)
+    msg = str(exc.value)
+    assert "共线" in msg, msg
+    assert "扰动" in msg, msg
+
+
+def test_clean_reports_duplicate_merge_and_non_finite_drop() -> None:
+    x, y, z = _sparse()
+    xs = x + x[:4] + [float("nan")]                 # 4 个重复坐标 + 1 个非有限值
+    ys = y + y[:4] + [1.0]
+    zs = z + z[:4] + [float("nan")]
+    out_x, out_y, out_z, dropped, diag = plot_3d._clean(xs, ys, zs, plot_3d.MAX_POINTS)
+    assert diag["non_finite_dropped"] == 1, diag
+    assert diag["duplicate_merged"] == 4, diag
+    assert dropped == 5
+    assert len(out_x) == len(out_y) == len(out_z) == diag["points_used"] == 36
+    # 同 (x,y) 的多值取均值，不是取第一条
+    assert out_z[0] == pytest.approx(z[0])
+
+
+def test_clean_flags_near_collinear_without_rejecting() -> None:
+    """贴得很直但还有一线二维分量：能剖分就让它画，但风险要写进诊断。"""
+    rng = np.random.default_rng(7)
+    n = 40
+    t = np.linspace(0, 4, n)
+    x = t.tolist()
+    y = (2 * t + rng.normal(0, 1e-8, n)).tolist()
+    _xs, _ys, _zs, _d, diag = plot_3d._clean(x, y, (np.sin(np.asarray(x))).tolist(),
+                                             plot_3d.MAX_POINTS)
+    assert diag["near_collinear"] is True, diag
+    assert diag["svd_ratio"] is not None and diag["svd_ratio"] < 1e-6
+
+
+def test_finite_never_leaks_inf_or_nan() -> None:
+    assert plot_3d._finite(float("inf")) is None
+    assert plot_3d._finite(float("nan")) is None
+    assert plot_3d._finite(-float("inf")) is None
+    assert plot_3d._finite(1e30) is None, "超出可读范围的量级不如报 None，否则 JSON 直接崩"
+    assert plot_3d._finite(1.23456789) == pytest.approx(1.234568, abs=1e-9)
+
+
+def test_scale_ratio_catches_mixed_units() -> None:
+    """x 跨 1e6、y 跨 1e-3 时 Qhull 精度会崩，归一化之前必须先看见这个比例。"""
+    ratio = plot_3d._degeneracy(np.array([0.0, 1e6, 1e6, 0.0]), np.array([0.0, 0.0, 1e-3, 1e-3]))[1]
+    assert ratio is not None and ratio > 1e3, ratio
+
+
+# ------------------------------------------------ RBF 档：只在凸包内补洞
+
+def _scattered() -> tuple[list[float], list[float], list[float]]:
+    """随机散点：凸包是圆角多边形，方网格的四个角必然落在包外，链条才会真的往下走。"""
+    rng = np.random.default_rng(20261207)
+    x = rng.uniform(0, 1, 60)
+    y = rng.uniform(0, 1, 60)
+    return x.tolist(), y.tolist(), (np.sin(6 * x) * np.cos(6 * y)).tolist()
+
+
+def test_rbf_is_skipped_when_disabled() -> None:
+    x, y, z = _scattered()
+    xs, ys, zs, _d, diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    Xg, Yg = plot_3d._grid(60, xs, ys)
+    _Zg, _used, _filled, _note, bands, _p, d = plot_3d._interpolate(
+        xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS, "off", diag)
+    assert d["exterior_cells"] > 0, "样例本身要有凸包外空洞，否则这条测试形同虚设"
+    assert "rbf" not in bands
+    assert d["errors"].get("rbf") == "已关闭（SURFACE3D_RBF=off）", d["errors"]
+
+
+def test_rbf_takes_over_when_cubic_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clough 抛 QhullError 时，旧写法把整张图偷偷换成 nearest；现在先交给不依赖剖分的 RBF。"""
+
+    class _Boom:
+        def __init__(self, *a, **kw) -> None:
+            raise RuntimeError("QH6154 input is degenerate.")
+
+    x, y, z = _scattered()
+    xs, ys, zs, _d, diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    Xg, Yg = plot_3d._grid(60, xs, ys)
+    monkeypatch.setattr(plot_3d, "CloughTocher2DInterpolator", _Boom)
+    Zg, used, filled, note, bands, _p, d = plot_3d._interpolate(
+        xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS, "auto", diag)
+
+    assert "QH6154" in d["errors"]["cubic"], d["errors"]      # 原始异常必须留痕，不许吞
+    assert bands.get("rbf", 0) > 0 and bands["rbf"] <= d["interior_cells"]
+    assert used == "rbf", bands
+    assert "RBF" in note and "QH6154" in note, note
+    assert np.isfinite(Zg).all()
+    assert filled == d["exterior_cells"], "包外那些格才是外推，别把内区的 RBF 也算进去"
+
+
+def test_rbf_never_extrapolates_outside_the_hull(monkeypatch: pytest.MonkeyPatch) -> None:
+    """薄板样条在凸包外能甩出天文数字，`take &= inside` 这道闸必须真的存在。"""
+
+    class _Boom:
+        def __init__(self, *a, **kw) -> None:
+            raise RuntimeError("QH6154 input is degenerate.")
+
+    class _Absurd:
+        """对每个待求点都答同一个值：RBF 一旦越界接管，档位计数立刻对不上。"""
+
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def __call__(self, *a, **kw) -> np.ndarray:
+            # RBFInterpolator(q) 收 (N,2) 回 (N,)，与 Clough(xi, yi) 的形状约定不同
+            return np.full(len(np.atleast_2d(a[0])), 1e29, dtype=np.float64)
+
+    x, y, z = _scattered()
+    xs, ys, zs, _d, diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    Xg, Yg = plot_3d._grid(60, xs, ys)
+    monkeypatch.setattr(plot_3d, "CloughTocher2DInterpolator", _Boom)   # 逼链条走到 rbf
+    monkeypatch.setattr(plot_3d, "RBFInterpolator", _Absurd)
+    _Zg, _used, filled, _note, bands, padded, d = plot_3d._interpolate(
+        xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS, "auto", diag)
+
+    assert d["interior_cells"] > 0 and d["exterior_cells"] > 0
+    # 没有这道闸，RBF 会把 3600 格全吞了（nearest 一格都不用），外推区就混进了可信区
+    assert bands.get("rbf") == d["interior_cells"], bands
+    assert bands.get("nearest") == d["exterior_cells"], bands
+    assert filled == d["exterior_cells"] and padded is not None
+    assert int(padded.sum()) == bands["nearest"], "外推掩膜必须与 nearest 的档位计数同口径"
+
+
+def test_rbf_skipped_for_too_many_points() -> None:
+    """全局 RBF 是 O(N³)，超上限必须跳过并留下原因，而不是把请求拖死。"""
+    rng = np.random.default_rng(5)
+    n = plot_3d._RBF_MAX_POINTS + 120
+    side = int(np.ceil(np.sqrt(n)))
+    gx = rng.uniform(0, 1, side * side)
+    gy = rng.uniform(0, 1, side * side)
+    xs, ys, zs, _d, diag = plot_3d._clean(
+        gx.tolist(), gy.tolist(), (np.sin(6 * gx) * np.cos(6 * gy)).tolist(),
+        plot_3d.MAX_POINTS)
+    assert len(xs) > plot_3d._RBF_MAX_POINTS, len(xs)
+    Xg, Yg = plot_3d._grid(40, xs, ys)
+    _Zg, _used, _filled, _note, bands, _p, d = plot_3d._interpolate(
+        xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS, "auto", diag)
+    assert "rbf" not in bands
+    assert "上限" in d["errors"].get("rbf", ""), d["errors"]
+
+
+def test_hole_free_chain_does_not_blame_the_data() -> None:
+    """规则格点把凸包填满时，后续档位是「无需接管」，不许写成「采样太稀」误导用户。"""
+    x, y, z = _sparse()
+    xs, ys, zs, _d, diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    Xg, Yg = plot_3d._grid(60, xs, ys)
+    _Zg, used, filled, note, bands, _p, d = plot_3d._interpolate(
+        xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS, "auto", diag)
+    assert bands == {"cubic": 3600} and filled == 0 and d["exterior_cells"] == 0
+    assert used == "cubic" and note == "", note
+    assert d["interior_unfilled"] == 0
+
+
+
+# ------------------------------------------------ 留出法自检 + 可复现记录
+
+def test_holdout_is_reproducible_and_sane() -> None:
+    x, y, z = _sparse()
+    xs, ys, zs, _d, _diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    h1 = plot_3d._holdout(xs, ys, zs, "cubic")
+    h2 = plot_3d._holdout(xs, ys, zs, "cubic")
+    assert h1 == h2, "固定种子必须逐位复现，否则自检数字没有意义"
+    assert h1.get("seed") == plot_3d._HOLDOUT_SEED
+    assert h1["n_test"] == max(1, int(round(len(xs) * 0.2)))
+    assert h1["n_compared"] + (h1["n_test"] - h1["n_compared"]) == h1["n_test"]
+    assert h1["rmse"] is not None and h1["rmse"] >= 0
+    assert h1["rmse_over_span"] is not None and h1["rmse_over_span"] < 0.5, \
+        f"光滑解析面上自检误差占到量程 {h1['rmse_over_span']:.0%}，说明自检本身有问题"
+
+
+def test_holdout_quietly_absent_for_nearest_and_tiny_sets() -> None:
+    """nearest 的自检就是它自己（零信息），点太少则没统计意义 —— 两种都该没有这个数。"""
+    x, y, z = _sparse()
+    xs, ys, zs, _d, _diag = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    assert plot_3d._holdout(xs, ys, zs, "nearest") == {}
+    assert plot_3d._holdout(xs[:5], ys[:5], zs[:5], "cubic") == {}
+
+
+def test_provenance_records_versions_and_rejected_jitter() -> None:
+    p = plot_3d._provenance({"cubic": 3600, "nearest": 400}, "cubic", "auto")
+    assert p["versions"]["scipy"] == plot_3d.scipy.__version__
+    assert p["qhull_options"] == plot_3d._QHULL_OPTS
+    assert p["rbf_params"]["kernel"] == plot_3d._RBF_KERNEL
+    assert "加扰动" in p["collinear_jitter"] and p["collinear_jitter"].startswith("rejected"), p
+    assert p["seed"] == plot_3d._HOLDOUT_SEED
+
+
+def test_response_carries_diagnostics_and_stays_json_safe() -> None:
+    """诊断字典要进 JSON，任何 inf/NaN 都会让响应序列化失败，必须在源头收敛掉。"""
+    import json
+
+    x, y, z = _sparse()
+    d = plot_3d._prepare_surface(x, y, z, "cubic", 40, "viridis")
+    blob = json.dumps({"diagnostics": d["diag"], "holdout": d["holdout"],
+                       "provenance": d["provenance"]}, allow_nan=False)
+    assert "NaN" not in blob and "Infinity" not in blob
+    assert d["diag"]["grid_cells"] == 1600
+
 
 
 # ---------------------------------------------------- 标量顺序：颜色必须落在它自己的格上
@@ -541,6 +755,55 @@ def test_matplotlib_colorbar_never_lands_on_the_3d_axes(monkeypatch: pytest.Monk
         "单视图的 z 轴已经标过量程名，色条再标一次就正好压在 z 刻度上"
 
 
+def test_font_gate_fixes_minus_and_vector_fonttype() -> None:
+    """负号方块与 PDF 丢中文都是「画面看起来正常、导出后坏掉」，必须在 rcParams 层钉住。"""
+    plot_3d._apply_fonts()
+    assert plot_3d.plt.rcParams["axes.unicode_minus"] is False
+    assert plot_3d.plt.rcParams["pdf.fonttype"] == 42
+    assert plot_3d.plt.rcParams["ps.fonttype"] == 42
+    fam = plot_3d.plt.rcParams["font.family"]
+    assert set(np.atleast_1d(fam)) == {"sans-serif"}, fam
+    sans = list(plot_3d.plt.rcParams["font.sans-serif"])
+    assert sans and sans[-1] == "DejaVu Sans", "中文字体排在队首，西文兜底必须留在队尾"
+
+
+def test_chain_for_respects_user_method_and_rbf_slot() -> None:
+    assert plot_3d._chain_for("cubic") == ["cubic", "rbf", "linear", "nearest"]
+    assert plot_3d._chain_for("linear")[0] == "linear"
+    assert "rbf" in plot_3d._chain_for("linear"), "rbf 是服务端自动档，用户没选它也该补洞"
+    assert set(plot_3d._chain_for("nearest")) == set(plot_3d._CHAIN)
+    # 但 nearest 一旦把格子铺满，链条就地停下——不能拿"还有后备档"当借口重画用户要的方法
+    xs = np.array([0.0, 1.0, 2.0, 0.0])
+    ys = np.array([0.0, 0.0, 1.0, 1.0])
+    Xg, Yg = plot_3d._grid(20, xs, ys)
+    _Z, _u, filled, _n, bands, _p, _d = plot_3d._interpolate(
+        xs, ys, np.array([0.0, 1.0, 2.0, 3.0]), Xg, Yg, "nearest", plot_3d.MAX_POINTS)
+    assert list(bands) == ["nearest"] and filled == 0
+
+
+def test_status_exposes_chain_and_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plot_3d, "_cfg", {**plot_3d._cfg, "engine": "matplotlib",
+                                          "engine_effective": "matplotlib"})
+    st = plot_3d.status()
+    assert st["methods"] == list(plot_3d._METHODS)
+    assert st["fill_chain"] == list(plot_3d._CHAIN)
+    assert st["rbf"] in ("auto", "off")
+    assert st["qhull_options"] == plot_3d._QHULL_OPTS
+    assert st["rbf_kernel"] == plot_3d._RBF_KERNEL
+    assert st["holdout_seed"] == plot_3d._HOLDOUT_SEED
+    assert st["versions"].get("scipy") == plot_3d.scipy.__version__
+
+
+def test_configure_rejects_unknown_rbf_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    """配错环境变量不许静默关掉 RBF，要按 auto 跑并在 engine_note 里留痕。"""
+    from app.config import Settings
+
+    monkeypatch.setattr(plot_3d, "_cfg", dict(plot_3d._cfg))   # configure 改全局，跑完还原
+    plot_3d.configure(Settings(surface3d_engine="matplotlib", surface3d_rbf="yes-please"))
+    assert plot_3d._cfg["rbf"] == "auto"
+    assert "SURFACE3D_RBF" in plot_3d._cfg["engine_note"], plot_3d._cfg["engine_note"]
+
+
 def test_norm_helpers_reject_garbage() -> None:
     assert plot_3d._norm_views("TRIPTYCH") == "triptych"
     assert plot_3d._norm_views("three") == "single", "认不出来的视图名回默认，不报错"
@@ -572,5 +835,34 @@ def test_export_route_blocks_unknown_ext_and_traversal(monkeypatch: pytest.Monke
     resp = plot_3d.get_surface_export("ok.svg", None)          # type: ignore[arg-type]
     assert resp.media_type == "image/svg+xml"
     assert "attachment" in resp.headers.get("content-disposition", "")
+
+
+def test_docs_stay_in_sync_with_the_chain() -> None:
+    """文档是新链路的唯一解释面：开关写了没文档、openapi 写坏了，都等于没交付。
+
+    api.yaml 是纯手写的，之前就在 flow mapping 里塞了 `[0,1]` 直接把整份契约解析弄崩而没人发现，
+    所以这里必须真解析一次，而不是 grep 个字符串就算过。
+    """
+    root = Path(plot_3d.__file__).resolve().parents[2]
+    interp = root / "docs" / "INTERPOLATION.md"
+    assert interp.exists(), "插值链的口径文档缺失"
+    text = interp.read_text(encoding="utf-8")
+    for kw in ("共线", "扰动", "凸包", "留出", "thin_plate_spline", "unicode_minus"):
+        assert kw in text, f"docs/INTERPOLATION.md 少了 {kw} 的说明"
+
+    runbook = (root / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
+    assert "SURFACE3D_RBF" in runbook, "回滚开关没写进 RUNBOOK"
+
+    yaml = pytest.importorskip("yaml")
+    spec = yaml.safe_load((root / "docs" / "api.yaml").read_text(encoding="utf-8"))
+    surface = spec["paths"]["/health"]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"]["properties"]["config"]["properties"]["surface3d"]["properties"]
+    for key in ("methods", "fill_chain", "rbf", "rbf_kernel", "rbf_max_points",
+                "qhull_options", "holdout_seed", "versions"):
+        assert key in surface, f"/health.surface3d 契约少了 {key}"
+    body = json.dumps(spec["paths"]["/api/generate-3d-surface"]["post"], ensure_ascii=False)
+    for key in ("diagnostics", "holdout", "provenance"):
+        assert key in body, f"同步接口契约少了 {key}"
+    assert "NaN" not in body and "Infinity" not in body
 
 

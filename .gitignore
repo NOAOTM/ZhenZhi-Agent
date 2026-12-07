@@ -39,5 +39,5 @@ tests/fixtures/excel/
 !tools/pyvista-headless/output/logs/render.log
 !tools/pyvista-headless/output/verify.log
 tools/pyvista-headless/.venv/
-# 3D 曲面的「三连验证」脚本是交付物（字体/渲染结构/下载落盘），不是本地临时工具
+# 3D 曲面的「四连验证」脚本是交付物（字体/渲染结构/下载落盘/插值分账），不是本地临时工具
 !tools/verify_surface3d.py

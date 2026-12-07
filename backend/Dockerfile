@@ -27,7 +27,7 @@ RUN apt-get update \
         shared-mime-info \
     && rm -rf /var/lib/apt/lists/*
 
-# 中文渲染的构建期硬闸门（对应修复报告 §8 的「三连验证」第 ① 条）：
+# 中文渲染的构建期硬闸门（对应修复报告 §8 的「四连验证」第 ① 条）：
 # 字体装没装、fontconfig 认不认，必须在 docker build 阶段就炸掉，
 # 而不是让用户在页面上收到一张全是豆腐块的图——那种失败在日志里没有任何异常。
 # test -s 判的是「fc-list :lang=zh 有输出」，所以换字体族（文泉驿/思源）也不用改 Dockerfile。

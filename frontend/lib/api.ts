@@ -623,6 +623,59 @@ export interface Surface3DRes {
   exports?: Record<string, string> | null;
   /** 矢量件单张失败的原因；只作说明，不影响 PNG 是否成功 */
   export_errors?: string[] | null;
+  /**
+   * 几何诊断 + 降级取证：退化度（SVD 最小奇异值/尺度）、凸包内外格数、
+   * 每档链的失败原因、是否做过坐标归一化。字段全为可选项，缺了就当没数据。
+   */
+  diagnostics?: {
+    points_raw?: number | null;
+    points_used?: number | null;
+    non_finite_dropped?: number | null;
+    duplicate_merged?: number | null;
+    span_x?: number | null;
+    span_y?: number | null;
+    svd_ratio?: number | null;
+    scale_ratio?: number | null;
+    near_collinear?: boolean | null;
+    scaled?: boolean | null;
+    qhull_options?: string | null;
+    chain?: string[] | null;
+    hull_ok?: boolean | null;
+    grid_cells?: number | null;
+    interior_cells?: number | null;
+    exterior_cells?: number | null;
+    interior_unfilled?: number | null;
+    rbf?: string | null;
+    rbf_kernel?: string | null;
+    rbf_max_points?: number | null;
+    errors?: Record<string, string> | null;
+  } | null;
+  /** 留出法（20%）自检：把随机留出的已知点回插，看误差量级；跑不起来时为空对象 */
+  holdout?: {
+    rmse?: number | null;
+    mae?: number | null;
+    r2?: number | null;
+    z_span?: number | null;
+    rmse_over_span?: number | null;
+    n_points?: number | null;
+    n_train?: number | null;
+    n_test?: number | null;
+    n_compared?: number | null;
+    n_outside_hull?: number | null;
+    method?: string | null;
+    seed?: number | null;
+  } | null;
+  /** 可复现性：算法版本、插值参数、清洗规则 */
+  provenance?: {
+    numpy?: string | null;
+    scipy?: string | null;
+    matplotlib?: string | null;
+    method_requested?: string | null;
+    chain?: string[] | null;
+    rbf?: string | null;
+    seed?: number | null;
+    [key: string]: unknown;
+  } | null;
   note?: string | null;
   elapsed_seconds?: number | null;
   id?: string | null;

@@ -143,6 +143,11 @@ class Settings(BaseSettings):
     # 稠密曲面更快、立体感更强，但镜像里必须有 pyvista + libgl，缺了会自动回落（见 /health.surface3d）。
     # 选型与实测证据见 tools/pyvista-headless/output/report.md，接入说明见 docs/PYVISTA_HEADLESS.md。
     surface3d_engine: str = "matplotlib"
+    # 分带插值链里 rbf 这一档：auto = cubic 因几何退化补不出格子时，用 RBFInterpolator
+    # 只补凸包**内**的空洞（不依赖 Delaunay，比直接掉到 nearest 的阶梯面更接近真实趋势）；
+    # off = 退回 cubic→linear→nearest。不开放成用户可选项：全局 RBF 的 kernel/smoothing
+    # 需要人判断，服务端只用一组保守默认值，并把参数写进产物的 provenance 里可复现。
+    surface3d_rbf: str = "auto"
 
     # ===== 模块十三：DataFlow 编排（准入 → 统一 IR → 推荐 → spec → 五项校验）=====
     # 扫描引擎缺失时的口径：degrade = 如实标注「未扫描」后继续解析，reject = 一律拒绝。
@@ -240,6 +245,10 @@ class Settings(BaseSettings):
         if self.surface3d_engine not in ("matplotlib", "pyvista"):
             errors.append("SURFACE3D_ENGINE 只能是 matplotlib 或 pyvista"
                           "（pyvista 需要镜像里有 pyvista+libgl，缺失时会自动回落 matplotlib）")
+        if self.surface3d_rbf not in ("auto", "off"):
+            errors.append("SURFACE3D_RBF 只能是 auto 或 off"
+                          "（auto = cubic 补不出的凸包内格子交给 RBFInterpolator，"
+                          "off = 退回 cubic→linear→nearest 老链）")
         if self.dataflow_scan_policy not in ("degrade", "reject"):
             errors.append("DATAFLOW_SCAN_POLICY 必须为 degrade|reject")
         if not 100 <= self.dataflow_max_rows <= 200000:

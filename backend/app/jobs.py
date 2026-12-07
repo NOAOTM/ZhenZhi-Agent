@@ -1294,11 +1294,15 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
     # note 里是「cubic 补了多少格 / 哪些格是外推 / 矢量件有没有失败」这类必须让人看见的实话。
     # 写进步骤摘要而不是只塞 done 事件：/status 会回steps，刷新后这段话才不会丢。
     detail = str(info.get("note") or "").strip()
+    diag = dict(info.get("diagnostics") or {})
     tr.finish("render3d", f"{info['method_used']} · {info['grid_shape'][0]}² 网格 · "
                           f"{info['points_used']} 点 · {panels} 视图"
-                          + (f" · 边界外 {filled} 格为外推填充，不可作科学解读" if filled else "")
+                          + (f" · 凸包内 {diag.get('interior_cells', 0)} 格 / 外 {diag.get('exterior_cells', 0)} 格"
+                             if diag.get("grid_cells") else "")
                           + (f" · 矢量已导出 {'/'.join(sorted(exports))}" if exports else "")
-                          + (f" · {detail[:240]}" if detail else ""))
+                          # note 自己会说「凸包外 N 格由 nearest 外推填充，不可作科学解读」，
+                          # 摘要里再抄一遍同样的话只是把 400 字的额度吃光。
+                          + (f" · {detail[:420]}" if detail else ""))
     tr.start("save")
     tr.finish("save", "已写入历史记录")
     tr.close(terminal=True)
@@ -1308,6 +1312,9 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
                "points_used": info["points_used"], "extrapolated_cells": filled,
                "views": info.get("views", "single"), "panels": panels,
                "method_bands": dict(info.get("method_bands") or {}),
+               # 诊断/自检/版本快照同样进终态：刷新后 /status 快照还能把这段话原样恢复
+               "diagnostics": diag, "holdout": dict(info.get("holdout") or {}),
+               "provenance": dict(info.get("provenance") or {}),
                "exports": exports, "export_errors": list(info.get("export_errors") or []),
                "note": info.get("note", ""),
                "elapsed_seconds": info["elapsed_seconds"]})

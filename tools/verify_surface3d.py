@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""3D 曲面链路的「三连验证」——字体、渲染结构、下载落盘，一次跑完并给出可核对的证据。
+"""3D 曲面链路的「四连验证」——字体、渲染结构、下载落盘、诊断取证，一次跑完并给出可核对的证据。
 
 为什么要有这个脚本：中文字体缺了**不会报错**，只会画出一张全是豆腐块的图；
-色标与顶点顺序错了也**不会报错**，只会画出一张形状对、配色错的图。这类失败在日志里
-完全静默，靠肉眼看交付截图才发现就太晚了。所以把验收口径写成代码：
+色标与顶点顺序错了也**不会报错**，只会画出一张形状对、配色错的图；
+插值降级更**不会报错**，只会把凸包外的空洞和凸包内的失败混成一句「已自动降级」。
+这类失败在日志里完全静默，靠肉眼看交付截图才发现就太晚了。所以把验收口径写成代码：
 
   ① 字体：容器里 `fc-list :lang=zh` 非空，且 matplotlib/VTK 能解析到一个真实字体**文件**；
   ② 渲染：三视图确实产出三格（每格像素都要有方差，纯色/全白即判失败），
      且 pyvista 的标量顺序与顶点顺序一致（C 序 ravel 会让配色错位）；
-  ③ 下载：PNG / SVG / PDF 都真正落盘、字节数达标、魔数对得上。
+  ③ 下载：PNG / SVG / PDF 都真正落盘、字节数达标、魔数对得上；
+  ④ 诊断：共线必拒、重复点与空值分别计数、凸包内外分账闭合、留出自检可复现、
+     PDF 内嵌的是 TrueType 而不是 Type3 位图字形，且换引擎不许换数值。
 
 用法（本机或容器里都可以，容器里就是 `docker exec <后端容器> python /srv/tools/verify_surface3d.py`）：
 
@@ -80,7 +83,9 @@ def check_fonts() -> list[str]:
     fc = shutil.which("fc-list")
     if fc:
         try:
-            r = subprocess.run([fc, ":lang=zh"], capture_output=True, text=True, timeout=30)
+            # Windows 控制台默认 GBK，fc-list 的输出是 UTF-8：不显式指定编码会把整段判成调用失败
+            r = subprocess.run([fc, ":lang=zh"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=30)
             lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
             print(f"  fc-list :lang=zh = {len(lines)} 个中文字体")
             for ln in lines[:3]:
@@ -96,9 +101,127 @@ def check_fonts() -> list[str]:
     return fails
 
 
-def check_engine(name: str, work: Path, samples, fails: list[str]) -> None:
-    """第 ②③ 连：单视图 / 三视图 / 矢量导出，逐项看实测字节数与像素分布。"""
+def check_interpolation(work: Path, fails: list[str]) -> dict:
+    """第 ④ 连：诊断与降级取证。
+
+    「cubic 不可用所以整张图改用 nearest」这句话之所以有害，是因为它把三种完全不同的
+    情况混成一句：凸包外本来就无定义（数学事实）、凸包内算不出（数据问题）、方法抛错
+    （几何退化）。这里把每种情况各造一份数据，检查回写的诊断能不能把它们分开，
+    顺便验证坐标归一化、重复点合并、留出自检和字体嵌入是否真的生效。
+    """
+    print("  —— 共线拦截")
+    t = np.linspace(0.0, 5.0, 14)
+    try:
+        plot_3d._clean(t.tolist(), (2 * t + 1).tolist(), np.sin(t).tolist(), plot_3d.MAX_POINTS)
+        fails.append("共线数据没被拦下：用户只会看到 Qhull 在深处抛的错，或一张莫名奇怪的图")
+    except plot_3d.SurfaceError as exc:
+        msg = str(exc)
+        print(f"      拦截文案：{msg[:110]}")
+        if "共线" not in msg:
+            fails.append(f"共线报错没说是共线：{msg[:80]}")
+        if "扰动" not in msg:
+            fails.append("报错没交代「不会给共线点加扰动」，用户会以为换个参数就能画")
+
+    print("  —— 清洗取证（重复点 + 非有限值）")
+    gx = np.linspace(0, 3, 6)
+    gy = np.linspace(0, 2, 6)
+    X, Y = np.meshgrid(gx, gy)
+    Z = np.sin(X) * np.cos(Y)
+    # 附 4 个重复坐标（合并掉 3 个）+ 把最后一个改成 NaN（剔除 1 个）
+    xd = X.ravel().tolist() + X.ravel()[:4].tolist()
+    yd = Y.ravel().tolist() + Y.ravel()[:4].tolist()
+    zd = Z.ravel().tolist() + Z.ravel()[:4].tolist()
+    xd[-1] = yd[-1] = zd[-1] = float("nan")
+    _xs, _ys, _zs, dropped, diag = plot_3d._clean(xd, yd, zd, plot_3d.MAX_POINTS)
+    print(f"      points_raw={diag['points_raw']} points_used={diag['points_used']} "
+          f"duplicate_merged={diag['duplicate_merged']} "
+          f"non_finite_dropped={diag['non_finite_dropped']} dropped={dropped}")
+    if diag["duplicate_merged"] != 3 or diag["non_finite_dropped"] != 1:
+        fails.append(f"清洗计数对不上：{diag}")
+
+    print("  —— 尺度失衡（x 跨 1e6、y 跨 1e-3）")
+    big = np.linspace(0, 1e6, 6)
+    tiny = np.linspace(0, 1e-3, 6)
+    XB, YB = np.meshgrid(big, tiny)
+    ZB = np.sin(XB / 1e6 * 4) * np.cos(YB / 1e-3 * 4)
+    try:
+        db = plot_3d._prepare_surface(XB.ravel().tolist(), YB.ravel().tolist(),
+                                      ZB.ravel().tolist(), "cubic", 48, "viridis")
+        print(f"      scale_ratio={db['diag'].get('scale_ratio')} "
+              f"method_used={db['method_used']} hull_ok={db['diag']['hull_ok']} "
+              f"bands={db['bands']}")
+        if not (db["diag"].get("scale_ratio") or 0) > 1e3:
+            fails.append("两轴量级差 1e9 却没报出 scale_ratio，归一化判据形同虚设")
+        if not db["diag"]["hull_ok"] or db["method_used"] not in plot_3d._CHAIN:
+            fails.append("尺度失衡后剖分失败或方法名越界：Qhull 精度问题没被归一化挡住")
+    except plot_3d.SurfaceError as exc:
+        fails.append(f"尺度失衡的数据被判成不可画（{exc}）：归一化没起作用")
+
+    print("  —— 凸包内外分账 + 留出自检")
+    d = plot_3d._prepare_surface(X.ravel().tolist(), Y.ravel().tolist(),
+                                 Z.ravel().tolist(), "cubic", 50, "viridis")
+    dg, ho = d["diag"], d["holdout"]
+    print(f"      grid_cells={dg['grid_cells']} interior={dg['interior_cells']} "
+          f"exterior={dg['exterior_cells']} interior_unfilled={dg['interior_unfilled']} "
+          f"filled={d['filled']} chain={dg['chain']} qhull={dg['qhull_options']!r}")
+    print(f"      bands={d['bands']} method_used={d['method_used']} "
+          f"errors={ {k: v[:40] for k, v in (dg.get('errors') or {}).items()} }")
+    print(f"      留出自检：n={ho.get('n_points')} 训练 {ho.get('n_train')} 测试 "
+          f"{ho.get('n_test')} RMSE={ho.get('rmse')} R²={ho.get('r2')} "
+          f"RMSE/量程={ho.get('rmse_over_span')} 包外={ho.get('n_outside_hull')} seed={ho.get('seed')}")
+    if dg["interior_cells"] + dg["exterior_cells"] != dg["grid_cells"]:
+        fails.append("凸包内 + 凸包外 ≠ 总格数：分账口径不一致，note 里的数字不可信")
+    if sum(d["bands"].values()) != dg["grid_cells"]:
+        fails.append(f"各档格数之和 {sum(d['bands'].values())} ≠ 总格数 {dg['grid_cells']}")
+    if d["filled"] > dg["exterior_cells"] + dg["interior_unfilled"]:
+        fails.append("外推格数超过了「凸包外 + 凸包内填不上」的总和，说明有格子被重复记账")
+    if d["method_used"] not in plot_3d._CHAIN:
+        fails.append(f"method_used={d['method_used']!r} 不在链条取值里，前端与历史都没法解释它")
+    for key in ("scaled", "qhull_options", "chain", "rbf", "rbf_kernel", "rbf_max_points"):
+        if not dg.get(key):
+            fails.append(f"诊断缺少 {key}：降级过程无法复现")
+    if ho and not (0 <= (ho.get("rmse_over_span") or 1) < 0.5):
+        fails.append(f"光滑解析面上的自检误差达到量程的 {ho.get('rmse_over_span')}，插值链本身有问题")
+    if ho and ho.get("seed") != plot_3d._HOLDOUT_SEED:
+        fails.append("留出自检的种子没回写，事后无法复现这个误差数字")
+    if not dg.get("errors") and not dg.get("interior_unfilled") and "不可用" in str(d.get("note")):
+        fails.append(f"没有任何失败档却写着「不可用」：{d.get('note')}")
+
+    print("  —— PDF 字体嵌入（fonttype=42 应为 TrueType/CID，不是 Type3 位图字形）")
+    probe = work / "fonts-probe.pdf"
+    try:
+        plot_3d.generate_smooth_3d_surface(
+            X.ravel().tolist(), Y.ravel().tolist(), Z.ravel().tolist(),
+            work / "fonts-probe.png", method="cubic", grid_resolution=40, dpi=110,
+            title="温度-强度响应面", xlabel="温度/℃", ylabel="浓度/%",
+            zlabel="强度/MPa", exports=("pdf",))
+        if probe.is_file():
+            raw = probe.read_bytes()
+            print(f"      {probe.name} {len(raw)}B /TrueType={raw.count(b'/TrueType')} "
+                  f"/Type0={raw.count(b'/Type0')} /Type3={raw.count(b'/Type3')} "
+                  f"/FontFile2={raw.count(b'/FontFile2')}")
+            if raw.count(b"/Type3"):
+                fails.append("PDF 里出现 /Type3 字形：放大发虚、文字抽不出来，投稿系统按位图打回")
+            if not (raw.count(b"/FontFile2") or raw.count(b"/FontFile3")):
+                fails.append("PDF 没有内嵌字体文件：换台机器打开就变豆腐块")
+        else:
+            fails.append("PDF 导出没落盘，字体嵌入无从核对")
+    except Exception as exc:
+        fails.append(f"字体嵌入检查抛 {type(exc).__name__}: {exc}")
+    return {
+        "method_used": d["method_used"], "grid_shape": list(np.shape(d["Zg"])),
+        "points_used": dg.get("points_used"), "extrapolated_cells": d["filled"],
+        "method_bands": dict(d["bands"]), "diagnostics": dg, "holdout": ho,
+    }
+
+
+def check_engine(name: str, work: Path, samples, fails: list[str]) -> dict:
+    """第 ②③ 连：单视图 / 三视图 / 矢量导出，逐项看实测字节数与像素分布。
+
+    返回单视图那一次的数值段快照，供 main 比对「换引擎不许换数值」。
+    """
     grid, points = samples
+    parity: dict = {}
     for views, panels in (("single", 1), ("triptych", 3)):
         png = work / f"{name}-{views}.png"
         fn = (plot_3d.generate_smooth_3d_surface if name == "matplotlib"
@@ -112,6 +235,10 @@ def check_engine(name: str, work: Path, samples, fails: list[str]) -> None:
             fails.append(f"{name}/{views}：渲染抛 {type(exc).__name__}: {exc}")
             continue
         got = int(info.get("panels") or 1)
+        if views == "single":
+            parity = {k: info.get(k) for k in
+                      ("method_used", "grid_shape", "points_used", "extrapolated_cells",
+                       "method_bands", "diagnostics", "holdout")}
         size = png.stat().st_size if png.is_file() else 0
         stats = _panel_stats(png, max(got, 1)) if got == panels else []
         print(f"  {name:9s} {views:9s} method={info['method_used']:6s} bands={info.get('method_bands')} "
@@ -156,6 +283,7 @@ def check_engine(name: str, work: Path, samples, fails: list[str]) -> None:
                       f"<image>（内嵌位图）{body.count('<image')} 个")
             if not url.startswith("/api/surface3d/exports/"):
                 fails.append(f"{name}/{views}：{fmt} 的下载地址不对：{url!r}")
+    return parity
 
 
 def check_scalar_order(fails: list[str]) -> None:
@@ -199,7 +327,7 @@ def check_scalar_order(fails: list[str]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="3D 曲面链路三连验证")
+    ap = argparse.ArgumentParser(description="3D 曲面链路四连验证")
     ap.add_argument("--engine", choices=["matplotlib", "pyvista", "both"], default="both")
     ap.add_argument("--out", default="", help="产物目录，留空用临时目录")
     ap.add_argument("--keep", action="store_true", help="保留产物目录（默认验证通过就删）")
@@ -222,12 +350,34 @@ def main() -> int:
 
     print("\n[② 渲染结构 + ③ 下载落盘]")
     engines = ["matplotlib", "pyvista"] if args.engine == "both" else [args.engine]
+    snapshots: dict[str, dict] = {}
     for name in engines:
         if name == "pyvista" and not plot_3d._HAVE_PV:
             print(f"  pyvista 不可用（{plot_3d._PV_IMPORT_ERROR}），跳过该引擎")
             continue
-        check_engine(name, work, samples, fails)
+        snap = check_engine(name, work, samples, fails)
+        if snap:
+            snapshots[name] = snap
     check_scalar_order(fails)
+
+    print("\n[④ 诊断与降级取证]")
+    numeric = check_interpolation(work, fails)
+    if len(snapshots) == 2:
+        (a, ea), (b, eb) = list(snapshots.items())
+        same = all(ea.get(k) == eb.get(k) for k in
+                   ("method_used", "grid_shape", "points_used", "extrapolated_cells",
+                    "method_bands", "diagnostics", "holdout"))
+        print(f"  {a} vs {b} 数值段全等={same}（method_used={ea['method_used']}/{eb['method_used']} "
+              f"外推 {ea['extrapolated_cells']}/{eb['extrapolated_cells']} 格）")
+        if not same:
+            for k in ("method_used", "grid_shape", "points_used", "extrapolated_cells",
+                      "method_bands"):
+                if ea.get(k) != eb.get(k):
+                    print(f"      差异 {k}: {ea.get(k)!r} ≠ {eb.get(k)!r}")
+            fails.append(f"换引擎换了数值（{a} ≠ {b}）：同一个 CSV 得到两张不同的曲面，无法判断哪张代表数据")
+    if numeric:
+        print(f"  数值段独立复算：method_used={numeric['method_used']}、外推 "
+              f"{numeric['extrapolated_cells']} 格（与上方渲染链路用的是两份数据，只作口径对照）")
 
     print("\n[结论]")
     if fails:
@@ -237,7 +387,7 @@ def main() -> int:
         return 1
     if not args.keep and not args.out:
         shutil.rmtree(work, ignore_errors=True)
-    print("  ✓ 字体、渲染结构、矢量与位图下载全部通过")
+    print("  ✓ 字体、渲染结构、矢量与位图下载、诊断与降级取证全部通过")
     return 0
 
 

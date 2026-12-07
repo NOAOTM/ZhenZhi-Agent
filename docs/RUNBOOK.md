@@ -2,7 +2,7 @@
 
 部署与启动的完整步骤仍以 [README.md](file:///D:/Backup/Python/Competition/README.md) 为准，本文件只写这次升级新增的部分。
 深度链路结构见 `docs/GRAPH_REFACTOR.md`，排版见 `docs/PDF_REPORT.md`，提示词见 `docs/PROMPTS.md`，表格见 `docs/EXCEL_MIGRATION.md`，
-3D 双引擎见 `docs/PYVISTA_HEADLESS.md`，数据编排（DataFlow）见 `docs/DATAFLOW.md`。
+3D 双引擎见 `docs/PYVISTA_HEADLESS.md`，3D 插值降级链与自检口径见 `docs/INTERPOLATION.md`，数据编排（DataFlow）见 `docs/DATAFLOW.md`。
 
 ---
 
@@ -34,15 +34,15 @@ apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 fonts-noto-cjk
 
 ```bash
 cd D:/Backup/Python/Competition
-python -m pytest                 # 167 passed, 1 deselected（约 40s）
+python -m pytest                 # 185 passed, 1 deselected（约 45s）
 python -m pytest -m network -v   # 需要 Tavily key，默认不跑（会真扣额度）
 python -m pytest tests/unit/test_pdf_renderer.py -v
 python -m pytest tests/unit/test_dataflow.py -v   # 准入 / IR / 推荐 / 构建 / 五项校验 / 事件协议
-python -m pytest tests/unit/test_plot_3d_engine.py -v   # 3D 双引擎：插值分带、三视图、矢量导出
+python -m pytest tests/unit/test_plot_3d_engine.py -v   # 3D 双引擎：插值分带、诊断取证、三视图、矢量导出
 
-# 3D 曲面的「三连验证」（字体 / 渲染结构 / 下载落盘），需要能 import pyvista 的环境才有第 ② 步
-python tools/verify_surface3d.py --engine matplotlib   # 没有 VTK 也能跑
-python tools/verify_surface3d.py --engine both        # 真 VTK 环境，退出码非 0 就是没验收过
+# 3D 曲面的「四连验证」（字体 / 渲染结构 / 下载落盘 / 诊断与降级取证），需要能 import pyvista 的环境才有第 ② 步的引擎比对
+python tools/verify_surface3d.py --engine matplotlib   # 没有 VTK 也能跑，①③④ 全在里面
+python tools/verify_surface3d.py --engine both         # 真 VTK 环境，退出码非 0 就是没验收过
 ```
 
 单测里的假 pyvista 只保证「调用形状对」；**方块图、配色错位、文字压字这类只有真渲染才暴露**，
@@ -76,6 +76,11 @@ curl -s localhost:8100/health | python -m json.tool
 | `config.surface3d.cjk_font` | 非空 | 空串时 pyvista 图内一律 ASCII 标注，matplotlib 图内中文会是方块 → 装 `fonts-noto-cjk` |
 | `config.surface3d.cjk_font_file` | 启用 pyvista 时非空 | 族名匹配上了但**没有可传给 VTK 的文件路径**，中文照样不出字；`fc-cache -f` 后重启 |
 | `config.surface3d.views` / `exports` | `["single","triptych"]` / `["svg","pdf"]` | 空说明前端拿不到勾选入口，是 `/health` 缓存或旧镜像，不是代码开关 |
+| `config.surface3d.methods` / `fill_chain` | `["cubic","linear","nearest"]` / `["cubic","rbf","linear","nearest"]` | `methods` 是用户能选的，`fill_chain` 是服务端逐格接管的顺序；改 `.env` 后链条没变就是旧镜像 |
+| `config.surface3d.rbf` | `auto` | `off` 时 cubic 因几何退化失败就只剩 linear/nearest 兜底（摘要里会写「已关闭」）；填别的值按 `auto` 跑并在 `engine_note` 留痕 |
+| `config.surface3d.qhull_options` / `rbf_kernel` / `rbf_max_points` | `Qbb Qc Qz` / `thin_plate_spline` / `1500` | 与 `docs/INTERPOLATION.md` 第 3 节不一致说明镜像里的代码不是这一版 |
+| `config.surface3d.holdout_seed` | `20261207` | 固定种子，留出自检数字靠它复现；改了它，历史任务的误差就没法重算 |
+| `config.surface3d.versions` | 三个非空版本串 | 留空 = 后端缺 scipy/numpy/matplotlib（`available=false`），出图整条链路不可用 |
 | `config.dataflow.scan_policy` | `degrade` | 装上 clamav 后才可切 `reject`（任务书原口径：扫描不可用一律拒绝）；没装就切 `reject` 会让所有上传被拒 |
 | `config.dataflow.scan_available` | 本机常为 `false` | `false` 时 `scan_engine=""` + `scan_reason` 给原因，事件里 `scan_status=skipped` 是**如实上报**，不是扫描失败 |
 | `config.dataflow.pipeline_version` / `ir_version` | `dataflow-1.0` / `ir-1.0` | 每个 `chart.json` 的 `spec.provenance` 里都带着，对不上就是产物与代码版本混用了 |
@@ -97,7 +102,17 @@ curl -s localhost:8100/health | python -m json.tool
 | 3D 图里中文轴名整段消失 | 图内顶部有没有中文行；`config.surface3d.cjk_font` | VTK 的轴标题只认 arial/courier/times，中文只能走 `add_text(font_file=…)`；没中文字体文件时后端刻意只用 ASCII 并写进 `note`，不是 bug |
 | 3D 曲面像塑料方块（每片一个平色） | 该次任务的 `method_bands`、`grid_shape`、引擎 | 成因有四个，逐个排：① 没开平滑着色（pyvista 的 `smooth_shading` / matplotlib 的 `shade`，代码里已钉死）② 色阶太离散（`n_colors=256`）③ 网格太稀（调 `grid_resolution`）④ 网格太密反而看不出过渡——用三视图的第 ③ 格（线框）判断真实网格密度 |
 | 3D 曲面形状对但**颜色配错位置** | `tools/verify_surface3d.py` 的标量序三行 | pyvista 的 `StructuredGrid` 顶点是 Fortran 序，`Zg.ravel()` 默认 C 序，方阵网格上表现为沿对角线镜像。`_pv_smooth_surface()` 已按顶点实际顺序写标量，顺序判不出来直接抛错回落 matplotlib；出现回落说明 numpy/pyvista 版本组合超出实测范围 |
-| 右侧面板写「cubic 插值不可用，已自动降级为 nearest」 | 该任务的 `method_bands` 与步骤摘要 | 这句文案已经废除（它是整段换方法，把 cubic 已经补出的格子全丢了）。现在按格分带保留，摘要里写「cubic N 格 · linear M 格」。若还看到这句，说明跑的是旧镜像 |
+| 右侧面板写「cubic 插值不可用，已自动降级为 nearest」 | 该任务的 `method_bands` 与步骤摘要 | 这句文案已经废除（它是整段换方法，把 cubic 已经补出的格子全丢了）。现在按格分带保留，摘要里写「cubic N 格 · RBF M 格」。若还看到这句，说明跑的是旧镜像 |
+| 报「数据点在 X-Y 平面上共线」 | `diagnostics.svd_ratio`（≤1e-10 才拒） | 这是如实拒绝，不是 bug：**不给共线点加扰动伪造二维结构**。让用户补覆盖二维区域的采样点；贴着直线但有一线分量的薄带不会被拒，只会写 `near_collinear` + note |
+| 报 QH6154 / input is degenerate | `diagnostics.errors.delaunay`、`duplicate_merged` | 重复 (x,y) 已按均值合并，剩下的成因是共线或点太少；把 `errors` 里的原始异常直接给用户看，别只说「插值失败」 |
+| cubic 出来一大片 NaN | `interior_cells` vs `exterior_cells` | 凸包外无定义是数学事实（网格比数据宽），掩膜交给 nearest 并计入 `extrapolated_cells`；只有 `interior_unfilled>0` 才是数据问题 |
+| 曲面形状像 cubic 但突然变成分片常值 | `method_bands` 里 nearest/rbf 是否占多数 + `errors` | 说明内区 cubic 无解由下一档接管，`note` 里带着那一档的原始异常；加密采样或改用 linear，而不是怀疑渲染 |
+| 曲面边缘有锯齿/翘成鳍 | `interior_unfilled`、`filled`、`holdout.rmse_over_span` | 边缘靠外推撑出来就不能当数据解读；点数 <30 时 note 会主动建议改 linear 或补采样 |
+| 图上负号 `-0.968` 显示成方块 | `plt.rcParams["axes.unicode_minus"]`（代码已置 `False`） | 默认用 U+2212，中文字体族里常常没有这个字形，而且日志零异常；看到方块先确认跑的是这一版镜像 |
+| 色标条上文字乱码/和刻度打架 | 三视图第 ① 格截图 + `tests/unit/test_plot_3d_engine.py::test_matplotlib_colorbar_never_lands_on_the_3d_axes` | 色条axes 不能挂进 3D 轴的投影里；这条已由单测钉住，出现回归说明有人重排了子图 |
+| 下载的 PDF 打开变豆腐块 / 文字复制不出来 | 导出件里 `/Type3`、`/FontFile2` 计数（`verify_surface3d.py` 第 ④ 连会打印） | `pdf.fonttype=42` 未生效才会出 `/Type3` 位图字形；期望是 `/Type0 + /FontFile2` 内嵌 |
+| 导出图整张空白 | PNG 字节数 + 每格灰度 σ（第 ② 连） | σ≈0 就是那格没画东西；先跑 `tools/verify_surface3d.py` 再怀疑 DPI |
+| 留出自检的 RMSE 大得离谱 | `holdout.rmse_over_span`、`n_outside_hull` | 按 z 量程归一后才可读；`n_outside_hull` 占比高说明测试点大量落在训练凸包外，那个数是外推误差不是插值误差 |
 | 下载的 SVG/PDF 放大就糊 | 文件里的 `<path>` / `<image>` 数量（`verify_surface3d.py` 会打印） | pyvista 的 `save_graphic` 只把坐标轴和色条画成矢量，曲面本体是栅格；要真矢量用 matplotlib 引擎。两个引擎的矢量程度不同是**实测事实**，不是导出坏了 |
 | `docker build` 挂在 `BUILD FAILED: 镜像里没有任何中文字体` | 构建日志里 `fc-list :lang=zh` 的输出 | 这是刻意留的构建期闸门：字体没装成功就**不许**出镜像，否则用户只会收到一张豆腐块图且日志零异常。检查 `fonts-noto-cjk` 是否被镜像源/代理挡下，或换字体族后重新 `fc-cache -f` |
 | DataFlow 报「改后缀伪装」 | `chart.json` 的 `ir.security.detected_mime` 与 `mime_evidence` | 真是用户改错了后缀（常见：把 xlsx 改名成 csv）→ 让他改回来；真是我们判错 → 只有在这种情况下才动 `_SIGNATURES`/`expected_mime`，别放宽校验 |
@@ -130,6 +145,7 @@ RESEARCH_MODE=fast
 EXCEL_PARSER=stdlib
 REPORT_PREFACE=false
 SURFACE3D_ENGINE=matplotlib   # 3D 曲面退回唯一保底引擎，pyvista 装了也不用
+SURFACE3D_RBF=off             # 关掉链条里的 RBF 档：cubic 退化时直接由 linear/nearest 接管
 PDF_ENGINE=matplotlib        # 或直接 TAVILY_API_KEY= 关掉联网
 DATAFLOW_SCAN_POLICY=degrade # 装了 clamav 才会用 reject；degrade 只多一条 notice，不改判定逻辑
 docker compose up -d backend

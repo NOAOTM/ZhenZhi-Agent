@@ -130,12 +130,17 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
 - **流式正文按块原样透传**：SSE 的 `delta` 不做逐块 `trim`。模型分块经常正好切在换行上，
   一旦吃掉这些换行，代码块与 Mermaid 源码会粘成一行，前端必然解析失败（思维链剥离只在非流式收口时 trim）。
 - **科研级 3D 平滑曲面**（模块十二）：侧栏「更多技能 → 3D 曲面图」粘贴 (x,y,z) 表格或选 CSV 文件，
-  后端 `scipy.interpolate.griddata` 把离散点插值到规则网格，再用
+  后端把离散点插值到规则网格，再用
   `matplotlib`（Agg，无 display）渲染 300 DPI 平滑曲面：无网格描边、无锯齿、带 colorbar 与中文轴标签。
-  插值不是「整段换方法」：cubic 补不出的格子才交给 linear、再由 nearest 逐格接管，最后由均值兜底，
-  **每一档实际补出多少格**都在 `method_bands` 里如实回写并写进步骤摘要（不会再出现「cubic 不可用，
-  已自动降级为 nearest」这种把已有成果全抹掉的谎话）。凸包外的格子在图注与步骤里标注
-  「边界外为外推，不可作科学解读」。
+  插值不是「整段换方法」：先诊断几何再逐格降级，链条是 **cubic → RBF（仅凸包内）→ linear →
+  nearest → 均值兜底**，**每一档实际补出多少格、每一档为什么失败**分别回写在
+  `method_bands` 与 `diagnostics.errors` 里，并同步进步骤摘要（不会再出现「cubic 不可用，
+  已自动降级为 nearest」这种把已有成果全抹掉的谎话）。共线点集直接拒绝并说明
+  「不会给点加扰动来伪造二维结构」；坐标先归一化到 [0,1] 才做 Delaunay 剖分（x 跨 1e6、
+  y 跨 1e-3 时 Qhull 精度会崩）；**凸包外无定义**（数学事实，走 nearest 外推并标注
+  「边界外为外推，不可作科学解读」）与**凸包内填不出**（数据问题，单独计数并点名）分开表述。
+  另附随机留 20% 点的自检误差（`holdout.rmse / r2 / rmse_over_span`，固定种子可复现）与版本快照
+  （`provenance`），口径与排查表见 `docs/INTERPOLATION.md`。
   两条入口共用 `plot_3d.render_surface`：`POST /api/generate-3d-surface`（同步，便于脚本调用）与
   `POST /api/jobs {kind:"surface3d"}`（走折叠面板/取消/断线恢复，页面默认用这条）。
   数据点 <4、长度不一致、网格越界是渲染前置拦截 → HTTP 422 中文原因；渲染本身失败/超时/缺依赖 →
@@ -150,8 +155,9 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   渲染时透明回落 matplotlib 并在图片说明里写明「本次已改用 matplotlib」。`/health` 的
   `config.surface3d.engine_effective` 是唯一的生效口径。选型证据与无头渲染审计报告在
   `tools/pyvista-headless/`，接入说明与实测/推断分档见 `docs/PYVISTA_HEADLESS.md`。
-  验收不靠人眼：`python tools/verify_surface3d.py` 跑「三连验证」（中文字体是否真的可用、
-  三视图每格是否真有内容、PNG/SVG/PDF 是否真的落盘），任何一条不满足就退出码 1 并打印实测数字。
+  验收不靠人眼：`python tools/verify_surface3d.py` 跑「四连验证」（中文字体是否真的可用、
+  三视图每格是否真有内容、PNG/SVG/PDF 是否真的落盘、共线/重复点/凸包分账与 PDF 字体嵌入
+  是否真能取证），任何一条不满足就退出码 1 并打印实测数字。
 - **数据编排 DataFlow**（模块十三）：侧栏「数据图表」新增「自动编排」档——上传任意表格文件
   （CSV/TSV/JSON/Markdown/XLSX/XLS，或带文本层的 PDF），后端按五阶段跑一条**确定性、不调大模型**的链路：
   准入（白名单 + Magic Bytes + NUL 截断符 + 扫描状态）→ 解析为统一 IR（保存单元格**原文**，缺失与零值分开计数，

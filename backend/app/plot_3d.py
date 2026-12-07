@@ -43,7 +43,9 @@ try:
     matplotlib.use("Agg")                       # 关键：无头环境，必须在 pyplot 之前
     import matplotlib.pyplot as plt
     import numpy as np
-    from scipy.interpolate import griddata
+    import scipy
+    from scipy.interpolate import CloughTocher2DInterpolator, RBFInterpolator, griddata
+    from scipy.spatial import Delaunay, QhullError
 
     _HAVE_STACK = True
     _IMPORT_ERROR = ""
@@ -74,19 +76,30 @@ MAX_POINTS = 20000
 MAX_GRID = 200
 MIN_GRID = 8
 DEFAULT_GRID = 120
-_CHAIN = ("cubic", "linear", "nearest")         # 2.2 的降级链顺序
+_CHAIN = ("cubic", "rbf", "linear", "nearest")   # 分带降级链顺序（rbf 是服务端自动档，不开放给用户选）
+_METHODS = ("cubic", "linear", "nearest")        # 用户在请求里能选的方法
 _ENGINES = ("matplotlib", "pyvista")            # SURFACE3D_ENGINE 的合法取值
 _VIEWS = ("single", "triptych")                 # 单视图 / 三视图三联（平滑曲面·等高线·线框）
 _EXPORT_FMT = ("svg", "pdf")                    # 矢量下载格式；PNG 是主图，不在此列
 _EXPORT_TYPE = {"svg": "image/svg+xml", "pdf": "application/pdf"}
 _CONTOUR_LEVELS = 12                            # 等高线条数，两个引擎用同一个数才可比
 _N_COLORS = 256                                 # 连续色标：≥64 才会出现分层色带（方块观感的成因之一）
+# Qhull 的剖分判据是纯几何的，坐标尺度失衡（x 跨 1e6、y 跨 1e-3）时会退化甚至直接报 QH6154。
+# 先把 (x,y) 归一化到 [0,1] 再剖分，Qbb Qc Qz 让 Qhull 按输入范围缩放并保留共面/窄形信息。
+_QHULL_OPTS = "Qbb Qc Qz"
+# 全局 RBF 要解稠密线性方程组：O(N³) 计算、O(N²) 内存，4 核 8G 上 1500 点已经是要命的量级。
+_RBF_MAX_POINTS = 1500
+_RBF_KERNEL = "thin_plate_spline"
+_RBF_SMOOTHING = 1e-6                           # 几乎不抹平：这是插值自检，不是拟合平滑
+_RBF_DEGREE = 1                                 # 一元多项式尾部，薄板样条的推荐值
+_HOLDOUT_SEED = 20261207                        # 固定种子：同输入必同输出，自检数字也得可复现
+_HOLDOUT_MIN = 12                               # 少于这个点数，留 20% 出来的误差没有统计意义
 _pv_probe: dict[str, Any] | None = None         # VTK 离屏窗口的一次性探测缓存
 
 _cfg: dict[str, Any] = {"timeout": 90.0, "dpi": 300, "default_grid": DEFAULT_GRID,
                         "max_points": MAX_POINTS, "concurrency": 2,
                         "engine": "matplotlib", "engine_effective": "matplotlib",
-                        "engine_note": ""}
+                        "engine_note": "", "rbf": "auto"}
 
 
 def _resolve_engine(raw: Any) -> tuple[str, str, str]:
@@ -110,6 +123,10 @@ def configure(settings) -> None:
     grid = int(getattr(settings, "surface3d_grid", DEFAULT_GRID) or DEFAULT_GRID)
     conc = int(min(4, max(1, int(getattr(settings, "surface3d_concurrency", 2) or 2))))
     want, eff, note = _resolve_engine(getattr(settings, "surface3d_engine", "matplotlib"))
+    rbf = str(getattr(settings, "surface3d_rbf", "auto") or "auto").strip().lower()
+    if rbf not in ("auto", "off"):
+        note = "；".join(v for v in (note, f"SURFACE3D_RBF={rbf} 不是合法取值，按 auto 跑") if v)
+        rbf = "auto"
     _cfg = {
         "timeout": float(max(10, int(getattr(settings, "surface3d_timeout", 90) or 90))),
         "dpi": int(min(600, max(80, int(getattr(settings, "surface3d_dpi", 300) or 300)))),
@@ -118,15 +135,16 @@ def configure(settings) -> None:
                                                               MAX_POINTS) or MAX_POINTS)))),
         "concurrency": conc,
         "engine": want, "engine_effective": eff, "engine_note": note,
+        "rbf": rbf,
     }
     _gate.reset(conc)
     if note:
         logger.warning("3D 曲面引擎回落：%s", note)
     logger.info("3D 曲面渲染已配置 engine=%s(生效=%s) available=%s pyvista=%s "
-                "timeout=%.0fs dpi=%d grid=%d 上限=%d 点/%d 并发",
+                "timeout=%.0fs dpi=%d grid=%d 上限=%d 点/%d 并发 rbf=%s",
                 want, eff, _HAVE_STACK, _PV_VERSION or "未装",
                 _cfg["timeout"], _cfg["dpi"], _cfg["default_grid"],
-                _cfg["max_points"], _cfg["concurrency"])
+                _cfg["max_points"], _cfg["concurrency"], rbf)
 
 
 def _pv_render_window(plotter) -> Any:
@@ -191,10 +209,19 @@ def status() -> dict:
             # 容器里到底有没有吃到 fonts-noto-cjk，运维只需看 /health 这一个字段
             "cjk_font": _apply_fonts() if _HAVE_STACK else "",
             # 字体**文件**路径：VTK 只认 add_text(font_file=…)，光有族名不够，
-            # 运维拿它一眼判断「镜像里的字体到底被 matplotlib 扫到了没有」（三连验证第 ① 条）
+            # 运维拿它一眼判断「镜像里的字体到底被 matplotlib 扫到了没有」（四连验证第 ① 条）
             "cjk_font_file": _pv_text_font() if (_HAVE_STACK and _HAVE_PV) else "",
             "views": list(_VIEWS), "exports": list(_EXPORT_FMT),
-            "contour_levels": _CONTOUR_LEVELS, "n_colors": _N_COLORS}
+            "contour_levels": _CONTOUR_LEVELS, "n_colors": _N_COLORS,
+            # 插值链的口径也要能在 /health 上核实：改了 .env 却没生效，看这几个字段就知道
+            "methods": list(_METHODS), "fill_chain": list(_CHAIN),
+            "rbf": _cfg.get("rbf", "auto"), "rbf_kernel": _RBF_KERNEL,
+            "rbf_max_points": _RBF_MAX_POINTS, "qhull_options": _QHULL_OPTS,
+            "holdout_seed": _HOLDOUT_SEED,
+            "versions": {"numpy": getattr(np, "__version__", ""),
+                         "scipy": getattr(scipy, "__version__", ""),
+                         "matplotlib": getattr(matplotlib, "__version__", "")}
+            if _HAVE_STACK else {}}
 
 
 class SurfaceError(ValueError):
@@ -217,14 +244,25 @@ def _prepare_surface(x, y, z, method: str, grid_resolution: int, cmap: str) -> d
     用户就无从判断哪张才代表数据——换引擎只能换画法，不能换数值。
     """
     max_points = int(_cfg.get("max_points") or MAX_POINTS)
-    xs, ys, zs, dropped = _clean(x, y, z, max_points)
+    xs, ys, zs, dropped, diag = _clean(x, y, z, max_points)
     Xg, Yg = _grid(int(grid_resolution or _cfg["default_grid"]), xs, ys)
-    Zg, used, filled, note, bands, ext_mask = _interpolate(xs, ys, zs, Xg, Yg, method, max_points)
+    rbf = str(_cfg.get("rbf") or "auto")
+    Zg, used, filled, note, bands, ext_mask, diag = _interpolate(
+        xs, ys, zs, Xg, Yg, method, max_points, rbf, diag)
+    if diag.get("near_collinear"):
+        # 没到拒绝线，但二维结构本来就薄：曲面在垂直方向主要由邻近外推撑起来
+        note = "；".join(v for v in (note, f"点集接近共线（退化度 {diag['svd_ratio']:.2e}），"
+                                        "垂直方向的曲面形态主要由外推决定") if v)
     # 三次样条在稀疏采样上会过冲（边界翘成"鳍"），画面平滑但不等于数据。
     # 与其悄悄换成 linear 假装没事，不如把风险写进 note 让用户自己决定。
     if used == "cubic" and len(xs) < 30:
         note = "；".join(v for v in (note, f"只有 {len(xs)} 个采样点，三次样条可能在边界过冲，"
                                         "建议改用 linear 或补采样") if v)
+    holdout = _holdout(xs, ys, zs, used)
+    if holdout.get("rmse_over_span") is not None:
+        note = "；".join(v for v in (note, f"留出自检：随机留 {holdout['n_test']} 点回插，"
+                                        f"RMSE {holdout['rmse']:g}（z 量程 {holdout['z_span']:g} "
+                                        f"的 {holdout['rmse_over_span'] * 100:.1f}%）") if v)
     cmap_used = str(cmap or "viridis")
     try:
         matplotlib.colormaps[cmap_used]
@@ -234,14 +272,43 @@ def _prepare_surface(x, y, z, method: str, grid_resolution: int, cmap: str) -> d
         note = "；".join(v for v in (note, f"配色 {cmap} 不存在，已改用 viridis") if v)
     return {"xs": xs, "Xg": Xg, "Yg": Yg, "Zg": Zg, "method_used": used,
             "filled": int(filled), "dropped": int(dropped), "note": note,
-            "bands": dict(bands), "ext_mask": ext_mask,
+            "bands": dict(bands), "ext_mask": ext_mask, "diag": diag, "holdout": holdout,
+            "provenance": _provenance(bands, method, rbf),
             "grid": int(grid_resolution or _cfg["default_grid"]),
             "cmap_used": cmap_used}
 
 
 # --------------------------------------------------------------------- 数据清洗
 
-def _clean(x, y, z, max_points: int) -> tuple[Any, Any, Any, int]:
+def _finite(v: Any, digits: int = 6) -> float | None:
+    """把可能为 inf/NaN 的统计量收敛成 JSON 安全的浮点数（宁可少报，不许产出非法 JSON）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or abs(f) > 1e15:
+        return None
+    return round(f, digits)
+
+
+def _degeneracy(xs: Any, ys: Any) -> tuple[float, float | None]:
+    """点集在 X-Y 平面的二维退化度：返回 (第二奇异值/第一奇异值, 两轴跨度比)。
+
+    判据用 SVD 而不是相关系数：|corr|≈1 只对斜率 ±1 方向的共线敏感，尺度悬殊时又会被大轴
+    主导；而 Qhull 报 QH6154 的成因是几何的——三角形面积趋 0。s₂/s₁ 正是点云短轴与长轴之比
+    （无量纲、恒在 0~1），所以它才和「cubic 到底能不能剖分」一一对应。
+    分母刻意用 s₁ 而不是坐标跨度：跨度不随点数增长，奇异值增长 ~√N，用跨度除会让同一个
+    形状的退化度随采样密度漂移，阈值就没有可比性了。
+    """
+    pts = np.column_stack([xs, ys])
+    c = pts - pts.mean(axis=0)
+    s = np.linalg.svd(c, compute_uv=False)
+    ratio = float(s[-1] / s[0]) if s.size >= 2 and s[0] > 0 else 0.0
+    span = np.ptp(pts, axis=0)
+    return ratio, (float(span.max() / span.min()) if span.min() > 0 else None)
+
+
+def _clean(x, y, z, max_points: int) -> tuple[Any, Any, Any, int, dict[str, Any]]:
     """转 float64 -> 剔除 NaN/inf -> 去重（同 xy 取均值）-> 越界与退化判定。"""
     try:
         xs = np.asarray([float(v) for v in x], dtype=np.float64)
@@ -268,12 +335,13 @@ def _clean(x, y, z, max_points: int) -> tuple[Any, Any, Any, int]:
     pts = np.column_stack([xs, ys])
     uniq, inv = np.unique(pts, axis=0, return_inverse=True)
     inv = np.asarray(inv).ravel()      # numpy 2.x 对 axis=0 会把 inverse 返回成 (N,1)
-    if len(uniq) != len(pts):
+    dup = int(len(pts) - len(uniq))
+    if dup:
         # 重复坐标直接喂给 Delaunay 会报 "input is degenerate"，同名多值按均值合并最稳
         cnt = np.bincount(inv).astype(np.float64)
         zs = np.bincount(inv, weights=zs) / np.maximum(cnt, 1.0)
         xs, ys = uniq[:, 0], uniq[:, 1]
-        dropped += int(len(pts) - len(uniq))
+        dropped += dup
     if len(xs) < MIN_POINTS:
         raise SurfaceError(f"去重后只剩 {len(xs)} 个不同坐标，无法插值成曲面")
 
@@ -281,16 +349,19 @@ def _clean(x, y, z, max_points: int) -> tuple[Any, Any, Any, int]:
     span_y = float(ys.max() - ys.min())
     if span_x <= 0 or span_y <= 0:
         raise SurfaceError("X 或 Y 方向只有一个取值（数据是一条线/一个点），构不成三维曲面")
-    # 所有点几乎落在一条直线上时 Delaunay 三角化会退化，提前拦下比 Qhull 报错更快
-    cx = xs - float(xs.mean())
-    cy = ys - float(ys.mean())
-    sx = float(np.sqrt((cx * cx).sum())) or 1.0
-    sy = float(np.sqrt((cy * cy).sum())) or 1.0
-    corr = float((cx * cy).sum() / (sx * sy))
-    resid = float(np.sqrt(max(0.0, 1.0 - corr * corr)))
-    if resid < 1e-6:
-        raise SurfaceError("数据点在 X-Y 平面上共线，无法插值出曲面；请补充覆盖二维区域的采样点")
-    return xs, ys, zs, dropped
+    # 所有点落在一条直线上时 Delaunay 无三角形可剖分，提前拦下比 Qhull 报错更快也更准
+    svd_ratio, scale_ratio = _degeneracy(xs, ys)
+    if svd_ratio <= 1e-10:
+        raise SurfaceError(f"数据点在 X-Y 平面上共线（退化度 {svd_ratio:.2e}），"
+                           "无法插值出曲面；请补充覆盖二维区域的采样点。"
+                           "这里不会给点加扰动来伪造二维结构")
+    diag = {"points_raw": n_raw, "points_used": int(len(xs)),
+            "non_finite_dropped": int(n_raw - int(keep.sum())), "duplicate_merged": dup,
+            "span_x": _finite(span_x, 6), "span_y": _finite(span_y, 6),
+            "svd_ratio": _finite(svd_ratio, 12), "scale_ratio": _finite(scale_ratio, 3),
+            # 接近共线但还能剖分：不拦（数据是用户的），但必须让人看见风险
+            "near_collinear": bool(svd_ratio < 1e-6)}
+    return xs, ys, zs, dropped, diag
 
 
 def _grid(res: int, xs, ys) -> tuple[Any, Any]:
@@ -317,41 +388,107 @@ def _blend_exterior(Z: Any, mask: Any, iters: int = 30) -> Any:
     return out
 
 
-def _interpolate(xs, ys, zs, Xg, Yg, method: str,
-                 max_points: int) -> tuple[Any, str, int, str, dict[str, int]]:
-    """分带填充：先用请求的方法算内区，剩下的空洞再依次交给 linear / nearest。
+def _chain_for(method: str) -> list[str]:
+    """请求的方法永远排第一，其余按 cubic → rbf → linear → nearest 逐格接管。
+
+    rbf 不开放给用户选（全局 RBF 的核宽度与 smoothing 需要人判断），但它是 cubic 因几何
+    退化失败时比 linear/nearest 更体面的一档：不依赖 Delaunay，且只允许补凸包**内**的空洞。
+    """
+    return [method] + [m for m in _CHAIN if m != method]
+
+
+def _norm_query(xs, ys, Xg, Yg):
+    """把散点与网格点用同一组 (lo, span) 线性映射到 [0,1]，格点顺序与形状完全不变。
+
+    Qhull 的几何判据和 RBF 的距离核都对坐标尺度敏感：x 跨 1e6、y 跨 1e-3 时不归一化，
+    等于让大轴独占距离，剖分与核宽度都失真。
+    """
+    pts = np.column_stack([xs, ys])
+    lo = pts.min(axis=0)
+    span = np.ptp(pts, axis=0)
+    span[span <= 0] = 1.0
+    return (pts - lo) / span, (Xg - lo[0]) / span[0], (Yg - lo[1]) / span[1]
+
+
+def _interpolate(xs, ys, zs, Xg, Yg, method: str, max_points: int,
+                 rbf: str = "auto",
+                 diag: dict[str, Any] | None = None
+                 ) -> tuple[Any, str, int, str, dict[str, int], Any, dict[str, Any]]:
+    """分带填充：先用请求的方法算内区，剩下的空洞再依次交给 rbf / linear / nearest。
 
     griddata 只在数据凸包**内部**插值，凸包外一律 NaN；直接渲染会开出大片空洞。
     旧写法是「cubic 命中率低于 30% 就整张图改用 nearest」——内区明明已经算出光滑值却被
     整段丢掉，画出来一片分片常值的台阶，右侧还写着「cubic 插值不可用」。现在逐格保留
-    链条里最好的那一段：cubic 内区 → linear 补 → nearest 补（真·外推）→ 均值兜底。
+    链条里最好的那一段，并把「凸包外无定义」与「凸包内算不出」分开计数：前者是数学事实
+    （网格比数据宽），后者才是数据质量问题——两者该给用户看的话完全不同。
 
-    返回 (网格值, 图面主导方法, 外推格数, 备注, 各方法补出的格数)。
+    返回 (网格值, 图面主导方法, 外推格数, 备注, 各方法补出的格数, 外推掩膜, 诊断)。
     `method_used` 取**补出格数最多的内区方法**，因为眼睛看到的平滑度就是它决定的；
     各档实际占比同时放进 bands，前端与 note 都能按格数说话，而不是只报一个方法名。
     """
-    pts = np.column_stack([xs, ys])
+    pn, Xn, Yn = _norm_query(xs, ys, Xg, Yg)
+    qn = np.column_stack([Xn.ravel(), Yn.ravel()])
     Zg = np.full(np.shape(Xg), np.nan, dtype=np.float64)
     bands: dict[str, int] = {}
     masks: dict[str, Any] = {}
-    last_exc: Exception | None = None
-    for m in [method] + [x for x in _CHAIN if x != method]:
+    errors: dict[str, str] = {}
+    hull = None
+    inside = None
+    try:
+        # 一次剖分同时服务 cubic 与凸包掩膜。griddata 内部还会再剖一次，但它不暴露三角形，
+        # 也就回答不了「这格 NaN 是凸包外还是内部失败」。
+        hull = Delaunay(pn, qhull_options=_QHULL_OPTS)
+        inside = (hull.find_simplex(qn) >= 0).reshape(np.shape(Xg))
+    except Exception as exc:
+        errors["delaunay"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+        logger.warning("3D 插值凸包构造失败（点集近退化）：%s", errors["delaunay"])
+
+    for m in _chain_for(method):
         holes = ~np.isfinite(Zg)
         if not holes.any():
             break
+        if m == "rbf":
+            if rbf == "off":
+                errors["rbf"] = "已关闭（SURFACE3D_RBF=off）"
+                continue
+            if len(pn) > _RBF_MAX_POINTS:
+                errors["rbf"] = f"跳过：点数 {len(pn)} > 上限 {_RBF_MAX_POINTS}（全局 RBF 是 O(N³)）"
+                continue
+            if inside is None:
+                errors["rbf"] = "跳过：凸包构造失败，无法界定 RBF 的可信区"
+                continue
         try:
-            cand = griddata(pts, zs, (Xg, Yg), method=m)
+            if m == "cubic":
+                if hull is None:
+                    raise SurfaceError(errors.get("delaunay") or "Delaunay 剖分未成功")
+                cand = CloughTocher2DInterpolator(hull, zs, fill_value=np.nan,
+                                                  tol=1e-6, maxiter=400)(Xn, Yn)
+            elif m == "rbf":
+                cand = RBFInterpolator(pn, zs, kernel=_RBF_KERNEL, smoothing=_RBF_SMOOTHING,
+                                       degree=_RBF_DEGREE)(qn).reshape(np.shape(Xg))
+            else:
+                cand = griddata(pn, zs, (Xn, Yn), method=m)
         except Exception as exc:                    # QhullError / ValueError 都要接住
-            last_exc = exc
-            logger.warning("3D 插值 method=%s 抛错，剩下的空洞交给下一档：%s: %s",
-                           m, type(exc).__name__, exc)
+            errors[m] = f"{type(exc).__name__}: {str(exc)[:140]}"
+            logger.warning("3D 插值 method=%s 抛错，剩下的空洞交给下一档：%s", m, errors[m])
             continue
         if cand is None:
+            errors[m] = "返回空结果"
             continue
         take = holes & np.isfinite(cand)
+        if m == "rbf" and inside is not None:
+            # RBF 在凸包外是纯外推，薄板样条能甩出离谱极值；只让它补内区空洞
+            take = take & inside
         if not take.any():
-            last_exc = SurfaceError(f"{m} 补不出任何有效网格点（采样太稀或几乎共线）")
-            logger.warning("3D 插值 method=%s 一格都没补上，继续下一档", m)
+            # 「这一档没补上」有两种完全不同的含义：凸包内还剩洞（数据质量问题）vs 只剩凸包外
+            # （数学事实）。写混了就是把正常的外推区说成"采样太稀"，用户照着去加密采样也治不好。
+            interior_holes = int((holes & inside).sum()) if inside is not None else -1
+            if interior_holes == 0:
+                errors[m] = "无需接管：剩余空洞全在数据凸包之外（外推区）"
+            else:
+                errors.setdefault(m, f"凸包内仍有 {interior_holes} 格补不出（采样太稀或近共线）")
+                logger.warning("3D 插值 method=%s 凸包内 %d 格一格都没补上，继续下一档",
+                               m, interior_holes)
             continue
         Zg[take] = cand[take]
         bands[m] = int(take.sum())
@@ -359,10 +496,11 @@ def _interpolate(xs, ys, zs, Xg, Yg, method: str,
 
     if not bands:
         raise SurfaceError("插值失败：数据点太少或几乎共面，无法生成平滑曲面"
-                           + (f"（{type(last_exc).__name__}）" if last_exc else ""))
+                           + (f"（{next(iter(errors.values()))[:120]}）" if errors else ""))
 
     # nearest 理论能填满整个包围盒，真填不满时只剩均值兜底；这一档同样算外推，绝不冒充插值结果。
     still = ~np.isfinite(Zg)
+    unfilled_interior = int((inside & still).sum()) if inside is not None else int(still.sum())
     if still.any():
         Zg[still] = float(np.mean(zs))
         bands["mean"] = int(still.sum())
@@ -389,15 +527,106 @@ def _interpolate(xs, ys, zs, Xg, Yg, method: str,
         "nearest" if "nearest" in bands else method)
     note = ""
     if method not in bands:
+        why = (f"，原因 {errors.get(method) or errors.get('delaunay')}"
+               if errors.get(method) or errors.get("delaunay") else "")
         note = (f"{method} 在本组数据上补不出有效网格点"
-                f"（{'、'.join(f'{m} {n} 格' for m, n in bands.items())}），内区由 {used} 完成")
+                f"（{'、'.join(f'{m} {n} 格' for m, n in bands.items())}），内区由 {used} 完成{why}")
     elif used != method:
         note = (f"{method} 只补出 {bands[method]} 格，图面主要由 {used} "
                 f"（{bands[used]} 格）决定")
+    if bands.get("rbf"):
+        note = "；".join(v for v in (note, f"凸包内 {bands['rbf']} 格三次样条无解，改由 RBF"
+                                        f"（{_RBF_KERNEL}, smoothing={_RBF_SMOOTHING:g}）补出") if v)
+    if unfilled_interior:
+        # 内区还有格填不上 = 数据本身有问题，不是网格画太宽，这句话必须单独说
+        note = "；".join(v for v in (note, f"凸包内仍有 {unfilled_interior} 格任何方法都填不上，"
+                                        "已按采样均值填充并计入外推") if v)
     if filled:
         note = "；".join(v for v in (note, f"凸包外 {filled} 个网格点由 nearest 外推填充，"
                                         "仅用于画面连续，不可作科学解读") if v)
-    return Zg, used, filled, note, bands, padded
+
+    d = dict(diag or {})
+    d.update({"scaled": True, "qhull_options": _QHULL_OPTS, "chain": _chain_for(method),
+              "hull_ok": hull is not None,
+              "hull_simplexes": int(hull.nsimplex) if hull is not None else 0,
+              "grid_cells": int(np.size(Xg)),
+              "interior_cells": int(inside.sum()) if inside is not None else 0,
+              "exterior_cells": int(np.size(Xg) - inside.sum()) if inside is not None else 0,
+              "interior_unfilled": unfilled_interior, "rbf": rbf,
+              "rbf_kernel": _RBF_KERNEL, "rbf_max_points": _RBF_MAX_POINTS,
+              "errors": errors})
+    return Zg, used, filled, note, bands, padded, d
+
+
+def _holdout(xs, ys, zs, method: str) -> dict[str, Any]:
+    """留出法自检：随机留 20% 点不参与插值，用其余点插到这些位置的坐标上比误差。
+
+    「这次补出来的曲面像不像原始数据」不能只报格数、更不能靠人眼。误差再按 z 量程归一，
+    用户才有依据判断这张图能解读到什么程度。落在训练点凸包外的测试点改用 nearest 取值
+    （与渲染时的边界处理同口径），所以 `n_outside_hull` 必须一并回写，
+    否则这个数会被当成纯插值误差读。
+    """
+    n = int(len(xs))
+    if method == "nearest" or n < _HOLDOUT_MIN or n > _RBF_MAX_POINTS:
+        return {}
+    idx = np.random.default_rng(_HOLDOUT_SEED).permutation(n)
+    k = max(1, int(round(n * 0.2)))
+    te, tr = idx[:k], idx[k:]
+    pts = np.column_stack([xs, ys])
+    lo = pts.min(axis=0)
+    span = np.ptp(pts, axis=0)
+    span[span <= 0] = 1.0
+    pn = (pts - lo) / span
+    qn = pn[te]
+    try:
+        hull = Delaunay(pn[tr], qhull_options=_QHULL_OPTS)
+        if method == "cubic":
+            pred = CloughTocher2DInterpolator(hull, zs[tr], fill_value=np.nan,
+                                              tol=1e-6, maxiter=400)(qn[:, 0], qn[:, 1])
+        else:
+            pred = griddata(pn[tr], zs[tr], (qn[:, 0], qn[:, 1]), method=method)
+        outside = hull.find_simplex(qn) < 0
+        pred = np.asarray(pred, dtype=np.float64)
+        if outside.any():
+            pred = pred.copy()
+            pred[outside] = griddata(pn[tr], zs[tr], qn[outside], method="nearest")
+    except Exception as exc:
+        # 自检失败不是渲染失败：宁可没有这个数，也不许把已经画好的图判死
+        logger.warning("3D 插值留出自检未完成（已如实省略误差）：%s: %s", type(exc).__name__, exc)
+        return {}
+    obs = np.asarray(zs, dtype=np.float64)[te]
+    ok = np.isfinite(pred)
+    if int(ok.sum()) < max(1, int(k * 0.6)):
+        return {}
+    resid = pred[ok] - obs[ok]
+    rmse = float(np.sqrt(np.mean(resid ** 2)))
+    z_span = float(np.ptp(zs))
+    ss = float(((obs[ok] - float(np.mean(zs))) ** 2).sum())
+    return {"rmse": _finite(rmse, 6), "mae": _finite(float(np.mean(np.abs(resid))), 6),
+            "r2": _finite(1.0 - float((resid ** 2).sum()) / ss, 4) if ss > 0 else None,
+            "z_span": _finite(z_span, 6),
+            "rmse_over_span": _finite(rmse / z_span, 4) if z_span > 0 else None,
+            "n_points": n, "n_train": int(len(tr)), "n_test": int(k),
+            "n_compared": int(ok.sum()), "n_outside_hull": int(outside.sum()),
+            "method": method, "seed": _HOLDOUT_SEED}
+
+
+def _provenance(bands: dict[str, int], method: str, rbf: str) -> dict[str, Any]:
+    """把「这次图是用什么算出来的」钉成可复现记录：版本 + 清洗规则 + 各档参数。
+
+    换 scipy 版本会改 Qhull 的退化判定；事后没人记得当时是哪个版本，只能整批重跑。
+    """
+    return {"versions": {"numpy": getattr(np, "__version__", ""),
+                         "scipy": getattr(scipy, "__version__", ""),
+                         "matplotlib": getattr(matplotlib, "__version__", "")},
+            "clean": "剔除非有限值 -> 同 (x,y) 取均值合并",
+            "scaled": "坐标归一化到 [0,1] 后再剖分",
+            "qhull_options": _QHULL_OPTS, "requested": method, "chain": _chain_for(method),
+            "cells_by_method": dict(bands), "rbf": rbf,
+            "rbf_params": {"kernel": _RBF_KERNEL, "smoothing": _RBF_SMOOTHING,
+                           "degree": _RBF_DEGREE},
+            "seed": _HOLDOUT_SEED,
+            "collinear_jitter": "rejected：不给共线点加扰动伪造二维结构"}
 
 
 # --------------------------------------------------------------------- 渲染
@@ -601,6 +830,10 @@ def generate_smooth_3d_surface(x, y, z, output_path,
         "points_used": int(len(xs)),
         "dropped_points": int(dropped),
         "extrapolated_cells": int(filled),
+        # 诊断 / 留出自检 / 可复现记录：两个引擎、同步与异步都必须给同一份实话
+        "diagnostics": dict(d.get("diag") or {}),
+        "holdout": dict(d.get("holdout") or {}),
+        "provenance": dict(d.get("provenance") or {}),
         "cmap_used": cmap_used,
         "exports": exports_done,
         "export_errors": exports_failed,
@@ -958,6 +1191,10 @@ def generate_smooth_3d_surface_pyvista(x, y, z, output_path,
         "points_used": int(len(xs)),
         "dropped_points": int(dropped),
         "extrapolated_cells": int(filled),
+        # 诊断 / 留出自检 / 可复现记录：两个引擎、同步与异步都必须给同一份实话
+        "diagnostics": dict(d.get("diag") or {}),
+        "holdout": dict(d.get("holdout") or {}),
+        "provenance": dict(d.get("provenance") or {}),
         "cmap_used": cmap_used,
         "exports": exports_done,
         "export_errors": exports_failed,
@@ -1086,6 +1323,13 @@ class Surface3DResponse(BaseModel):
     # 各插值方法实际补出的格数：同步接口不许比异步任务少说一半实话，
     # 否则「cubic 只补了 200 格、图面主要由 nearest 决定」这种事实只有刷新页面才看得到。
     method_bands: dict[str, int] = Field(default_factory=dict)
+    # 退化诊断（SVD 退化度、去重合并数、凸包内外格数、每档为什么失败）：
+    # 「cubic 补不出格子」必须能说清是数据问题还是网格问题，否则用户只能猜。
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+    # 留出法自检（RMSE/MAE/R² + 凸包外测试点数）：曲面可信度的机械证据
+    holdout: dict[str, Any] = Field(default_factory=dict)
+    # 版本与参数快照：同一次图换 scipy 版本可能换判定，事后要能复现
+    provenance: dict[str, Any] = Field(default_factory=dict)
     note: str = ""
     elapsed_seconds: float = 0.0
     id: str = ""
@@ -1271,6 +1515,13 @@ def _apply_fonts() -> str:
                          "3D 曲面图的中文标题与轴标签会显示为方框")
     plt.rcParams["font.sans-serif"] = ([_cjk_font] if _cjk_font else []) + ["DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
+    # 负号必须关 unicode：默认用 U+2212 渲染，中文字体族里常常没有这个字形，
+    # 表现是「-0.968」显示成方块，而且日志一条都不报。
+    plt.rcParams["font.family"] = "sans-serif"
+    # fonttype=42 让 PDF/PS 内嵌 TrueType 而不是 Type3 位图字形：
+    # Type3 下中文虽在，但放大发虚、文本抽不出来，投稿系统按「矢量图」验时会打回。
+    plt.rcParams["pdf.fonttype"] = 42
+    plt.rcParams["ps.fonttype"] = 42
     return _cjk_font or ""
 
 
@@ -1328,6 +1579,9 @@ async def generate_3d_surface(req: Surface3DRequest, request: Request):
         exports=dict(info.get("exports") or {}),
         export_errors=list(info.get("export_errors") or []),
         method_bands=dict(info.get("method_bands") or {}),
+        diagnostics=dict(info.get("diagnostics") or {}),
+        holdout=dict(info.get("holdout") or {}),
+        provenance=dict(info.get("provenance") or {}),
         note=info["note"], elapsed_seconds=info["elapsed_seconds"], id=info.get("id", ""))
 
 

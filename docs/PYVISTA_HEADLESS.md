@@ -134,7 +134,7 @@ RUN fc-cache -f && fc-list :lang=zh | tee /tmp/zh-fonts.log \
 
 三视图的耗时约为单视图的 2~3 倍（CPU 软渲染实测），所以它是用户主动勾选的，不是默认。
 
-## 6 怎么验收（三连验证）
+## 6 怎么验收（四连验证）
 
 上面第 4 节那些「肉眼看不出来的错」不能靠人眼验收，所以口径写成了脚本：
 
@@ -143,13 +143,17 @@ python tools/verify_surface3d.py --engine both --keep      # 本机有 pyvista �
 # 容器里：docker exec <后端容器> python /srv/tools/verify_surface3d.py --engine both
 ```
 
-它逐条回答三个问题，任何一条不满足就退出码 1 并打印实测值（不猜）：
+它逐条回答四个问题，任何一条不满足就退出码 1 并打印实测值（不猜）：
 
 | 连 | 检查 | 失败长什么样 |
 |---|---|---|
 | ① 字体 | `fc-list :lang=zh` 非空 + `_pv_text_font()` 能给出真实存在的 .ttf/.ttc 路径 | 豆腐块图，日志零异常 |
 | ② 结构 | 三视图返回 `panels=3`，按横向三等分切开后**每格**灰度 σ≥3、唯一色≥24 | 空白格、纯色块、分层色带 |
 | ③ 落盘 | PNG/SVG/PDF 都在、字节数达标、魔数对（`%PDF`/`<svg`）、下载地址前缀对，并打印 `<path>` 与 `<image>` 数量 | 按钮点了 404，或「矢量」其实是截图包装 |
+| ④ 插值 | 共线必须被拒且文案点名「不会加扰动」、重复点与非有限值的清洗计数对得上、`interior+exterior==grid_cells` 且 `sum(method_bands)==grid_cells`、固定种子的留出自检落在合理区间、PDF 里 `/Type3` 必须为 0 | 把正常外推说成数据质量差、格子分账不平、自检每次变数、PDF 换台机器就掉字 |
+
+④ 还顺带比对两引擎的**数值段全等**（`method_used/grid_shape/points_used/method_bands/
+diagnostics/holdout`）——引擎只换画法，一换数值就说明有人把插值抄了两份。
 
 脚本只调 `generate_smooth_3d_surface*()`，不碰数据库也不发 HTTP 请求，因此在任何装了
 numpy/scipy/matplotlib 的环境里都能跑；`--engine pyvista` 时才要求 VTK。
@@ -175,13 +179,16 @@ curl -s localhost:8100/api/generate-3d-surface -H 'Content-Type: application/jso
 ## 7 测试
 
 ```bash
-python -m pytest tests/unit/test_plot_3d_engine.py -q     # 20 例，本机无 pyvista 也全过
+python -m pytest tests/unit/test_plot_3d_engine.py -q     # 38 例，本机无 pyvista 也全过
 ```
 
 用例用假 pyvista 模块覆盖：离屏参数、Plotter 必关、窗口探测失败、空 PNG 回落、
 数据错误**不许**被包装成引擎回落，以及三视图的 `shape=(1,3)`/`subplot` 一一对应、
 `smooth_shading`+`show_edges=False`+`n_colors≥64`、`show_zlabels=False`、
-`unique_bar=True`、F 序标量写入。假模块的每个方法签名都按 0.49.3 的真实 API 对齐过，
+`unique_bar=True`、F 序标量写入。插值链那边覆盖共线拒绝（**不许**用扰动伪造二维结构）、
+重复点/非有限值清洗计数、凸包内外分账闭合、RBF 只在凸包内接管、RBF 关闭与超限跳过、
+无洞数据不许甩锅给采样、留出自检固定种子、`provenance` 版本快照、响应体 JSON 安全。
+假模块的每个方法签名都按 0.49.3 的真实 API 对齐过，
 但**真实 VTK 的行为由第 6 节的脚本实测，不靠假模块背书**。
 
 复现第 4 节的真实环境（本机默认 Python 3.14 没有 VTK 轮子，必须用 3.11）：
@@ -190,7 +197,7 @@ python -m pytest tests/unit/test_plot_3d_engine.py -q     # 20 例，本机无 p
 uv venv --python 3.11 /tmp/pv-int
 uv pip install --python /tmp/pv-int/Scripts/python.exe \
   fastapi pydantic pydantic-settings scipy matplotlib "pyvista>=0.45,<0.50" pytest pytest-asyncio
-# 在这个环境里跑同一份单测：20 例全过，且 import pyvista 走的是真 VTK 9.7.2
-/tmp/pv-int/Scripts/python.exe -m pytest tests/unit/test_plot_3d_engine.py -q
-/tmp/pv-int/Scripts/python.exe tools/verify_surface3d.py --engine both   # 三连验证
+# 在这个环境里跑第 6 节的四连验证：`matplotlib vs pyvista 数值段全等` 必须 True。
+# 注意 pydantic 版本不要钉死：pinned 2.10.4 在 3.14 上没有 pydantic-core 轮子，构建会失败。
+/tmp/pv-int/Scripts/python.exe tools/verify_surface3d.py --engine both   # 四连验证
 ```

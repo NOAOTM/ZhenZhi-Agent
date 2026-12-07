@@ -352,8 +352,9 @@ export default function Surface3D() {
 
         <div className="skill-toolbar">
           <span className="skill-toolbar-hint">
-            至少 4 个不共线的采样点；cubic 补不满的格子才交给 linear、nearest 逐格接管，
-            各档实际格数在产物说明里如实回写（不会整张图偷偷换方法）。
+            至少 4 个不共线的采样点；坐标先归一化再剖分，cubic 补不满的格子才逐格交给
+            RBF（仅凸包内）、linear、nearest，各档实际格数与每档失败原因都在产物说明里如实回写
+            （不会整张图偷偷换方法，也不会给共线点加扰动来伪造二维结构）。
           </span>
           <button className="send-btn skill-run" type="button" disabled={running} onClick={() => void submit()}>
             <Icon name="send" size={14} /> {running ? '渲染中……' : '生成 3D 曲面'}

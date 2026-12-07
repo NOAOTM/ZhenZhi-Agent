@@ -71,11 +71,19 @@ paths:
                           pyvista_window_ok: { type: boolean, nullable: true, description: VTK 能否建出离屏渲染窗口；null=本次没启用 pyvista，未探测 }
                           pyvista_window_type: { type: string, description: 渲染窗口类名，用于区分 GPU / llvmpipe / 建不出窗口 }
                           cjk_font: { type: string, description: 探到的中文字体名，空串=图内中文会是方块（pyvista 侧没字体时改用 ASCII 标注） }
-                          cjk_font_file: { type: string, description: 中文字体的**文件路径**；VTK 只认 add_text(font_file=…)，族名匹配上了但这里是空串照样不出中文（三连验证第 ① 条） }
+                          cjk_font_file: { type: string, description: 中文字体的**文件路径**；VTK 只认 add_text(font_file=…)，族名匹配上了但这里是空串照样不出中文（四连验证第 ① 条） }
                           views: { type: array, items: { type: string, enum: [single, triptych] }, description: 服务端支持的视图形态 }
                           exports: { type: array, items: { type: string, enum: [svg, pdf] }, description: 支持的矢量下载格式 }
                           contour_levels: { type: integer, description: 等高线条数，两个引擎共用同一个数才可比 }
                           n_colors: { type: integer, description: 连续色标的级数；低于 64 就会出现分层色带（方块观感的成因之一） }
+                          methods: { type: array, items: { type: string, enum: [cubic, linear, nearest] }, description: 请求里能选的方法（rbf 不开放，见 fill_chain） }
+                          fill_chain: { type: array, items: { type: string }, description: 逐格接管的降级顺序：cubic → rbf（仅凸包内）→ linear → nearest }
+                          rbf: { type: string, enum: [auto, off], description: SURFACE3D_RBF 生效值；填非法值按 auto 跑并在 engine_note 留痕 }
+                          rbf_kernel: { type: string, description: 固定 thin_plate_spline（smoothing=1e-6、degree=1） }
+                          rbf_max_points: { type: integer, description: 全局 RBF 是 O(N³)，超过这个点数直接跳过该档并在 diagnostics.errors 写明 }
+                          qhull_options: { type: string, description: "Delaunay 剖分选项 Qbb Qc Qz；坐标先归一化到 0~1 区间才剖分" }
+                          holdout_seed: { type: integer, description: 留出自检的随机种子，改了这个数历史误差就无法复现 }
+                          versions: { type: object, description: numpy/scipy/matplotlib 版本快照；换版本会改 Qhull 的退化判定 }
                       dataflow:
                         type: object
                         description: DataFlow 编排器自述（docs/DATAFLOW.md）——政策与扫描器事实，前端不猜、运维不用翻日志
@@ -529,11 +537,19 @@ paths:
           description: |
             成功 {ok:true,image_url:"/api/images/x.png",method_used:"cubic",grid_shape:[120,120],
             points_used:36,extrapolated_cells:0,views:"triptych",panels:3,
-            method_bands:{"cubic":13700,"linear":640,"nearest":220},
+            method_bands:{"cubic":13120,"rbf":640,"linear":220,"nearest":410},
+            diagnostics:{svd_ratio:2.1e-03,scale_ratio:1.4,duplicate_merged:0,interior_cells:14400,
+                         exterior_cells:410,interior_unfilled:0,errors:{},qhull_options:"Qbb Qc Qz"},
+            holdout:{rmse:0.037,r2:0.993,rmse_over_span:0.027,n_test:7,seed:20261207},
+            provenance:{versions:{numpy:"…",scipy:"…",matplotlib:"…"},seed:20261207},
             exports:{"svg":"/api/surface3d/exports/x.svg","pdf":"…"},note:"…",elapsed_seconds:0.42,
             id:"图片记录 id"}；失败 {ok:false,error:"中文原因"}（image_url 为空串）。
-            method_used 是「补出格子最多的那一档」而不是整张图被换成的方法：插值按格分带保留，
-            各档实际格数在 method_bands 里如实回写，不会再出现「插值不可用，已自动降级」这种整段谎话。
+            method_used 是「补出内区格子最多的那一档」而不是整张图被换成的方法：插值按格分带保留，
+            链条是 cubic → rbf（仅凸包内）→ linear → nearest，各档实际格数在 method_bands 里回写，
+            某一档抛错时原始异常留在 diagnostics.errors 里并同时出现在 note，不会再出现
+            「cubic 插值不可用，已自动降级」这种整段谎话。
+            diagnostics/holdout/provenance 都是可选项，旧客户端忽略即可；留出自检跑不起来时
+            holdout 是空对象（自检失败绝不判死已经画好的图）。口径见 docs/INTERPOLATION.md。
         "401": { description: 未登录 }
         "422": { description: 三列长度不一致 / 有效点少于 4 / 点数或网格超上限（中文 detail） }
 

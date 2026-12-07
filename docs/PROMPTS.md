@@ -1,0 +1,74 @@
+# PROMPTS —— 深度科研链路的提示词模板与契约
+
+全部集中在 [backend/app/agent/prompts.py](file:///D:/Backup/Python/Competition/backend/app/agent/prompts.py)（编排代码里不留长 prompt）。
+证据侧的取值口径在 [backend/app/agent/evidence.py](file:///D:/Backup/Python/Competition/backend/app/agent/evidence.py)。
+
+**红线**：`ANALYZE_SYSTEM` / `DIAGRAM_SYSTEM` / `SECTION_HINT` 是从升级前 `research_graph.py` **原样搬来**的，
+连标点换行都没动——`RESEARCH_MODE=fast` 的输出必须逐字可复现，否则「回滚档」就是一句空话。
+
+---
+
+## 1 模板一览
+
+| 常量 / 构造函数 | 用在哪个节点 | 模型档位 | 输出契约 | 解析失败时 |
+|---|---|---|---|---|
+| `ANALYZE_SYSTEM` + `analyze_messages()` | `reason`（fast 主调用） | 主力模型 | 五个固定二级标题的中文报告，正文 ≤1000 字 | 无降级——`reason` 是唯一致命节点 |
+| `deep_analyze_messages()` | `reason`（deep 主调用） | 主力模型 | 同上，多一段「检索分工」映射 | 同上 |
+| `DIAGRAM_SYSTEM` | `diagram` | 主力模型 | 纯 Mermaid，首行 `flowchart TD`，6–10 节点、≤14 行 | `diagram_error`，正文照常交付 |
+| `PLAN_SYSTEM` + `plan_messages()` | `plan` | 小模型 | `{"subquestions": ["…"]}` | 跳过拆题，主问题自己当唯一子问题 |
+| `REFLECT_SYSTEM` + `reflect_messages()` | `reflect` | 小模型 | `{"section","weakness","need_rewrite"}` | 视为「不补写」，保留原版正文 |
+| `SECTION_SYSTEM` + `section_messages()` | `reflect`（补写那一节） | 主力模型 | ≤254 字纯正文，不带标题 | 保留原节，不覆盖成空 |
+
+`plan` / `reflect` 用小模型是有意的：拆题和自查都只是「一次结构化输出」，
+在 CPU 上换一次主力模型加载要花掉 1~2 分钟（`OLLAMA_MAX_LOADED_MODELS=1`，换模必然重载）。
+
+## 2 字数与投喂预算（改之前先看这张表）
+
+| 常量 | 值 | 为什么是这个数 |
+|---|---|---|
+| `REPORT_WORDS` | 1000 | 与 `MAX_TOKENS_REPORT=1200` 同源。7B 一轮写太多必然被 `num_ctx=4096` 截断，得到半句话 |
+| `INPUT_CHAR_BUDGET` | 9000 | 用户消息总上限，与升级前 `analyze_node` 的 `[:9000]` 一致 |
+| `SECTION_HINT` | 5 个固定标题 | 顺序与措辞参与下游解析：`strip_reference_section` 靠「参考文献」这个标题定位，`reflect` 靠它定位最弱的一节 |
+| `evidence.documents_block(per_doc=900, total=2400)` | 每条原文 900 字、合计 2400 字 | `include_raw_content` 唯一的出口。整页塞进提示词会把推理空间吃光 |
+| `reflect_messages` 正文 | `[:4000]` | 自查只需要判断「哪一节最弱」，不需要逐字重读 |
+| `section_messages` | 证据 2500 + 总 7000 | 只给这一节需要的材料，别把整份报告再喂一遍 |
+
+## 3 反编造：提示词负责说，机器负责查
+
+提示词里已经写明（§3.9 / §3.10 的落地）：
+
+- 材料没有的信息一律写「原文与检索结果未提供」，不得编造作者、年份、DOI、数值、实验条件；
+- 引用只用 `[1][2]` 方括号编号，且每个编号都要出现在「## 参考文献」里；
+- 一次性写完，不许输出「由于篇幅限制…」这类中断说明。
+
+但**祈祷不算校验**。拿到正文后 `evidence.audit(markdown, sources)` 机器过一遍：
+
+```python
+{"cited": [1,2], "unknown": [7],              # 正文引用了不存在的编号
+ "uncited": [3], "fabricated_urls": ["https://…"],  # 检索结果里没有的链接
+ "ok": False, "note": "正文引用了不存在的来源编号 [7]（本次只检索到 5 条）"}
+```
+
+`note` 会渲染成前端横幅与 PDF 封面上的「引用自检」行（`class="flag"`），**不改写用户报告正文**——
+静默改字比留一条警告危险得多。补全只做一件事：`normalize_references()` 把漏列的来源**追加**进参考文献清单，
+已有的行一个字都不动。
+
+## 4 deep 档的两段结构化输出
+
+`parse_json_object()` 负责从小模型输出里取第一个 JSON 对象，容忍 ``` 围栏和前后废话；
+取不到就返回 `None` 由调用方降级。拆题拿到结果后还要过 `_clean_questions()`：
+
+- 只收 `str` 项（小模型会吐 `[{"q": "…"}]`，`str()` 之后会变成一条「{'q': '…'}」的检索词，白烧一次 Tavily 额度）；
+- 去空白、去重、每条截 80 字、数量夹进 `1..min(5, RESEARCH_MAX_SUBQUESTIONS)`；
+- 少于 4 字的丢弃。
+
+`reflect` 的 `section` 必须落在 `SECTION_TITLES` 里，否则视为无效结论不补写；
+`need_rewrite=false` 是**期望结果**——补写要多花一次模型调用，不值得就别花。
+
+## 5 改模板时的检查清单
+
+1. 动了 `SECTION_HINT` 的标题措辞 → 同步 `evidence.REF_HEADING`、`pdf_report.strip_reference_section` 的正则、前端报告渲染的分节解析；
+2. 动了 `SECTION_TITLES` 顺序 → `reflect_node` 的定位与 `PDF_REPORT.md` §2 的编号口径一起失效；
+3. 动了 `REPORT_WORDS` → 同步 `MAX_TOKENS_REPORT`，否则模型写到一半被截断；
+4. 新增长 prompt → 放 `prompts.py`，节点里只做拼装与降级；
+5. 任何模板都不得写进密钥、内部绝对路径、真实用户名（§3.3）。

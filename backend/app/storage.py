@@ -10,9 +10,10 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from typing import Any
 from xml.etree.ElementTree import XMLPullParser
 
-from . import db
+from . import db, excel_tool
 
 logger = logging.getLogger("keyan.storage")
 
@@ -39,6 +40,36 @@ _root: Path | None = None
 _reports_root: Path | None = None
 _images_root: Path | None = None
 
+# ---------------------------------------------------------------- 表格解析引擎开关
+# 任务书 §3.1：旧的 zipfile+ElementTree 解析器一行不删，两条路径靠这个开关切换。
+#   stdlib  = 永远走标准库（升级前的行为，回滚档）
+#   pandas  = 永远走 pandas+openpyxl（缺库就直接报可执行错误，不偷偷回退）
+#   auto    = 装了 pandas+openpyxl 就用新引擎，否则用标准库
+EXCEL_PARSER_MODES = ("auto", "pandas", "stdlib")
+_excel_parser = "auto"
+_excel_formula_policy = excel_tool.FORMULA_VALUE
+_excel_native_types = False
+
+
+def excel_mode() -> str:
+    """这次实际会走哪条解析路径（"pandas"/"stdlib"）——给日志、/health 和测试用。
+
+    `pandas` 档**不会**因为缺库就悄悄退回标准库：那样用户以为自己在用新引擎，
+    实际拿到的还是旧口径，比直接报错更糟。缺库就报错，错误里写清缺哪个包。
+    """
+    if _excel_parser == "stdlib":
+        return "stdlib"
+    if _excel_parser == "pandas":
+        return "pandas"
+    return "pandas" if excel_tool.available()[0] else "stdlib"
+
+
+def excel_settings() -> dict[str, Any]:
+    """当前表格解析口径（JSON 可序列化，直接塞进 /health）。"""
+    return {"requested": _excel_parser, "effective": excel_mode(),
+            "formula_policy": _excel_formula_policy, "native_types": _excel_native_types,
+            "xlrd": excel_tool.xlrd_available()}
+
 
 class TooLarge(Exception):
     pass
@@ -52,14 +83,28 @@ class BinaryContent(ValueError):
     """
 
 
-def configure(*, max_upload_bytes: int, report_dir: str = "") -> None:
-    """由 lifespan 按 .env 覆盖上传上限与报告目录，非法值保持默认。"""
-    global MAX_UPLOAD, _reports_root
+def configure(*, max_upload_bytes: int, report_dir: str = "",
+              excel_parser: str = "auto", excel_formula_policy: str = "value",
+              excel_native_types: bool = False) -> None:
+    """由 lifespan 按 .env 覆盖上传上限、报告目录与表格解析引擎，非法值保持默认。"""
+    global MAX_UPLOAD, _reports_root, _excel_parser, _excel_formula_policy, _excel_native_types
     if max_upload_bytes > 0:
         MAX_UPLOAD = int(max_upload_bytes)
     if report_dir:
         _reports_root = Path(report_dir)
         _reports_root.mkdir(parents=True, exist_ok=True)
+    if excel_parser in EXCEL_PARSER_MODES:
+        _excel_parser = excel_parser
+    if excel_formula_policy in excel_tool.FORMULA_POLICIES:
+        _excel_formula_policy = excel_formula_policy
+    _excel_native_types = bool(excel_native_types)
+    ok, why = excel_tool.available()
+    if excel_parser == "pandas" and not ok:
+        # 明确要新引擎却缺库：现在就说破，别等用户上传了表格才报一个看不懂的 ImportError
+        logger.error("EXCEL_PARSER=pandas 但依赖不完整（%s），表格解析将直接报错；"
+                     "请 pip install pandas openpyxl 或改回 EXCEL_PARSER=auto", why)
+    logger.info("表格解析引擎 requested=%s effective=%s formula=%s native_types=%s",
+                excel_parser, excel_mode(), _excel_formula_policy, _excel_native_types)
 
 
 def init(root: str | Path) -> None:
@@ -359,12 +404,18 @@ def _sheet_names(z: zipfile.ZipFile) -> list[str]:
 
 
 def sheet_rows(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS
-               ) -> tuple[list[list[str]], bool]:
-    """读 XLSX 的第一个工作表，返回 (含表头的二维文本, 是否被截断)。只用标准库。
+               ) -> tuple[list[list[Any]], bool]:
+    """读 XLSX 的第一个工作表，返回 (含表头的二维文本, 是否被截断)。
 
     只取第一张表是刻意的：多表工作簿的「该用哪张表」得由用户指定，
     后端悄悄合并只会画出对不上账的图。
+
+    这里是两条解析路径的唯一分岔口（任务书 §3.1）：`EXCEL_PARSER` 决定走
+    pandas+openpyxl（`excel_tool`）还是走下面这段 zipfile+ElementTree 老代码。
+    老代码一行都没删，`stdlib` 档下行为与升级前逐字一致。
     """
+    if excel_mode() == "pandas":
+        return _sheet_rows_pandas(path, max_rows=max_rows)
     try:
         with zipfile.ZipFile(path) as z:
             names = _sheet_names(z)
@@ -403,6 +454,17 @@ def sheet_rows(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS
     return rows, truncated
 
 
+def _sheet_rows_pandas(path: str | Path, *, max_rows: int) -> tuple[list[list[Any]], bool]:
+    """pandas+openpyxl 路径：上限由 storage 传下去，保证两条路径共用同一套数。
+
+    刻意不做「新引擎炸了就退回标准库」：那样用户拿到的是旧口径结果却毫不知情。
+    缺依赖或解析失败一律抛中文 ValueError，运维把 `EXCEL_PARSER` 调回 `stdlib` 即可。
+    """
+    return excel_tool.sheet_rows(
+        path, max_rows=max_rows, ext=Path(str(path)).suffix.lstrip("."),
+        formula_policy=_excel_formula_policy, native_types=_excel_native_types)
+
+
 def _rows_to_csv(rows: list[list[str]]) -> str:
     buf = io.StringIO()
     csv.writer(buf, lineterminator="\n").writerows(rows)
@@ -419,6 +481,15 @@ def _delim_of(text: str) -> str:
     return best
 
 
+def _sheet_to_dicts(rows: list[list[Any]], cut: bool = False) -> tuple[list[dict[str, Any]], bool]:
+    """二维表 → [{列名: 值}]：空表头补「列N」、重名后者覆盖，xlsx 与 xls 共用同一套规则。"""
+    rows = [r for r in rows if any(str(c).strip() for c in r)]
+    if len(rows) < 2:
+        raise ValueError("XLSX 里只有表头或全空，没有可绘图的数据行")
+    head = [(str(c) or f"列{i + 1}").strip() for i, c in enumerate(rows[0])]
+    return [dict(zip(head, r)) for r in rows[1:]], cut
+
+
 def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
                ) -> tuple[list[dict], bool]:
     """把表格类文件统一读成 [{列名: 值}]，供数据折线图与 3D 曲面共用同一条口径。
@@ -427,16 +498,15 @@ def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
     """
     ext = (ext or "").lower()
     if ext in LEGACY_SHEET_EXT:
+        # 升级前 .xls 一律拒绝（TABLE_EXT 却含 xls，前端选了才发现解不了，见基线文档 §6-C4）。
+        # 现在只有「pandas 档 + 装了 xlrd」才真读得动；条件不满足时保持原来的逐字文案，
+        # 绝不为了少报错而悄悄换个引擎试试。
+        if excel_mode() == "pandas" and excel_tool.xlrd_available():
+            return _sheet_to_dicts(*sheet_rows(path))
         raise ValueError("旧版 .xls 是二进制表格，当前解析器不支持；"
                          "请在 Excel 里另存为 .xlsx 或 .csv 后重新上传")
     if ext in SHEET_EXT:
-        rows, cut = sheet_rows(path)
-        rows = [r for r in rows if any(str(c).strip() for c in r)]
-        if len(rows) < 2:
-            raise ValueError("XLSX 里只有表头或全空，没有可绘图的数据行")
-        head = [(c or f"列{i + 1}").strip() for i, c in enumerate(rows[0])]
-        out = [dict(zip(head, r)) for r in rows[1:]]
-        return out, cut
+        return _sheet_to_dicts(*sheet_rows(path))
     if ext == "json":
         data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, dict):

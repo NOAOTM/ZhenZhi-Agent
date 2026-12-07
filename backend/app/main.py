@@ -51,7 +51,10 @@ async def lifespan(app: FastAPI):
     db.init_db(settings.sqlite_path)
     storage.init(Path(settings.sqlite_path).parent)
     storage.configure(max_upload_bytes=int(settings.max_upload_gb * 1024 ** 3),
-                      report_dir=settings.report_dir)
+                      report_dir=settings.report_dir,
+                      excel_parser=settings.excel_parser,
+                      excel_formula_policy=settings.excel_formula_policy,
+                      excel_native_types=settings.excel_native_types)
     jobs.configure(job_timeout_seconds=settings.job_timeout_seconds, settings=settings)
     web_search.configure(settings)
     image_gen.configure(settings)
@@ -174,6 +177,9 @@ async def health():
                            "retain_hours": settings.report_retain_hours,
                            "min_free_mem_mb": settings.min_free_mem_mb,
                            "weasyprint_ready": pdf_report.weasyprint_ready(),
+                           "preface": settings.report_preface,
+                           "cjk_font": pdf_report.cjk_font()[0],
+                           "font_probe": pdf_report.cjk_font()[1],
                            "reports_writable": getattr(app.state, "reports_error", "") == "",
                            "reports_error": getattr(app.state, "reports_error", "")},
                    "limits": {"watchdog_period_seconds": settings.watchdog_period_seconds,
@@ -186,6 +192,10 @@ async def health():
                                               "knowledge-front", "food", "inspiration",
                                               "chart")}},
                    "image": image_gen.status(),
+                   "excel": storage.excel_settings(),
+                   "research": {"mode": settings.research_mode,
+                                "subquestions": settings.research_max_subquestions,
+                                "reflect_rounds": settings.research_reflect_rounds},
                    "surface3d": plot_3d.status()},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)

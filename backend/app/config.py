@@ -72,6 +72,33 @@ class Settings(BaseSettings):
     tavily_timeout: int = 20
     # 同一 query 的检索结果缓存时长（小时），避免重复扣额度
     search_cache_hours: int = 24
+    # 深度科研分析升级（任务书 §3.8）：advanced 每次扣 2 credits，但摘要明显更长。
+    # 想省额度可以调回 basic，代价是每条来源只有两三句摘要。
+    tavily_search_depth: str = "advanced"
+    # 取回整页原文（include_raw_content）。取回来只用于摘证据，绝不整页塞进提示词，
+    # 上限见 web_search.raw_content_chars —— 关掉它能省带宽，但证据链会变薄。
+    tavily_include_raw_content: bool = True
+    tavily_raw_content_chars: int = 4000
+    tavily_max_results: int = 5
+    # 并发闸门：一次深度分析会按子问题发多次检索，4 核 8G 上放开只会自己打自己
+    tavily_concurrency: int = 2
+
+    # ===== 深度科研分析升级：表格解析引擎（任务书 §3.1 / §3.6 / §3.7）=====
+    # stdlib = 只用内置 zipfile+ElementTree（升级前的行为，回滚档）
+    # pandas = 只用 pandas+openpyxl，缺库直接报可执行错误，不偷偷回退
+    # auto   = 装了 pandas+openpyxl 就用新引擎，否则用标准库
+    excel_parser: str = "auto"
+    # 公式读取策略。openpyxl 不会计算公式：value 读上次保存的缓存值，formula 读公式文本。
+    excel_formula_policy: str = "value"
+    # 关掉时每个单元格都收成字符串，与升级前逐字同形；打开才返回 int/float/bool
+    excel_native_types: bool = False
+    # 深度分析链路：plan/section/reflect 三个新节点的开关（fast = 完全等于升级前的五节点）
+    research_mode: str = "deep"
+    # 子问题数量硬上限：每多一个子问题就多一次检索 + 一次小模型调用，8G 机器上很贵
+    research_max_subquestions: int = 3
+    # 反思补写的轮数上限（0 = 不反思）。只允许 0 或 1：再多轮就是拿用户的机器赌气
+    research_reflect_rounds: int = 1
+
     # PDF 落盘目录，留空 = 数据目录下的 reports/
     report_dir: str = ""
     report_retain_hours: int = 24
@@ -79,6 +106,9 @@ class Settings(BaseSettings):
     pdf_engine: str = "auto"
     # Mermaid 矢量图渲染需要 node + mermaid-cli，4 核 8G 上默认关闭（PDF 内退化为代码块 + 文字版流程）
     report_render_svg: bool = False
+    # 报告首页版式：True = 封面页 + 目录页（两条渲染链路都加），False = 升级前的首页版式。
+    # 目录页码靠「先布局、再插目录」两趟算出来，万一线上排版错位，这是不改代码就能关的闸门。
+    report_preface: bool = True
     # 内存护栏：MemAvailable 低于该值时 PDF 渲染排队而不是并发跑
     min_free_mem_mb: int = 1200
 
@@ -155,6 +185,25 @@ class Settings(BaseSettings):
             errors.append("REQUEST_TIMEOUT 必须为正、MAX_RETRIES 不得为负")
         if self.pdf_engine not in ("auto", "weasyprint", "matplotlib"):
             errors.append("PDF_ENGINE 必须为 auto|weasyprint|matplotlib")
+        if self.excel_parser not in ("auto", "pandas", "stdlib"):
+            errors.append("EXCEL_PARSER 必须为 auto|pandas|stdlib")
+        if self.excel_formula_policy not in ("value", "formula"):
+            errors.append("EXCEL_FORMULA_POLICY 必须为 value|formula"
+                          "（openpyxl 不会算公式，只能读缓存值或公式文本）")
+        if self.tavily_search_depth not in ("advanced", "basic"):
+            errors.append("TAVILY_SEARCH_DEPTH 必须为 advanced|basic")
+        if not 1 <= self.tavily_max_results <= 20:
+            errors.append("TAVILY_MAX_RESULTS 必须在 1~20 之间（Tavily 服务端上限就是 20）")
+        if not 1 <= self.tavily_concurrency <= 4:
+            errors.append("TAVILY_CONCURRENCY 必须在 1~4 之间（4 核机器建议 2）")
+        if self.tavily_raw_content_chars < 0:
+            errors.append("TAVILY_RAW_CONTENT_CHARS 不得为负（0 = 只留摘要不取原文）")
+        if self.research_mode not in ("deep", "fast"):
+            errors.append("RESEARCH_MODE 必须为 deep|fast（fast 完全等于升级前的五节点链路）")
+        if not 1 <= self.research_max_subquestions <= 5:
+            errors.append("RESEARCH_MAX_SUBQUESTIONS 必须在 1~5 之间（每个子问题都要多跑一次检索）")
+        if not 0 <= self.research_reflect_rounds <= 1:
+            errors.append("RESEARCH_REFLECT_ROUNDS 只能是 0 或 1（再多轮就是拿 4 核机器赌气）")
         if self.report_retain_hours <= 0:
             errors.append("REPORT_RETAIN_HOURS 必须为正（小时）")
         if self.min_free_mem_mb < 0:
@@ -208,6 +257,10 @@ class Settings(BaseSettings):
             "search": float(self.node_timeout_search),
             "retrieve": float(self.node_timeout_retrieve),
             "reason": float(self.node_timeout_reason),
+            # plan/reflect 只在 RESEARCH_MODE=deep 出现，都用小模型（instant/fast）：
+            # 拆题与自查各多一次调用，换来的是「按子问题分别检索」，值不值这 100 秒由开关决定
+            "plan": 45.0,
+            "reflect": 60.0,
             "diagram": float(self.node_timeout_diagram),
             "export": float(self.node_timeout_export),
             "audit": 30.0,
@@ -235,10 +288,15 @@ class Settings(BaseSettings):
         jobs.budget_for() 换用的预算档：多了一次意图判定和一张纯 CPU 本地慢图。
         """
         nt = self.node_timeouts()
+        # deep 模式多了 plan/reflect 两个小模型节点，并且检索要按子问题各发一次，
+        # 所以预算里补 (子问题数-1) 份 search —— 否则看门狗会在正常跑完之前先判死。
+        research_plan = ("plan", "search", "retrieve", "reason", "reflect", "diagram", "export") \
+            if self.research_mode == "deep" \
+            else ("search", "retrieve", "reason", "diagram", "export")
         plan = {
             "chat": ("attach", "reason", "audit"),
             "figure": ("attach", "intent", "reason", "image"),
-            "research": ("search", "retrieve", "reason", "diagram", "export"),
+            "research": research_plan,
             "lit-guide": ("index", "retrieve", "reason", "audit", "export"),
             "knowledge-front": ("reason", "format", "audit", "export"),
             "food": ("reason", "format", "export"),
@@ -249,6 +307,8 @@ class Settings(BaseSettings):
             "surface3d": ("load", "render3d", "save"),
         }.get(kind, ("reason",))
         total = sum(nt[s] for s in plan) + 60.0
+        if kind == "research" and self.research_mode == "deep":
+            total += nt["search"] * max(0, self.research_max_subquestions - 1)
         return max(60.0, min(float(self.job_timeout_seconds), total))
 
 

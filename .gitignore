@@ -26,3 +26,8 @@ sd-cpp-custom/
 __pycache__/
 node_modules/
 .next/
+
+# 离线 CLI 与本地测试的产物目录（python -m app.agent.cli --out / pytest 缓存）
+cli-out/
+.pytest_cache/
+tests/fixtures/excel/

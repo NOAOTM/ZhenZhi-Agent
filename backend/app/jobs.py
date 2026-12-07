@@ -109,6 +109,17 @@ STEP_PLANS = {
                  ("diagram", "论证逻辑图"), ("export", "导出 PDF")],
 }
 
+# RESEARCH_MODE=deep 时在五节点前后各挂一步。fast 档继续用上面那张表，
+# 前端拿到的步骤序列与升级前逐字相同。
+RESEARCH_DEEP_PLAN = [("plan", "拆解问题"), ("search", "联网检索"), ("retrieve", "文献要点"),
+                      ("reason", "深度分析"), ("reflect", "自查补写"),
+                      ("diagram", "论证逻辑图"), ("export", "导出 PDF")]
+
+
+def research_step_plan(mode: str) -> list[tuple[str, str]]:
+    """科研链路的步骤表：deep 多两步，其它一律是升级前的五步。"""
+    return RESEARCH_DEEP_PLAN if mode == "deep" else STEP_PLANS["research"]
+
 
 def _fence_obj(content: str, key: str):
     idx = content.find("```json")
@@ -157,11 +168,16 @@ class StepTracker:
     GUESS = {"reason": 45.0, "format": 18.0, "audit": 8.0, "retrieve": 2.0,
              "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0,
              "search": 8.0, "diagram": 16.0, "intent": 6.0, "image": 40.0,
-             "render3d": 3.0, "save": 1.0}
+             "render3d": 3.0, "save": 1.0,
+             # deep 科研链路多出的两步：拆题用小模型，自查 + 定向补写共享 reflect 预算
+             "plan": 6.0, "reflect": 12.0}
 
-    def __init__(self, jid: str, kind: str):
+    def __init__(self, jid: str, kind: str,
+                 plan: list[tuple[str, str]] | None = None):
         self.jid = jid
-        self.plan = STEP_PLANS.get(kind, [("reason", "模型推理")])
+        # plan 显式传入时覆盖默认表：research 的 deep 档要在五节点前后各挂一步，
+        # 但 STEP_PLANS 是按 kind 索引的静态表，不该为模式分叉出第二个 kind。
+        self.plan = plan or STEP_PLANS.get(kind, [("reason", "模型推理")])
         self.total = len(self.plan)
         self.state = {sid: "pending" for sid, _ in self.plan}
         self.names = dict(self.plan)
@@ -1323,7 +1339,8 @@ async def run_research_job(jid: str, p: dict, service) -> None:
     if level not in LEVELS:
         level = "deep"
     prefs = db.get_prefs(uid)
-    tr = StepTracker(jid, "research")
+    tr = StepTracker(jid, "research",
+                     plan=research_step_plan(getattr(_settings, "research_mode", "fast")))
     ctx = RunCtx(
         jid=jid, tr=tr, service=service, settings=_settings, uid=uid, level=level,
         override=p.get("model_override"),
@@ -1365,6 +1382,11 @@ async def run_research_job(jid: str, p: dict, service) -> None:
         "pdf_url": state.get("pdf_rel_path", ""),
         "pdf_error": state.get("pdf_error", ""),
         "sources": [s for s in (state.get("sources") or []) if s.get("url")],
+        # deep 档的证据台账；fast 档恒为空数组/空对象，前端按空值不渲染即可
+        "evidence": state.get("evidence") or [],
+        "citations": state.get("citations") or {},
+        "reflect": state.get("reflect") or {},
+        "subquestions": state.get("subquestions") or [],
         "model": state.get("model", ""), "llm_status": state.get("llm_status", "ok"),
         "error": state.get("error", ""),
     })

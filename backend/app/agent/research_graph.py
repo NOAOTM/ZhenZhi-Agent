@@ -1,15 +1,20 @@
-"""深度联网文献分析工作流：检索 → 文献要点 → 深度分析 → 逻辑图 → 导出 PDF。
+"""深度联网文献分析工作流：拆题 → 检索 → 文献要点 → 深度分析 → 自查 → 逻辑图 → 导出 PDF。
 
 编排方式：按全局约束第 3 条，不引入 LangGraph（4 核 8G 上它的传递依赖容易和现有
-pydantic/fastapi 打架），改用五个 async 节点顺序 await；节点之间只通过 ResearchState
+pydantic/fastapi 打架），改用 async 节点顺序 await；节点之间只通过 ResearchState
 传递数据，将来要换成 StateGraph 只需重接边，不改节点内部。
+
+两条链路（`RESEARCH_MODE`）：
+- `fast`  = search → retrieve → reason → diagram → export，与升级前**逐行为等价**；
+- `deep`  = plan → search → retrieve → reason → reflect → diagram → export，
+            多一次小模型拆题、按子问题分别检索、一轮有界自查与定向补写。
 
 红线：
 - 大模型调用一律走注入进来的现有 LLMService（ctx.stream / ctx.service.chat），不新建客户端；
-- 文献只喂分块检索到的要点片段，绝不塞全文；
+- 文献只喂分块检索到的要点片段，联网原文只喂 `evidence.documents_block` 摘出的节选；
 - **每个节点都有硬超时**：任何一步都不允许无限 await（详见 with_timeout）；
 - 超时/异常的处理分级：分析节点（reason）失败 = 整个任务失败（没有正文就没意义），
-  检索/文献/逻辑图/PDF 失败 = 记 error + 红色日志 + 如实降级，不拖垮已产出的报告。
+  拆题/检索/文献/自查/逻辑图/PDF 失败 = 记 error + 红色日志 + 如实降级，不拖垮已产出的报告。
 """
 import asyncio
 import logging
@@ -21,27 +26,27 @@ from typing import Any, Awaitable, Callable, TypedDict
 from .. import db, pdf_report, storage, web_search
 from ..config import Settings
 from ..diagrams import clean_mermaid
+from . import evidence, prompts
 
 logger = logging.getLogger("keyan.agent.research")
 
 DEFAULT_TITLE = "深度文献分析报告"
 # 提示词里的字数上限，与 MAX_TOKENS_* 保持一致：改一处必须同步改另一处，
 # 否则模型写到一半被 num_predict 截断，PDF 就会拿到半句话。
-REPORT_WORDS = 1000
-SECTION_HINT = (
-    "## 一、文献核心结论\n"
-    "## 二、方法与论证链路\n"
-    "## 三、与相关工作的关系\n"
-    "## 四、局限与可拓展方向\n"
-    "## 参考文献"
-)
+REPORT_WORDS = prompts.REPORT_WORDS
+SECTION_HINT = prompts.SECTION_HINT
+# 兼容别名：升级前这两个常量定义在本文件里，外部脚本可能直接 import。
+ANALYZE_SYSTEM = prompts.ANALYZE_SYSTEM
+DIAGRAM_SYSTEM = prompts.DIAGRAM_SYSTEM
 
 # 节点级硬超时（秒）。真实取值以 .env / Settings 为准，这里只是兜底默认，
 # 保留常量是为了让「有哪些节点、各节点预算多少」在一处可读。
 NODE_TIMEOUT = {
+    "plan": 45.0,        # 拆题（小模型一次结构化输出）
     "search": 30.0,      # Tavily 联网搜索（单次 20s，含一次重试）
     "retrieve": 45.0,    # 附件分块检索（线程池）
     "reason": 300.0,     # 大模型长文分析（CPU 上的 7B，千字报告实测 2~4 分钟）
+    "reflect": 60.0,     # 一轮自查 + 最多一次定向补写
     "diagram": 90.0,     # 生成 Mermaid（轻量模型，含 1 次重采样）
     "export": 150.0,     # 内存排队 + PDF 渲染
 }
@@ -95,6 +100,13 @@ class ResearchState(TypedDict, total=False):
     model: str                 # 实际使用的模型名
     llm_status: str            # ok / degraded / mock
     file_names: list[str]      # 参与分析的文献名
+    # ===== deep 模式新增（只增字段，不改上面任何字段的语义）=====
+    subquestions: list[str]    # plan 拆出的子问题（fast 档恒为空）
+    subquestion_map: dict      # {子问题: [来源编号]}，正文与证据的对应关系
+    documents: list[dict]      # [{url,title,content}] 联网原文节选，只在内存里活着
+    evidence: list[dict]       # 证据台账 [{id,url,title,sub_question,has_raw}]
+    citations: dict            # 引用自检结果，见 evidence.audit
+    reflect: dict              # 自查结论与是否真的补写过
 
 
 @dataclass
@@ -113,37 +125,72 @@ class RunCtx:
     state: ResearchState = field(default_factory=dict)  # type: ignore[assignment]
 
 
-ANALYZE_SYSTEM = (
-    "你是资深科研文献分析师。基于给定材料撰写一份可直接交付的中文科研报告，"
-    "严格使用如下五个二级标题、顺序与措辞不得更改：\n"
-    f"{SECTION_HINT}\n"
-    "硬性要求：\n"
-    f"1) 全文正文不超过 {REPORT_WORDS} 字（不含标题与参考文献）：只输出结构化要点摘要，"
-    "不要长篇大论，不要逐段复述原文，每节 2-4 句。\n"
-    "2) 口吻克制、具体；每节必须落到材料里出现过的对象、方法名、数值、公式或结论，"
-    "禁止「具有重要意义」「为后续研究提供了参考」这类空话。\n"
-    "3) 只依据给定材料（联网检索摘要 + 文献摘录）。材料没有的信息一律写"
-    "「原文与检索结果未提供」，不得编造作者、年份、DOI、数值或实验条件。\n"
-    "4) 第二章要写出论证链路：前提假设 → 方法/模型 → 关键公式（用 $...$ 行内 LaTeX）"
-    "→ 证据 → 结论，缺项就说明缺在哪一步。\n"
-    "5) 第三章必须结合联网检索结果说明该文在该领域的定位，引用检索来源时用 [1][2] 方括号编号，"
-    "且每个编号都要在「## 参考文献」里出现。\n"
-    "6) 参考文献章节列出全部联网检索来源（标题 + URL），文献自身的引用如原文可见则一并保留。\n"
-    "7) 一次性写完，不要输出「由于篇幅限制…」之类的中断说明。")
+# ------------------------------------------------------------------ 节点 0：拆题（deep）
 
-DIAGRAM_SYSTEM = (
-    "你是流程图生成器。阅读给定的科研分析报告，把它的论证链路画成一张**简单** Mermaid 流程图。\n"
-    "规则：\n"
-    "1) 第一行必须是 flowchart TD，节点数 6-10 个，整图不超过 14 行；"
-    "只允许 --> 有向边与 %% 注释。\n"
-    "2) 节点写法为 A[中文短语]，标签不超过 10 字，只能使用报告里已出现的名词；"
-    "标签内禁止出现圆括号、方括号、花括号、竖线、引号和尖括号。\n"
-    "3) 分支用 B{条件?} 形式，出边可写 -->|是|。\n"
-    "4) 禁止 subgraph、style、classDef、linkStyle 与任何 CSS；需要换行时用 <br/>。\n"
-    "5) 只输出 Mermaid 正文，不要 ``` 围栏、不要解释文字。")
+def _deep(ctx: RunCtx) -> bool:
+    """当前这次运行走不走深度链路。fast 档必须与升级前逐行为等价，所以处处以它为准。"""
+    return bool(ctx.settings) and getattr(ctx.settings, "research_mode", "fast") == "deep"
+
+
+def _clean_questions(raw: Any, limit: int) -> list[str]:
+    """模型给的子问题清单：去空、去重、截断、夹数量——多一条就是多一次检索与扣费。
+
+    只收字符串项：小模型高兴起来会吐 `[{"q": "..."}]`，那种东西 `str()` 之后
+    会变成一条「{'q': '...'}」的检索词，白白烧一次 Tavily 额度。
+    """
+    out: list[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, str):
+            continue
+        q = " ".join(item.split())[:80]
+        if len(q) >= 4 and q not in out:
+            out.append(q)
+        if len(out) >= max(1, min(5, limit)):
+            break
+    return out
+
+
+async def plan_node(ctx: RunCtx) -> None:
+    """把研究问题拆成可分别检索的子问题（小模型，非致命）。
+
+    拆不出来不算失败：降级成「只按原问题搜一次」，与 fast 档同形。
+    """
+    st = ctx.state
+    limit = max(1, min(5, int(getattr(ctx.settings, "research_max_subquestions", 3) or 3)))
+    ctx.tr.start("plan", "拆解研究问题…")
+    budget = _budget(ctx, "plan")
+    try:
+        res = await with_timeout(
+            ctx.service.chat("plan", prompts.plan_messages(st.get("query", ""),
+                                                           st.get("file_names") or [], limit),
+                             level="instant", override="fast", num_predict=320),
+            "plan", budget)
+    except asyncio.TimeoutError:
+        msg = f"拆题超过 {budget:g} 秒未返回，按原问题单次检索"
+        logger.error("[NODE plan] TIMEOUT jid=%s >%.0fs", ctx.jid, budget)
+        ctx.tr.skip("plan", msg)
+        return
+    except Exception as exc:
+        logger.exception("[NODE plan] 拆题调用异常 jid=%s", ctx.jid)
+        ctx.tr.skip("plan", f"拆题失败（{type(exc).__name__}），按原问题单次检索")
+        return
+    data = prompts.parse_json_object(str((res or {}).get("content") or ""))
+    subs = _clean_questions((data or {}).get("subquestions"), limit)
+    main = " ".join((st.get("query") or "").split())
+    subs = [s for s in subs if s != main]
+    st["subquestions"] = subs
+    if not subs:
+        ctx.tr.finish("plan", "问题已足够聚焦，按原问题单次检索")
+        return
+    ctx.tr.finish("plan", f"拆出 {len(subs)} 个子问题：" + " / ".join(s[:16] for s in subs))
 
 
 # ------------------------------------------------------------------ 节点 1：联网检索
+
+async def _search_bounded(ctx: RunCtx, query: str, budget: float) -> dict:
+    """一次联网检索，带节点级超时；超时抛 NodeTimeout 由调用方分级处理。"""
+    return await with_timeout(web_search.search(query), "search", budget)
+
 
 async def search_node(ctx: RunCtx) -> None:
     st = ctx.state
@@ -157,8 +204,9 @@ async def search_node(ctx: RunCtx) -> None:
         ctx.emit({"type": "notice", "message": msg})
         return
     budget = _budget(ctx, "search")
+    subs = [q for q in (st.get("subquestions") or []) if q] if _deep(ctx) else []
     try:
-        res = await with_timeout(web_search.search(st.get("query", "")), "search", budget)
+        res = await _search_bounded(ctx, st.get("query", ""), budget)
     except asyncio.TimeoutError:
         # 非致命：检索拿不到就只用文献原文，但必须留痕，不能装作检索过
         msg = f"联网检索超过 {budget:g} 秒未返回，已跳过（仅基于文献原文分析）"
@@ -168,11 +216,46 @@ async def search_node(ctx: RunCtx) -> None:
         ctx.tr.fail("search", msg)
         ctx.emit({"type": "notice", "message": msg})
         return
-    st["sources"] = res.get("sources") or []
-    if res.get("cached"):
+    # (归属子问题, 来源) 有序表：主问题的结果排前面，子问题的新来源按发现顺序追加，
+    # 编号 [n] 就是这个列表的下标 +1，evidence.register 与正文引用共用它，不做二次映射。
+    ordered: list[tuple[str, dict]] = [("", s) for s in (res.get("sources") or [])]
+    documents: dict[str, dict] = {str(d.get("url") or ""): d
+                                  for d in (res.get("documents") or [])}
+    for q in subs:
+        try:
+            extra = await _search_bounded(ctx, q, budget)
+        except asyncio.TimeoutError:
+            logger.error("[NODE search] 子问题超时 jid=%s q=%.40s >%.0fs", ctx.jid, q, budget)
+            ctx.emit({"type": "notice", "message": f"子问题「{q[:24]}」检索超时，已跳过"})
+            continue
+        if not extra.get("ok"):
+            ctx.emit({"type": "notice",
+                      "message": f"子问题「{q[:24]}」检索未成功：{extra.get('error') or '未知原因'}"})
+            continue
+        ordered += [(q, s) for s in (extra.get("sources") or [])]
+        for d in extra.get("documents") or []:
+            documents.setdefault(str(d.get("url") or ""), d)
+    seen: set[str] = set()
+    merged: list[tuple[str, dict]] = []
+    for owner, s in ordered:
+        url = str(s.get("url") or "")
+        if url and url in seen:
+            continue            # 同一篇文献被两个子问题各命中一次，只留先出现的那条
+        if url:
+            seen.add(url)
+        merged.append((owner, s))
+    st["sources"] = [s for _, s in merged]
+    st["documents"] = [d for u, d in documents.items() if u]
+    subq_map: dict[str, list[int]] = {q: [] for q in subs}
+    for i, (owner, _s) in enumerate(merged, 1):
+        if owner in subq_map:
+            subq_map[owner].append(i)
+    st["subquestion_map"] = subq_map
+    if res.get("cached") and not subs:
         ctx.tr.finish("search", f"命中检索缓存，{len(st['sources'])} 条来源")
     elif res.get("ok"):
-        ctx.tr.finish("search", f"检索到 {len(st['sources'])} 条来源")
+        tail = f"（含 {len(subs)} 个子问题补检）" if subs else ""
+        ctx.tr.finish("search", f"检索到 {len(st['sources'])} 条来源{tail}")
     else:
         err = res.get("error") or "联网检索暂不可用，已基于原文分析"
         _note_error(st, err)
@@ -244,25 +327,28 @@ async def literature_node(ctx: RunCtx) -> None:
 # ------------------------------------------------------------------ 节点 3：深度分析
 
 def _sources_block(sources: list[dict]) -> str:
-    if not sources:
-        return ""
-    lines = [f"[{i}] {s.get('title', '')} | {s.get('url', '')}\n     {s.get('snippet', '')}"
-             for i, s in enumerate(sources, 1)]
-    return "联网检索结果（按相关性排序）：\n" + "\n".join(lines)
+    """兼容别名：升级前它是本文件的私有函数，外部脚本可能已经在用。"""
+    return evidence.sources_block(sources)
+
+
+def _reason_messages(ctx: RunCtx) -> list[dict]:
+    """拼装主调用的消息。fast 档与升级前逐字一致，deep 档才追加原文与子问题映射。"""
+    st = ctx.state
+    block = evidence.sources_block(st.get("sources") or [])
+    if not _deep(ctx):
+        return prompts.analyze_messages(st.get("query", ""), block,
+                                        st.get("literature_text", ""))
+    return prompts.deep_analyze_messages(
+        st.get("query", ""), block, st.get("literature_text", ""),
+        prompts.subquestion_block(st.get("subquestion_map") or {})
+        + ("\n\n" + evidence.documents_block(st.get("documents") or [])
+           if st.get("documents") else ""))
 
 
 async def analyze_node(ctx: RunCtx) -> None:
     """唯一的致命节点：拿不到正文就没有可交付的报告，超时/空响应都必须落终态。"""
     st = ctx.state
-    parts = [_sources_block(st.get("sources") or [])]
-    if st.get("literature_text"):
-        parts.append("用户上传文献的相关摘录（节选，非全文）：\n\n" + st["literature_text"])
-    else:
-        parts.append("（本次没有可用文献摘录，请仅基于联网检索结果与模型知识分析，"
-                     "并明确说明哪些结论缺少原文支撑。）")
-    parts.append("用户的分析请求：" + (st.get("query") or ""))
-    messages = [{"role": "system", "content": ANALYZE_SYSTEM},
-                {"role": "user", "content": "\n\n".join(p for p in parts if p)[:9000]}]
+    messages = _reason_messages(ctx)
     ctx.tr.start("reason", "撰写结构化分析报告…")
     budget = _budget(ctx, "reason")
     s = ctx.settings
@@ -295,7 +381,135 @@ async def analyze_node(ctx: RunCtx) -> None:
     st["markdown"] = content.strip()
     st["model"] = model
     st["llm_status"] = status
+    if _deep(ctx):
+        # §3.10：结论必须落在证据上。补全参考文献 + 机器核对编号，
+        # 有问题只如实记进 state 并提示，绝不悄悄改写正文的句子。
+        st["markdown"] = evidence.normalize_references(
+            st["markdown"], [s for s in (st.get("sources") or []) if s.get("url")])
+        st["citations"] = evidence.audit(st["markdown"], st.get("sources") or [])
+        st["evidence"] = evidence.register(st.get("sources") or [],
+                                           st.get("documents") or [],
+                                           st.get("subquestion_map") or {})
+        if not st["citations"]["ok"] or st["citations"]["uncited"]:
+            note = st["citations"]["note"] or "部分检索来源未在正文中被引用"
+            ctx.emit({"type": "notice", "message": "引用自检：" + note})
     ctx.tr.finish("reason", f"{len(content)} 字 · {cost:.1f}s · {model or '模型'}")
+
+
+# ------------------------------------------------------------------ 节点 3.5：自查与定向补写
+
+_HEAD_RE = re.compile(r"(?m)^##[^\n]*$")
+
+
+def _section_span(markdown: str, title: str) -> tuple[int, int] | None:
+    """定位某个二级小节在全文里的区间（含标题行）。匹配不到返回 None。"""
+    heads = [(m.start(), m.group(0).lstrip("#").strip()) for m in _HEAD_RE.finditer(markdown)]
+    for i, (pos, name) in enumerate(heads):
+        if name == title or name.endswith(title) or title.endswith(name):
+            end = heads[i + 1][0] if i + 1 < len(heads) else len(markdown)
+            return pos, end
+    return None
+
+
+def _replace_section(markdown: str, title: str, body: str) -> str:
+    """只替换指定小节的正文，标题行与其余章节一字不动。
+
+    定位失败就原样返回并留下日志：补写是「锦上添花」，
+    拼错了宁可什么都不改，也不能把整份报告覆盖成半句话。
+    """
+    span = _section_span(markdown, title)
+    if not span:
+        logger.warning("补写未落位：报告里找不到小节「%s」", title)
+        return markdown
+    head = _HEAD_RE.match(markdown[span[0]:])
+    header = head.group(0) + "\n" if head else markdown[span[0]:span[1]]
+    return markdown[:span[0]] + header + "\n" + body.strip() + "\n\n" + markdown[span[1]:].lstrip("\n")
+
+
+async def reflect_node(ctx: RunCtx) -> None:
+    """一轮有界自查：先看机器检查够不够，再决定是否值得花一次小模型补写。
+
+    刻意不做「每个子问题各写一节」的 N 次串行长调用：4 核 CPU 上
+    `OLLAMA_NUM_PARALLEL=1`，三次千字生成就足以把任务顶穿 JOB_TIMEOUT_SECONDS。
+    """
+    st = ctx.state
+    if not st.get("markdown"):
+        ctx.tr.skip("reflect", "没有正文可自查")
+        return
+    rounds = int(getattr(ctx.settings, "research_reflect_rounds", 1) or 0)
+    budget = _budget(ctx, "reflect")
+    ctx.tr.start("reflect", "自查报告完整性…")
+    if rounds <= 0:
+        st["reflect"] = {"rounds": 0, "action": "disabled"}
+        ctx.tr.finish("reflect", "已关闭反思（RESEARCH_REFLECT_ROUNDS=0）")
+        return
+    t0 = time.monotonic()
+    cited = st.get("citations") or {}
+    if cited.get("unknown"):
+        # 编号越界是纯机械问题，不该花一次模型调用去修
+        st["reflect"] = {"rounds": 1, "action": "citation_only", "unknown": cited["unknown"]}
+        ctx.tr.finish("reflect", f"引用编号越界 {cited['unknown']}，已在参考文献里如实标注")
+        return
+    try:
+        res = await with_timeout(
+            ctx.service.chat("reflect",
+                             prompts.reflect_messages(st.get("query", ""), st["markdown"],
+                                                      len(st.get("sources") or [])),
+                             level="instant", override="fast", num_predict=240),
+            "reflect", budget)
+    except asyncio.TimeoutError:
+        st["reflect"] = {"rounds": 1, "action": "timeout"}
+        ctx.tr.skip("reflect", f"自查超过 {budget:g} 秒，保留原报告")
+        return
+    except Exception as exc:
+        logger.exception("[NODE reflect] 自查调用异常 jid=%s", ctx.jid)
+        st["reflect"] = {"rounds": 1, "action": "error"}
+        ctx.tr.skip("reflect", f"自查失败（{type(exc).__name__}），保留原报告")
+        return
+    data = prompts.parse_json_object(str((res or {}).get("content") or "")) or {}
+    section = str(data.get("section") or "").strip()
+    matched = next((t for t in prompts.SECTION_TITLES
+                    if t and (t in section or section in t)), "")
+    if not data.get("need_rewrite") or not matched or not _section_span(st["markdown"], matched):
+        st["reflect"] = {"rounds": 1, "action": "none", "section": matched,
+                         "weakness": str(data.get("weakness") or "")[:200]}
+        ctx.tr.finish("reflect", "自查通过，无需补写")
+        return
+    left = budget - (time.monotonic() - t0)
+    if left < 20.0:
+        # 补写一次也要几十秒，预算不够就如实说「没补」，而不是留下半截句子
+        st["reflect"] = {"rounds": 1, "action": "skipped", "section": matched,
+                         "reason": f"自查后剩余预算仅 {left:.0f}s，不足以完成补写"}
+        ctx.tr.skip("reflect", f"「{matched}」仍偏弱，但剩余预算不足，未补写")
+        return
+    messages = prompts.section_messages(
+        st.get("query", ""), matched,
+        evidence.sources_block(st.get("sources") or []),
+        evidence.documents_block(st.get("documents") or []),
+        str(data.get("weakness") or ""))
+    s = ctx.settings
+    try:
+        content, _r, _m, _st = await with_timeout(
+            ctx.stream("reflect", messages, "light", ctx.override, ctx.tr,
+                       num_predict=max(200, int(s.max_tokens_summary / 3)),
+                       first_idle=s.llm_first_budget(), idle=s.llm_stall_seconds,
+                       deadline=max(15.0, left - 5.0), partial_ok=True),
+            "reflect", left)
+    except asyncio.TimeoutError:
+        content = ""
+    if not content.strip():
+        st["reflect"] = {"rounds": 1, "action": "failed", "section": matched}
+        ctx.tr.skip("reflect", f"「{matched}」补写未拿到内容，保留原报告")
+        return
+    before = st["markdown"]
+    st["markdown"] = _replace_section(before, matched, content.strip())
+    st["reflect"] = {"rounds": 1, "action": "rewrote", "section": matched,
+                     "weakness": str(data.get("weakness") or "")[:200],
+                     "chars": len(st["markdown"]) - len(before)}
+    st["citations"] = evidence.audit(st["markdown"], st.get("sources") or [])
+    ctx.tr.finish("reflect", f"重写「{matched}」+{st['reflect']['chars']} 字 · "
+                             f"{time.monotonic() - t0:.1f}s")
+
 
 
 # ------------------------------------------------------------------ 节点 4：逻辑图
@@ -426,10 +640,16 @@ async def export_node(ctx: RunCtx) -> None:
         "generated_at": time.strftime("%Y-%m-%d %H:%M", time.localtime()),
         "query": st.get("query", ""),
         "model": st.get("model", ""),
-        "sources": [s for s in (st.get("sources") or []) if s.get("url")],
+        # 不做 url 过滤：编号 = 提示词里的 [n]，删掉任何一条都会让后面的引用整体错位
+        "sources": st.get("sources") or [],
         "files": st.get("file_names") or [],
         "mermaid": st.get("mermaid", ""),
         "svg": "",
+        # deep 档才有值：封面信息行、参考文献的「正文未引用」标记与证据台账附录都靠它们
+        "subquestions": st.get("subquestions") or [],
+        "citations": st.get("citations") or {},
+        "evidence": st.get("evidence") or [],
+        "preface": bool(getattr(ctx.settings, "report_preface", True)) if ctx.settings else True,
     }
     markdown = st.get("markdown", "")
     budget = _budget(ctx, "export")
@@ -493,13 +713,31 @@ NODES: tuple[tuple[str, Callable[[RunCtx], Awaitable[None]]], ...] = (
     ("export", export_node),
 )
 
+# deep 档只是在同一批节点前后各挂一个：拆题在前（决定搜什么），自查在后（决定要不要补写）。
+# 中间三个节点与 fast 档共用同一份实现，两条链路的行为差异全部由 _deep() 这个开关控制。
+DEEP_NODES: tuple[tuple[str, Callable[[RunCtx], Awaitable[None]]], ...] = (
+    ("plan", plan_node),
+    ("search", search_node),
+    ("retrieve", literature_node),
+    ("reason", analyze_node),
+    ("reflect", reflect_node),
+    ("diagram", diagram_node),
+    ("export", export_node),
+)
+
 # reason 是唯一致命节点：没有正文就没有可交付的报告，失败必须让整任务落终态。
 FATAL_NODES = {"reason"}
 
 
+def nodes_for(mode: str) -> tuple[tuple[str, Callable[[RunCtx], Awaitable[None]]], ...]:
+    """按 RESEARCH_MODE 选链路。未知值一律退回 fast——升级前的五节点，最保守的一条。"""
+    return DEEP_NODES if (mode or "fast") == "deep" else NODES
+
+
 async def run_research(ctx: RunCtx) -> ResearchState:
-    """search → retrieve → reason → diagram → export，逐节点限时、逐节点留痕。"""
-    for name, node in NODES:
+    """fast：search → retrieve → reason → diagram → export；deep 再多两步，逐节点限时留痕。"""
+    plan = nodes_for(getattr(ctx.settings, "research_mode", "fast") if ctx.settings else "fast")
+    for name, node in plan:
         if db.cancel_requested(ctx.jid):
             logger.info("任务 %s 已请求取消，停在 %s 之前", ctx.jid, name)
             ctx.tr.close()

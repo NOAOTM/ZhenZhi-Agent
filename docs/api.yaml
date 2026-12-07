@@ -29,12 +29,47 @@ paths:
                       db_mode: { type: string }
                       max_upload_mb: { type: integer, description: 单个附件上限（MB），来自 MAX_UPLOAD_GB }
                       job_timeout_seconds: { type: integer, description: 任务硬超时（秒），来自 JOB_TIMEOUT_SECONDS }
+                      search:
+                        type: object
+                        description: 联网检索口径（只报口径，绝不回显 TAVILY_API_KEY）
+                        properties:
+                          provider: { type: string, description: 恒为 tavily }
+                          enabled: { type: boolean, description: false=没配 Key，深度分析跳过联网，只按上传文献分析 }
+                          search_depth: { type: string, enum: [advanced, basic], description: advanced 每次扣 2 credits，摘要明显更长 }
+                          include_raw_content: { type: boolean, description: 是否取回整页原文（只用于摘证据，不整页进提示词） }
+                          raw_content_chars: { type: integer, description: 单条原文进提示词的字数上限 }
+                          max_results: { type: integer }
+                          concurrency: { type: integer, description: 并发闸门，4 核机器建议 2 }
+                          cache_ttl_seconds: { type: integer, description: 同 query 的检索缓存，避免重复扣额度 }
+                      excel:
+                        type: object
+                        description: 表格解析实际生效口径（EXCEL_PARSER=auto 时可能退回 stdlib）
+                        properties:
+                          requested: { type: string, enum: [auto, pandas, stdlib] }
+                          effective: { type: string, enum: [pandas, stdlib], description: 真正在跑的那条路径 }
+                          formula_policy: { type: string, enum: [value, formula], description: openpyxl 不会算公式，只能给缓存值或公式文本 }
+                          native_types: { type: boolean, description: false=单元格统一收成字符串（与升级前逐字同形） }
+                          xlrd: { type: boolean, description: false=.xls 继续给「请另存为 .xlsx」的可执行错误 }
+                      research:
+                        type: object
+                        description: 深度科研链路档位（deep 多 plan/reflect 两个小模型节点）
+                        properties:
+                          mode: { type: string, enum: [deep, fast], description: fast 完全等于升级前的五节点链路 }
+                          subquestions: { type: integer, description: 子问题数量硬上限，每个子问题多一次检索 }
+                          reflect_rounds: { type: integer, enum: [0, 1] }
                       pdf:
                         type: object
                         description: 启动时探一次报告目录（不在每次请求里探），PDF 降级原因可直接读
                         properties:
                           reports_writable: { type: boolean }
                           reports_error: { type: string, description: 空串=可写；否则为不可写的真实原因 }
+                          engine: { type: string, enum: [auto, weasyprint, matplotlib], description: PDF_ENGINE 原值 }
+                          weasyprint_ready: { type: boolean, description: false=缺 pango，auto 会降级到 matplotlib（不是故障） }
+                          preface: { type: boolean, description: REPORT_PREFACE，true=封面页+目录页；排版错位时的远程闸门 }
+                          cjk_font: { type: string, description: 探测到的中文字体名，空串=没找到（PDF 仍会出，但中文可能变方块） }
+                          font_probe: { type: string, description: 探测结论的说明文字，用于区分「没字体」与「探不了」 }
+                          retain_hours: { type: integer, description: 产物保留时长，超时由清理任务删除 }
+                          min_free_mem_mb: { type: integer, description: 低于该可用内存时 PDF 渲染排队而非并发 }
                       limits:
                         type: object
                         description: 熔断参数，前端 jobBreakMs() 据此对齐后端预算，避免「后端还在跑、前端先判死」
@@ -168,9 +203,11 @@ paths:
     get:
       summary: 解析表格文件的列名、行数与前几行预览（供绘图选列）
       description: |
-        列名必须由后端给：XLSX 是 zip+OOXML，浏览器 readAsText 只会拿到乱码。
-        支持 csv/tsv/txt/md/log/json/xlsx/xlsm（标准库 zipfile+ElementTree 解析，无第三方依赖）；
-        老格式 .xls 是 BIFF 二进制，返回 422 与中文原因「请另存为 .xlsx 或 .csv」，不静默失败。
+        列名必须由后端给：XLSX 是 zip+OOXML，浏览器 readAsText 只会拿到两类完全不同的东西。
+        支持 csv/tsv/txt/md/log/json/xlsx/xlsm/xls；解析引擎由 EXCEL_PARSER 决定：
+        auto/pandas 走 pandas+openpyxl（.xls 走 xlrd），stdlib 走内置 zipfile+ElementTree（升级前行为，无第三方依赖）。
+        两条路径的输出差异（日期、公式、空行）见 docs/EXCEL_MIGRATION.md §4。
+        老格式 .xls 在没装 xlrd 或 stdlib 档时返回 422 与中文原因「请另存为 .xlsx 或 .csv」，不静默失败。
         行数上限 TABLE_MAX_ROWS（默认 20000），超出时 truncated=true。
       responses:
         "200":

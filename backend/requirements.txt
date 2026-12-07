@@ -15,3 +15,8 @@ weasyprint>=62.0
 # 模块十二：3D 平滑曲面（scipy 插值 + matplotlib 确定性渲染，纯 CPU）
 scipy>=1.11
 numpy>=1.24
+# 深度科研分析升级：表格解析引擎（EXCEL_PARSER=auto/pandas 时使用；stdlib 档不装也能跑）
+# xlrd 只服务旧版 .xls；没有它 .xls 仍然给「请另存为 .xlsx」的可执行错误，不会静默错读。
+pandas>=2.2
+openpyxl>=3.1
+xlrd>=2.0.1

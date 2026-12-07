@@ -1,0 +1,112 @@
+# RUNBOOK —— 升级后的安装、验证、排障与回滚
+
+部署与启动的完整步骤仍以 [README.md](file:///D:/Backup/Python/Competition/README.md) 为准，本文件只写这次升级新增的部分。
+深度链路结构见 `docs/GRAPH_REFACTOR.md`，排版见 `docs/PDF_REPORT.md`，提示词见 `docs/PROMPTS.md`，表格见 `docs/EXCEL_MIGRATION.md`。
+
+---
+
+## 1 依赖
+
+```bash
+# 运行时（生产镜像用这个）
+pip install -r backend/requirements.txt        # 新增 pandas / openpyxl / xlrd
+# 开发/测试（生产镜像不需要）
+pip install -r requirements-dev.txt            # pytest / pytest-asyncio / xlwt
+```
+
+| 包 | 缺了会怎样 | 是否致命 |
+|---|---|---|
+| `pandas` + `openpyxl` | `EXCEL_PARSER=auto` 自动退回内置解析器；`=pandas` 时**启动即失败**并点名缺哪个包 | 否 |
+| `xlrd` | `.xls` 走升级前那句「请另存为 .xlsx 或 .csv」 | 否 |
+| `weasyprint` | PDF 降级到 matplotlib 排版（日志一条 WARNING） | 否 |
+| `pypdf` | 跳过中文可提取性自检，`extract.status = "unchecked"`（**不会**编出一条字体警告） | 否 |
+| `markdown` / `jinja2` | `pdf_report` 导入即失败，导出节点报错 | 是（PDF） |
+| `matplotlib` | 无字体探测、无 matplotlib 兜底引擎 | 是（PDF） |
+
+Linux 服务器上要让 WeasyPrint 真的能跑，还需要系统库与中文字体：
+
+```bash
+apt-get install -y libpango-1.0-0 libpangocairo-1.0-0 fonts-noto-cjk
+```
+
+## 2 跑测试
+
+```bash
+cd D:/Backup/Python/Competition
+python -m pytest                 # 116 passed, 1 deselected（约 35s）
+python -m pytest -m network -v   # 需要 Tavily key，默认不跑（会真扣额度）
+python -m pytest tests/unit/test_pdf_renderer.py -v
+```
+
+- 测试**不碰生产库**：`tests/integration` 全用替身 settings 与 `tmp_path`，
+  `python -m app.agent.cli` 在 `--out` 里自建 `cli.db`。跑完可以核对
+  `D:/data/app.db` 的 mtime 没变来确认这一点。
+- `pytest.ini` 里 `pythonpath = backend`，不需要额外设 `PYTHONPATH`。
+- 缺 `openpyxl` / `xlrd` / `weasyprint` 时相关用例是 **skip**，不是假通过。
+
+## 3 升级后先看这几个 `/health` 字段
+
+```bash
+curl -s localhost:8100/health | python -m json.tool
+```
+
+| 字段 | 期望 | 不对时怎么办 |
+|---|---|---|
+| `config.search.enabled` | 配了 key 才为 `true` | 留空是正常状态：深度分析跳过联网，只按上传文献分析 |
+| `config.search.search_depth` | `advanced` | `basic` 每次扣的额度少但摘要明显更短 |
+| `excel.effective` | `pandas` | 装了 pandas+openpyxl 才会变；`auto` 下缺库退回 `stdlib` 是预期行为 |
+| `research.mode` / `subquestions` / `reflect_rounds` | `deep` / 3 / 1 | 8G 机器嫌贵就 `RESEARCH_MODE=fast` |
+| `pdf.weasyprint_ready` | 本机常为 `false`（缺 pango） | `false` 时 `PDF_ENGINE=auto` 会走 matplotlib，属正常降级 |
+| `pdf.cjk_font` | 非空 | 空串说明没中文字体，PDF 会出但中文可能变方块 → 装 `fonts-noto-cjk` |
+| `pdf.preface` | `true` | 目录页码错位时先关成 `false` 再排查 |
+| `pdf.reports_writable` | `true` | `reports_error` 里是给用户的中文原因（挂载权限/磁盘） |
+| `limits.job_budget.research` | deep 档约 900s | 前端熔断与看门狗都以它为准，改节点超时会自动跟着算 |
+
+## 4 排障
+
+| 现象 | 先看 | 处理 |
+|---|---|---|
+| 任务一直「进行中」后被判 timeout | 后端日志 `节点 X 结束 用时` | 单个节点慢就调对应的 `NODE_TIMEOUT_*`；`reason` 在 CPU 上 2~4 分钟是正常的 |
+| 报告里 `[7]` 是空的 | 封面「引用自检」行 / 前端红色横幅 | 模型编号越界，`audit` 已点名。别改代码，让它重跑或调 `RESEARCH_MAX_SUBQUESTIONS` |
+| PDF 打开是方块 | `/health` 的 `pdf.cjk_font`、任务日志 `font_warning` | 装 `fonts-noto-cjk` 后重启容器；已出的老 PDF 不会自愈 |
+| 只出了 Markdown 没 PDF | 日志 `[NODE export] FAILED` | 报告目录不可写或渲染超时；先查挂载，再考虑 `MIN_FREE_MEM_MB` 调低 |
+| 逻辑图没生成 | `diagram_error`（前端 notice 也有） | 模型输出没带合法 `flowchart TD` 图头，属正常降级，不影响正文 |
+| Tavily 4xx | 日志 `SearchError` 的分类 | key 无效 / 额度用尽 / 超时是三类不同提示，`TAVILY_TIMEOUT` 可调；并发由 `TAVILY_CONCURRENCY` 夹住 |
+| 换模型后第一次调用特别慢 | 日志换模记录；`llm_first_budget()` | 首 token 红线 = `LLM_FIRST_TOKEN_SECONDS + LLM_LOAD_ALLOWANCE`（60+150s），别把它调小 |
+| 同一问题改了检索口径却没生效 | `/health` 的 `config.search` | 缓存 key 已编码口径，但仍可能命中 `SEARCH_CACHE_HOURS` 内的旧结果；调小或清缓存 |
+
+## 5 离线复现（不用启服务）
+
+```bash
+cd backend
+python -m app.agent.cli --query "你的研究问题" --mode deep --out ../cli-out
+python -m app.agent.cli --query "..." --mock --no-web --pdf-engine matplotlib   # 只验链路与排版
+python -m app.agent.cli --query "..." --file "D:/data/文献.pdf" -v              # 真模型 + 真文献 + INFO 日志
+```
+
+产物：`../cli-out/report.md`、`report.pdf`；`cli.db` 里能看到该任务的完整事件流。
+`--out` 目录自建 sqlite，**绝不碰 `SQLITE_PATH` 指向的生产库**；`--mock` 用一次性随机值占住配置校验，
+不落任何口令。`cli-out/` 已加进 `.gitignore`。
+
+## 6 回滚（全部是 `.env` 开关 + 重启，不改代码）
+
+```bash
+# 整条深度链路退回升级前
+RESEARCH_MODE=fast
+EXCEL_PARSER=stdlib
+REPORT_PREFACE=false
+PDF_ENGINE=matplotlib        # 或直接 TAVILY_API_KEY= 关掉联网
+docker compose up -d backend
+```
+
+数据层零迁移：`job_events` / `files` / 报告目录的结构都没改，回滚不需要清库。
+唯一不可逆的是已经生成的 PDF 产物——它们只按 `REPORT_RETAIN_HOURS` 过期清理。
+
+## 7 安全红线（每次交付都重申）
+
+- 密钥只从服务端环境读取：`.env` 保持 gitignore，`TAVILY_API_KEY` / `ADMIN_PASSWORD` **不进代码、日志、测试、报告、Git**。
+  `/health` 的 `config.search` 只暴露口径不回显 key；PDF 不写管理员凭据。
+- 任何新增外部调用都必须可 mock：`web_search` 的检索客户端由模块级注入点提供，
+  `tests/unit/test_web_search.py` 全部走 `httpx.MockTransport`，不联网、不需要真 Key。
+- 历史会话中曾在明文聊天里共享过的 GitHub 口令**仍未确认轮换**——请尽快在 GitHub 上修改该密码，
+  并检查该账号下的仓库是否有需要一并失效的 token。

@@ -137,6 +137,24 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   `POST /api/jobs {kind:"surface3d"}`（走折叠面板/取消/断线恢复，页面默认用这条）。
   数据点 <4、长度不一致、网格越界是渲染前置拦截 → HTTP 422 中文原因；渲染本身失败/超时/缺依赖 →
   HTTP 200 + `{ok:false,error:"中文原因"}`，绝不返回空 `image_url`。这条链路完全不碰 sd-cpp。
+- **深度科研分析工作流升级**（模块十的内部重构，接口与库结构不变）：
+  - **链路从 5 节点变 7 节点**：`plan → search → retrieve → reason → reflect → diagram → export`。
+    `RESEARCH_MODE=fast` 时完全等于升级前的五节点，是**不改代码就能回滚**的那一档。
+    拆题（小模型）决定去搜什么，反思（小模型）只挑最弱的一节定向补写，最多一轮。
+  - **按子问题分别取证**：`TAVILY_SEARCH_DEPTH=advanced` + `include_raw_content=true` 取回整页原文，
+    但原文只用于摘证据（单条 ≤4000 字、进提示词 ≤900 字/条），绝不整页塞进 4096 的 `num_ctx`。
+    并发由 `TAVILY_CONCURRENCY` 夹住，同 query 结果按口径缓存 `SEARCH_CACHE_HOURS` 小时。
+  - **引用不再靠祈祷**：拿到正文后机器校验编号越界、凭空 URL、检索到却没引用的来源，
+    结论写进封面「引用自检」与前端红色横幅；`## 参考文献` 只**追加**补全，不改写用户正文一个字。
+  - **PDF 有封面页 + 目录页**（页码是两趟排版算出来的真实页码，不是占位符）、可点的 `[n]` 引用锚点、
+    参考文献区、两个附录（论证逻辑图 + 证据台账）、页眉页脚。`REPORT_PREFACE=false` 退回旧首页版式。
+  - **中文可提取性自检**：渲染完用 pypdf 反读文本层，`ok/partial/no_cjk/no_text/unchecked` 五种状态分开，
+    两条引擎（WeasyPrint 与 matplotlib）都会写 `font_warning`。详情见 `docs/PDF_REPORT.md`。
+  - **表格解析换引擎但不删旧路**：`EXCEL_PARSER=auto|pandas|stdlib` 三档，公式策略与类型口径都可配，
+    两条路径的差异（日期序列号 vs 可读日期）在 `docs/EXCEL_MIGRATION.md` 里逐条列出并被测试钉住。
+  - **不启服务就能复现**：`python -m app.agent.cli --query "…" --mock --no-web --out ../cli-out`
+    自建 sqlite 跑完整链路，逐节点打印耗时与降级原因。
+  - 设计与验收：`docs/GRAPH_REFACTOR.md` · `docs/PROMPTS.md` · `docs/PDF_REPORT.md` · `docs/EXCEL_MIGRATION.md` · `docs/RUNBOOK.md`
 - **降级链**：ollama → openai_compat（配了 key 才启用）→ mock，每次降级记 warn，`/health` 返回 503，前端显示黄色提示条，绝不伪装正常
 
 ## 冒烟验证命令
@@ -148,13 +166,23 @@ curl http://localhost:11434/api/tags
 scripts\doctor.bat
 ```
 
+升级后新增两条离线验收（都不需要启服务、不碰生产库 `D:\data\app.db`）：
+
+```bat
+pip install -r requirements-dev.txt
+python -m pytest                                  :: 116 passed, 1 deselected（-m network 的用例要真 key，默认不跑）
+cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模型收敛" --mock --no-web --out ..\cli-out
+:: 期望：退出码 0，..\cli-out 下有 report.md 与 report.pdf（封面→目录→正文→参考文献→两个附录）
+```
+
 `/health` 的 `config` 里新增了三块，用来确认联网分析与文生图是否真的接上了（只显示状态，不含 key）：
 
 ```bat
 curl http://localhost:8100/health
 :: config.search.enabled / config.pdf.weasyprint_ready / config.image.configured
+:: 本次升级新增：config.excel.effective / config.research.mode / config.pdf.preface / config.pdf.cjk_font
 :: 熔断是否生效：config.pdf.reports_writable（PDF 目录可写）/ config.limits.node_timeouts / config.limits.job_budget
-:: 收口痕迹：docker logs -f keyan-backend | findstr /C:"[WATCHDOG]" /C:"[NODE" /C:"CRASHED"
+:: 收口痕迹：docker logs -f keyan-backend | findstr /C:"[WATCHDOG]" /C:"[NODE" /C:"CRASHED" /C:"[JOB"
 ```
 
 ## 目录
@@ -164,6 +192,10 @@ backend/    FastAPI（适配层 llm/、路由 routes/、SQLite）
 frontend/   Next.js 14（App Router，standalone 产物）
 docs/ui/    参考截图 + tokens.md（样式唯一真相源）
 docs/api.yaml  接口契约
+docs/       UPGRADE_BASELINE.md（升级前事实核查）+ 本次升级四篇：
+            GRAPH_REFACTOR / PDF_REPORT / EXCEL_MIGRATION / PROMPTS / RUNBOOK
+tests/      pytest（unit/ + integration/ + fixtures/，夹具运行时生成，仓库不留二进制）
+pytest.ini  测试配置（pythonpath=backend，默认 deselect -m network）
 scripts/    start/stop/logs/reset/doctor
 .env        唯一配置真相源（不入 Git）
 ```
@@ -182,3 +214,22 @@ scripts/    start/stop/logs/reset/doctor
   所有数字都可用 `NODE_TIMEOUT_*`、`JOB_IDLE_SECONDS`、`JOB_TIMEOUT_SECONDS` 覆盖，前端会自动跟随 `/health` 的预算。
   超时/失败时已产出的正文不会丢，面板会保留部分内容并给出降档建议。
 - 额度「300万」与在线客服为界面展示元素，无计费/客服后端。
+
+### 本次升级新增的如实说明
+
+- **WeasyPrint 链路本机未做端到端验证**：开发机缺 `libpango-2.0-0`，`import weasyprint` 即 OSError，
+  所以只验到 HTML 结构与 CSS 声明（`target-counter` / `bookmark-level`），真机排版需要在装了 pango 的
+  服务器上补跑一次（`docs/PDF_REPORT.md` §7 给了命令）。本机跑通的是 matplotlib 链路：目录页码、
+  参考文献锚点、两个附录、中文可提取性都由 pypdf 反读逐页核对过。
+- **中文自检用 pypdf 而不是 `pdftotext`**：任务书允许「或等价工具」。镜像不保证有 poppler，
+  进程内读文本层还少一条子进程攻击面；需要人工复核时 `pdftotext -enc UTF-8 report.pdf -` 同样能验。
+- **deep 档不做「每个子问题各写一节」的 N 次串行生成**：`OLLAMA_NUM_PARALLEL=1` 下三次千字生成必然顶穿
+  整任务超时。落地为一次主生成 + 至多一轮定向补写（`RESEARCH_REFLECT_ROUNDS` 只允许 0/1），
+  代价是分节深度不均衡时只能靠那一轮补写兜住。理由与影响见 `docs/GRAPH_REFACTOR.md` §6。
+- **`EXCEL_PARSER` 默认 `auto` 会改变日期口径**：同一份 xlsx，标准库给序列号 `45021`、pandas 给 `2023-04-05`。
+  图的数据点两条路径完全一致，但喂给模型的文本会变，报告里的日期措辞因此与升级前不同。要旧行为设 `stdlib`。
+- **openpyxl 不会计算公式**：`EXCEL_FORMULA_POLICY=value` 读的是文件里上次保存的缓存值，
+  程序直接生成、从未被 Excel 打开过的文件没有缓存值 → 该单元格是空串。要公式文本用 `formula` 档（仅 xlsx/xlsm）。
+- **`.xls` 需要 `xlrd`**：没装就继续给升级前那句「请另存为 .xlsx 或 .csv」，不会静默错读成空表。
+- **检索是有成本的**：`TAVILY_SEARCH_DEPTH=advanced` 每次扣 2 credits，deep 档按子问题各发一次检索
+  （上限 `RESEARCH_MAX_SUBQUESTIONS=3`）。省额度调 `basic`，代价是每条来源只剩两三句摘要。

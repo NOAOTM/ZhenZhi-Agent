@@ -1,0 +1,5 @@
+# 仅测试/开发用，生产镜像不需要（backend/requirements.txt 才是运行时依赖）
+pytest>=8.0
+pytest-asyncio>=0.24
+# 生成旧版 .xls 夹具（tests/fixtures/excel/legacy.xls）；没有它 .xls 用例会 skip 而不是假通过
+xlwt>=1.3

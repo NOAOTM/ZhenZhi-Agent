@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { JobStep, jobStatusLabel } from '@/lib/api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { JobStep, artifactUrl, jobStatusLabel } from '@/lib/api';
 import { JobRuntime, useJobs } from './Jobs';
 import { Icon } from './Icons';
 
@@ -12,6 +13,9 @@ const KIND_LABELS: Record<string, string> = {
   'knowledge-front': '知识前沿',
   food: '美食推荐',
   inspiration: '灵感前沿',
+  research: '深度文献分析',
+  image: '文生图',
+  'surface3d': '3D 曲面',
 };
 
 const DOT: Record<JobStep['status'], string> = {
@@ -21,6 +25,15 @@ const DOT: Record<JobStep['status'], string> = {
   error: 'var(--color-danger)',
   skipped: 'var(--color-border-strong)',
 };
+
+/** 画布几何：一处改动会同时影响连线锚点、小地图与滚动范围，所以全部走常量。 */
+const CARD_W = 182;
+const CARD_H = 66;
+const GAP_X = 92;
+const ROW_Y = [34, 34 + CARD_H + 46];
+const PAD = 18;
+const ZOOM_MIN = 0.55;
+const ZOOM_MAX = 2.2;
 
 function fmt(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
@@ -32,16 +45,98 @@ function sec(n: number): string {
   return n >= 60 ? `${Math.floor(n / 60)}分${Math.round(n % 60)}秒` : `${n < 10 ? n.toFixed(1) : Math.round(n)}秒`;
 }
 
+interface Card {
+  id: string;
+  title: string;
+  msg: string;
+  status: JobStep['status'];
+  elapsed: number | null;
+  x: number;
+  y: number;
+  answer?: boolean;
+}
+
+interface Edge {
+  from: Card;
+  to: Card;
+  label: string;
+  status: JobStep['status'];
+}
+
 /**
- * 后台思考的小浮窗：默认缩成一行，可展开看步骤节点图 + 实时推理流，可放大/缩小/拖动。
+ * 把步骤序列摊成「链式 + 双行错位」的思维导图坐标。
+ *
+ * 纯函数、不依赖 React：布局算法一旦和渲染耦合，缩放/小地图/滚动三处就得各算一遍。
+ */
+function layout(steps: JobStep[], answer: Card | null): { cards: Card[]; edges: Edge[]; w: number; h: number } {
+  const cards: Card[] = steps.map((s, i) => ({
+    id: s.id,
+    title: s.name,
+    msg: s.message || (s.status === 'pending' ? '等待执行' : s.status === 'skipped' ? '已跳过' : ''),
+    status: s.status,
+    elapsed: s.elapsed ?? null,
+    x: PAD + i * (CARD_W + GAP_X),
+    y: ROW_Y[i % ROW_Y.length],
+  }));
+  const chain = answer ? [...cards, answer] : cards;
+  const edges: Edge[] = [];
+  for (let i = 0; i < chain.length - 1; i += 1) {
+    const from = chain[i];
+    const to = chain[i + 1];
+    edges.push({
+      from,
+      to,
+      status: to.answer ? from.status : to.status,
+      label: from.elapsed != null ? `${from.elapsed}s`
+        : from.status === 'running' ? '进行中'
+          : from.status === 'pending' ? '' : '—',
+    });
+  }
+  const cols = chain.length;
+  // 高度按真实卡片位置算，别写死常数：单行任务留一大片空白会把小地图的比例也带歪。
+  const bottom = chain.reduce((m, c) => Math.max(m, c.y + CARD_H), ROW_Y[0] + CARD_H);
+  return {
+    cards: chain,
+    edges,
+    w: PAD * 2 + Math.max(0, cols - 1) * (CARD_W + GAP_X) + CARD_W,
+    h: Math.max(230, bottom + PAD),
+  };
+}
+
+/** 连线路径：从左卡右边中点到右卡左边中点的三次贝塞尔，双行错位时自然弯成 S 形。 */
+function edgePath(e: Edge): string {
+  const x1 = e.from.x + CARD_W;
+  const y1 = e.from.y + CARD_H / 2;
+  const x2 = e.to.x;
+  const y2 = e.to.y + CARD_H / 2;
+  const mx = (x1 + x2) / 2;
+  return `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+}
+
+function edgeLabelAt(e: Edge): { x: number; y: number } {
+  return { x: (e.from.x + CARD_W + e.to.x) / 2, y: (e.from.y + e.to.y) / 2 + CARD_H / 2 - 5 };
+}
+
+/**
+ * 后台思考浮窗：缩成一行（mini）或摊成节点-连线画布（panel/big）。
+ *
+ * 画布支持三种移动方式：滚轮滚、按住空白处拖（平移）、右上 −/+ 与「适应」缩放，
+ * 右下角小地图点击可直接把视口跳过去。全部手写 SVG + CSS transform，不引第三方图库。
  * 只读展示，不改任务行为；关闭后同一任务不再自动弹出。
  */
 export default function ThinkingWindow() {
   const { jobs } = useJobs();
+  const router = useRouter();
   const [mode, setMode] = useState<'mini' | 'panel' | 'big'>('mini');
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
   const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [zoom, setZoom] = useState(1);
+  const [focus, setFocus] = useState<string | null>(null);
+  const [tab, setTab] = useState<'console' | 'reason'>('console');
+  const [vp, setVp] = useState({ l: 0, t: 0, w: 0, h: 0 });
   const dragRef = useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
+  const panRef = useRef<{ px: number; py: number; sl: number; st: number } | null>(null);
+  const viewRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
   const [, setTick] = useState(0);
 
@@ -55,24 +150,133 @@ export default function ThinkingWindow() {
 
   const jobId = job?.id || null;
   useEffect(() => {
-    if (jobId) setMode('mini');
+    if (jobId) { setMode('mini'); setZoom(1); setFocus(null); setTab('console'); }
   }, [jobId]);
 
+  // 依赖用状态字符串而不是 job 对象：每个 token 都会生成新的 job，
+  // 跟着重建 setInterval 会让 1 秒计时永远走不满一格。
   useEffect(() => {
-    if (!job || job.status !== 'running') return;
+    if (job?.status !== 'running') return;
     const t = setInterval(() => setTick(x => x + 1), 1000);
     return () => clearInterval(t);
-  }, [job]);
+  }, [jobId, job?.status]);
 
   useEffect(() => {
     const el = streamRef.current;
-    if (el && mode !== 'mini') el.scrollTop = el.scrollHeight;
-  }, [job?.reasoning, mode, job?.content]);
+    if (el && tab === 'reason') el.scrollTop = el.scrollHeight;
+  }, [job?.reasoning, job?.content, tab]);
+
+  const steps = job?.steps || [];
+  const running = job?.status === 'running';
+  // 产物判定只算一次：按钮文案和点击行为各查一遍的话，会出现「写着下载 PDF 却跳去正文」。
+  const pdf = job?.artifacts.find(a => a.kind === 'pdf' || a.name.endsWith('.pdf')) || null;
+
+  // 步骤总数在 plan/search 之前只有 5 个（deep 是 7）：最终回答节点跟着实际序列走，
+  // 不写死步数，否则换 RESEARCH_MODE 就会多出一根悬空的箭头。
+  const geom = useMemo(() => {
+    const answer: Card | null = job ? {
+      id: '__answer__',
+      title: '最终回答',
+      msg: job.status === 'done' ? (pdf ? '报告已生成' : '回答已完成')
+        : running ? '等待正文完成' : job.error || '任务未产出正文',
+      status: job.status === 'done' ? 'done' : job.status === 'running' ? 'running'
+        : job.status === 'cancelled' ? 'skipped' : 'error',
+      elapsed: null,
+      x: PAD + steps.length * (CARD_W + GAP_X),
+      y: steps.length % ROW_Y.length === 0 ? ROW_Y[0] : ROW_Y[ROW_Y.length - 1],
+      answer: true,
+    } : null;
+    return layout(steps, answer);
+  }, [steps, job, running, pdf]);
+
+  const fit = useCallback(() => {
+    const el = viewRef.current;
+    if (!el || !geom.w) return;
+    const z = Math.min((el.clientWidth - 24) / geom.w, (el.clientHeight - 24) / geom.h);
+    setZoom(Math.max(ZOOM_MIN, Math.min(1, z || 1)));
+    el.scrollLeft = 0;
+    el.scrollTop = 0;
+  }, [geom.w, geom.h]);
+
+  // 滚轮只在按住 Ctrl/⌘ 时缩放，否则保持原生滚动：触控板上直接滚动才是预期行为。
+  // React 的 onWheel 是 passive 监听，preventDefault 会被忽略，所以这里手动挂非 passive。
+  useEffect(() => {
+    const el = viewRef.current;
+    if (!el || mode === 'mini') return;
+    const onWheel = (ev: WheelEvent) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      setZoom(z => Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z * (ev.deltaY > 0 ? 0.9 : 1.1))));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [mode]);
+
+  // 小地图的视口框必须跟着滚动实时动，而 React 不会因为 scrollLeft 变化重渲染。
+  // 这里按时间戳节流而不是 rAF：后台标签页的 rAF 会被暂停，视口框会直接冻在 0。
+  useEffect(() => {
+    const el = viewRef.current;
+    if (!el || mode === 'mini') return;
+    let last = 0;
+    const sync = (force = false) => {
+      const t = Date.now();
+      if (!force && t - last < 80) return;
+      last = t;
+      setVp({ l: el.scrollLeft, t: el.scrollTop, w: el.clientWidth, h: el.clientHeight });
+    };
+    const onScroll = () => sync();
+    sync(true);
+    el.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [mode, jobId, zoom, geom.w, geom.h]);
+
+  const panStart = (e: React.PointerEvent) => {
+    const el = viewRef.current;
+    if (!el) return;
+    // 卡片上要留给文字选中，只有按住空白处才平移，否则点一下就变成一次拖拽。
+    if ((e.target as HTMLElement).closest('.tw-card')) return;
+    panRef.current = { px: e.clientX, py: e.clientY, sl: el.scrollLeft, st: el.scrollTop };
+    el.setPointerCapture?.(e.pointerId);
+  };
+  const panMove = (e: React.PointerEvent) => {
+    const p = panRef.current;
+    const el = viewRef.current;
+    if (!p || !el) return;
+    el.scrollLeft = p.sl - (e.clientX - p.px);
+    el.scrollTop = p.st - (e.clientY - p.py);
+  };
+  const panEnd = () => { panRef.current = null; };
+
+  const jumpTo = (rx: number, ry: number) => {
+    const el = viewRef.current;
+    if (!el) return;
+    el.scrollLeft = Math.max(0, rx * geom.w * zoom - el.clientWidth / 2);
+    el.scrollTop = Math.max(0, ry * geom.h * zoom - el.clientHeight / 2);
+  };
+
+  const openReport = () => {
+    if (pdf) {
+      window.open(artifactUrl(pdf.url), '_blank', 'noopener');
+      return;
+    }
+    // 没有 PDF 产物（导出失败或还在跑）就回主工作区看正文：研究类任务只在 agent 模块渲染报告。
+    router.push('/');
+    setMode('mini');
+  };
+
+  // 来源条数只存在于 search 步骤的完成文案里（SSE 没有单独字段）：取不到就显示「—」，
+  // 宁可空着也不把步骤数或产物数当成来源数。必须放在提前 return 之前——hook 顺序不能随 job 有无而变。
+  const sources = useMemo(() => {
+    const hit = steps.map(s => s.message || '').join(' ').match(/(\d+)\s*条来源/);
+    return hit ? Number(hit[1]) : null;
+  }, [steps]);
 
   if (!job) return null;
 
-  const running = job.status === 'running';
-  const steps = job.steps;
   const cur = steps.find(s => s.status === 'running');
   const now = job.endedAt || Date.now();
   const used = Math.max(0, (now - job.startedAt) / 1000);
@@ -80,29 +284,33 @@ export default function ThinkingWindow() {
   const eta = job.progress?.etaSeconds ?? null;
   const pct = running ? (job.progress?.percent ?? 0) : job.status === 'done' ? 100 : job.progress?.percent ?? 0;
   const failed = job.status === 'error' || job.status === 'timeout';
+  const burn = used > 4 ? (chars * 0.7) / (used / 60) : 0;
+  const focused = steps.find(s => s.id === focus) || null;
+  // 缩得很小时，内容层也得铺满视口：否则点阵背景只盖住左上角一块，下方露出一片死白。
+  const scaleW = Math.max(geom.w, (vp.w || 0) / zoom);
+  const scaleH = Math.max(geom.h, (vp.h || 0) / zoom);
+  const worldW = scaleW * zoom;
+  const worldH = scaleH * zoom;
   const statusText = running ? '思考中' : jobStatusLabel(job.status);
 
-  const onPointerDown = (e: React.PointerEvent) => {
+  const onHeadDown = (e: React.PointerEvent) => {
     dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y };
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
   };
-  const onPointerMove = (e: React.PointerEvent) => {
+  const onHeadMove = (e: React.PointerEvent) => {
     const d = dragRef.current;
     if (!d) return;
-    const x = d.ox + (e.clientX - d.px);
-    const y = d.oy + (e.clientY - d.py);
     setOffset({
-      x: Math.max(-window.innerWidth + 200, Math.min(40, x)),
-      y: Math.max(-window.innerHeight + 160, Math.min(40, y)),
+      x: Math.max(-window.innerWidth + 200, Math.min(40, d.ox + (e.clientX - d.px))),
+      y: Math.max(-window.innerHeight + 160, Math.min(40, d.oy + (e.clientY - d.py))),
     });
   };
-  const onPointerUp = () => { dragRef.current = null; };
-
+  const onHeadUp = () => { dragRef.current = null; };
   const close = () => setDismissed(prev => new Set(prev).add(job.id));
 
   return (
-    <div className={`tw tw-${mode}`} style={{ transform: `translate(${offset.x}px, ${offset.y}px)` }}>
-      <div className="tw-head" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}>
+    <div className={`tw tw-mode-${mode}`} style={{ transform: `translate(${offset.x}px, ${offset.y}px)` }}>
+      <div className="tw-head" onPointerDown={onHeadDown} onPointerMove={onHeadMove} onPointerUp={onHeadUp}>
         <span className={`tw-dot tw-${job.status}`} />
         <span className="tw-title">{running ? '深度思考中' : `思考${statusText}`}</span>
         <span className="tw-kind">{KIND_LABELS[job.kind] || job.kind}</span>
@@ -112,7 +320,7 @@ export default function ThinkingWindow() {
           <Icon name={mode === 'mini' ? 'panel' : 'chevron'} size={13} />
         </button>
         {mode !== 'mini' && (
-          <button className="tw-btn" type="button" title={mode === 'big' ? '缩小' : '放大'}
+          <button className="tw-btn" type="button" title={mode === 'big' ? '还原窗口' : '放大窗口'}
                   onClick={() => setMode(m => (m === 'big' ? 'panel' : 'big'))}>
             <Icon name={mode === 'big' ? 'eye' : 'grid'} size={13} />
           </button>
@@ -145,38 +353,108 @@ export default function ThinkingWindow() {
         </button>
       ) : (
         <div className="tw-body">
-          <div className="tw-hud">
-            <span><b>{fmt(chars * 0.7)}</b> tokens≈</span>
-            <span><b>{fmt(chars)}</b> 字符</span>
-            <span><b>{sec(used)}</b> 用时</span>
-            <span><b>{eta == null ? '—' : sec(eta)}</b> 预计剩余</span>
+          <div className="tw-map">
+            <aside className="tw-stats">
+              <div><span>BURN</span><b>{burn ? `${fmt(burn)}` : '—'}<i>tok/min</i></b></div>
+              <div><span>SOURCES</span><b>{sources == null ? '—' : sources}<i>条</i></b></div>
+              <div><span>REMAINING</span><b>{eta == null ? '—' : sec(eta)}</b></div>
+              <div><span>TIME</span><b>{sec(used)}</b></div>
+              <div className="tw-bar"><i style={{ width: `${Math.min(100, Math.max(0, pct))}%` }} /></div>
+              <button className="tw-jump" type="button" onClick={openReport}>
+                {pdf ? '下载 PDF 报告' : job.kind === 'research' ? '打开报告页' : '查看回答'}
+              </button>
+            </aside>
+
+            <div className="tw-viewwrap">
+              <div className="tw-view" ref={viewRef} onPointerDown={panStart}
+                   onPointerMove={panMove} onPointerUp={panEnd} onPointerCancel={panEnd}>
+                <div className="tw-world" style={{ width: worldW, height: worldH }}>
+                  <div className="tw-scale" style={{ transform: `scale(${zoom})`, width: scaleW, height: scaleH }}>
+                    <svg className="tw-links" width={geom.w} height={geom.h} aria-hidden="true">
+                      {geom.edges.map((e, i) => (
+                        <g key={`${e.from.id}-${e.to.id}-${i}`} className={`tw-lk tw-lk-${e.status}`}>
+                          <path d={edgePath(e)} className="tw-link" />
+                          {e.label && (
+                            <text x={edgeLabelAt(e).x} y={edgeLabelAt(e).y} className="tw-lab" textAnchor="middle">
+                              {e.label}
+                            </text>
+                          )}
+                        </g>
+                      ))}
+                    </svg>
+                    {geom.cards.map(c => (
+                      <div key={c.id}
+                           className={`tw-card tw-card-${c.status}${c.answer ? ' is-answer' : ''}${focus === c.id ? ' is-focus' : ''}`}
+                           style={{ left: c.x, top: c.y, width: CARD_W, minHeight: CARD_H }}
+                           role="button" tabIndex={0}
+                           onClick={() => setFocus(f => (f === c.id ? null : c.id))}
+                           onKeyDown={ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); setFocus(f => (f === c.id ? null : c.id)); } }}>
+                        <span className="tw-card-dot" style={{ background: DOT[c.status] }} />
+                        <span className="tw-card-title">{c.title}</span>
+                        {c.elapsed != null && <span className="tw-card-time">{c.elapsed}s</span>}
+                        <span className="tw-card-msg">{c.msg}</span>
+                        {c.answer && (
+                          <span className="tw-card-acts">
+                            <button type="button" onClick={ev => { ev.stopPropagation(); setTab(t => (t === 'reason' ? 'console' : 'reason')); }}>
+                              研究思路
+                            </button>
+                            <button type="button" onClick={ev => { ev.stopPropagation(); openReport(); }}>查看报告</button>
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="tw-zoom">
+                <button type="button" title="缩小画布" onClick={() => setZoom(z => Math.max(ZOOM_MIN, z * 0.85))}>−</button>
+                <span>{Math.round(zoom * 100)}%</span>
+                <button type="button" title="放大画布" onClick={() => setZoom(z => Math.min(ZOOM_MAX, z * 1.15))}>+</button>
+                <button type="button" title="适应窗口" onClick={fit}>适应</button>
+              </div>
+
+              <svg className="tw-mini-map" viewBox={`0 0 ${geom.w} ${geom.h}`} preserveAspectRatio="xMidYMid meet"
+                   role="button" aria-label="画布缩略图，点击跳转视口"
+                   onClick={ev => {
+                     const r = (ev.currentTarget as SVGSVGElement).getBoundingClientRect();
+                     jumpTo((ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height);
+                   }}>
+                {geom.cards.map(c => (
+                  <rect key={c.id} x={c.x} y={c.y} width={CARD_W} height={CARD_H} rx={7}
+                        className={`tw-mm tw-mm-${c.status}`} />
+                ))}
+                <rect x={vp.l / zoom} y={vp.t / zoom}
+                      width={Math.min(geom.w, (vp.w || geom.w) / zoom)}
+                      height={Math.min(geom.h, (vp.h || geom.h) / zoom)}
+                      className="tw-mm-view" />
+              </svg>
+            </div>
           </div>
-          <div className="tw-bar"><i style={{ width: `${Math.min(100, Math.max(0, pct))}%` }} /></div>
-          <div className="tw-cols">
-            <svg className="tw-graph" viewBox={`0 0 168 ${Math.max(1, steps.length) * 46 + 8}`}
-                 preserveAspectRatio="xMinYMin meet" role="img" aria-label="思考步骤节点图">
-              {steps.map((s, i) => {
-                const y = 8 + i * 46;
-                return (
-                  <g key={s.id} className={`tw-g-${s.status}`}>
-                    {i > 0 && (
-                      <>
-                        <line x1={22} y1={y - 30} x2={22} y2={y - 2} className="tw-gline" />
-                        <text x={28} y={y - 12} className="tw-glab">
-                          {steps[i - 1].elapsed != null ? `${steps[i - 1].elapsed}s` : ''}
-                        </text>
-                      </>
-                    )}
-                    <circle cx={22} cy={y + 12} r={7} className="tw-gnode" style={{ fill: DOT[s.status] }} />
-                    {s.status === 'running' && <circle cx={22} cy={y + 12} r={11} className="tw-gring" />}
-                    <text x={40} y={y + 11} className="tw-gname">{s.name}</text>
-                    <text x={40} y={y + 24} className="tw-gmsg">
-                      {(s.message || (s.status === 'pending' ? '等待中' : s.status === 'skipped' ? '已跳过' : '')).slice(0, 16)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
+
+          <div className="tw-tabs">
+            <button type="button" className={tab === 'console' ? 'is-on' : ''} onClick={() => setTab('console')}>控制台</button>
+            <button type="button" className={tab === 'reason' ? 'is-on' : ''} onClick={() => setTab('reason')}>
+              研究思路{job.reasoning ? ` · ${fmt(job.reasoning.length)} 字` : ''}
+            </button>
+            {focused && (
+              <button type="button" className="tw-clear" onClick={() => setFocus(null)}>清除选中</button>
+            )}
+          </div>
+
+          {tab === 'console' ? (
+            <div className="tw-console">
+              <span>Keyan.Think({job.kind})</span>
+              <span className={running ? 'is-run' : failed ? 'is-err' : 'is-ok'}>
+                {running ? 'RUNNING' : job.status.toUpperCase()}
+              </span>
+              <span>Time: {sec(used)} · chars: {fmt(chars)}{job.model ? ` · ${job.model}` : ''}</span>
+              <span className="tw-con-msg">
+                {focused ? `${focused.name}：${focused.message || focused.status}`
+                  : (job.notices[job.notices.length - 1] || (running ? (cur?.message || '等待模型返回…') : (job.error || '已完成')))}
+              </span>
+            </div>
+          ) : (
             <div className="tw-stream" ref={streamRef}>
               {job.reasoning
                 ? <div className="tw-reason">{job.reasoning}</div>
@@ -184,14 +462,7 @@ export default function ThinkingWindow() {
                   ? <div className="tw-reason is-answer">{job.content}</div>
                   : <div className="tw-idle">模型尚未返回思考内容（该档位可能不输出推理过程）。</div>}
             </div>
-          </div>
-          <div className="tw-console">
-            <span>Keyan.Think({job.kind})</span>
-            <span className={running ? 'is-run' : failed ? 'is-err' : 'is-ok'}>
-              {running ? 'RUNNING' : job.status.toUpperCase()}
-            </span>
-            <span>Time: {sec(used)} · chars: {fmt(chars)}{job.model ? ` · ${job.model}` : ''}</span>
-          </div>
+          )}
         </div>
       )}
     </div>

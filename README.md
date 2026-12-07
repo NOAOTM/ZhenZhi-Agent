@@ -152,6 +152,9 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
     两条引擎（WeasyPrint 与 matplotlib）都会写 `font_warning`。详情见 `docs/PDF_REPORT.md`。
   - **表格解析换引擎但不删旧路**：`EXCEL_PARSER=auto|pandas|stdlib` 三档，公式策略与类型口径都可配，
     两条路径的差异（日期序列号 vs 可读日期）在 `docs/EXCEL_MIGRATION.md` 里逐条列出并被测试钉住。
+  - **思考悬浮窗改成节点画布**：后台任务不再只有一列步骤文字，而是左统计（BURN/SOURCES/REMAINING/TIME）、
+    中间带状态色左边框的结论卡片 + 虚线耗时边、右侧「最终回答」节点（研究思路 / 查看报告）、右下小地图。
+    滚轮滚动、按住空白拖拽平移、−/+/适应与 Ctrl+滚轮缩放；手写 SVG + CSS transform，未引入前端组件库。
   - **不启服务就能复现**：`python -m app.agent.cli --query "…" --mock --no-web --out ../cli-out`
     自建 sqlite 跑完整链路，逐节点打印耗时与降级原因。
   - 设计与验收：`docs/GRAPH_REFACTOR.md` · `docs/PROMPTS.md` · `docs/PDF_REPORT.md` · `docs/EXCEL_MIGRATION.md` · `docs/RUNBOOK.md`
@@ -233,3 +236,6 @@ scripts/    start/stop/logs/reset/doctor
 - **`.xls` 需要 `xlrd`**：没装就继续给升级前那句「请另存为 .xlsx 或 .csv」，不会静默错读成空表。
 - **检索是有成本的**：`TAVILY_SEARCH_DEPTH=advanced` 每次扣 2 credits，deep 档按子问题各发一次检索
   （上限 `RESEARCH_MAX_SUBQUESTIONS=3`）。省额度调 `basic`，代价是每条来源只剩两三句摘要。
+- **思考窗的数字有两处是「估」和「猜」**：`SOURCES` 是从 search 步骤的完成文案里正则取出来的
+  （SSE 事件本身没有来源计数，取不到就显示「—」，不会拿步骤数冒充），`BURN` 由字符数÷用时换算，
+  不是模型真实 token 计量。窗口是只读的：取消与重试仍走任务中心，关闭后同一任务不再自动弹出。

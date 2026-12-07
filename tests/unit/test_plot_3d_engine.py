@@ -29,15 +29,64 @@ class _FakeTheme:
 
 
 class _FakeMesh:
+    """够用的 StructuredGrid 替身：**顶点展平顺序照抄真实 pyvista（Fortran 序）**。
+
+    这个类存在的意义就是复现那个最阴的 bug：`mesh["Z"] = Zg.ravel()`（C 序）与
+    `StructuredGrid` 自己的 F 序点云不一致，颜色会配到别的格上。假对象如果按 C 序建点云，
+    单测就会一直纵容错误写法。
+    """
+
     def __init__(self, X, Y, Z) -> None:                # noqa: N803 - 与 pyvista 形参名一致
-        self._z = np.asarray(Z, dtype=np.float64)
-        self.bounds = (float(np.min(X)), float(np.max(X)),
-                       float(np.min(Y)), float(np.max(Y)),
-                       float(np.min(self._z)), float(np.max(self._z)))
+        x = np.asarray(X, dtype=np.float64)
+        y = np.asarray(Y, dtype=np.float64)
+        z = np.asarray(Z, dtype=np.float64)
+        self.points = np.column_stack([x.ravel(order="F"), y.ravel(order="F"),
+                                       z.ravel(order="F")])
+        self.bounds = (float(x.min()), float(x.max()),
+                       float(y.min()), float(y.max()),
+                       float(z.min()), float(z.max()))
         self.arrays: dict[str, np.ndarray] = {}
 
     def __setitem__(self, key: str, value) -> None:
         self.arrays[key] = value
+
+    def extract_surface(self) -> "_FakeMesh":
+        new = _FakeMesh.__new__(_FakeMesh)
+        new.points = self.points.copy()
+        new.bounds = self.bounds
+        new.arrays = dict(self.arrays)
+        return new
+
+    def triangulate(self) -> "_FakeMesh":
+        return self
+
+    def contour(self, isosurfaces: int = 10, scalars: str | None = None) -> "_FakeLines":
+        assert scalars == "Z", f"等值线必须按标量场取层，收到 {scalars!r}"
+        return _FakeLines(self.points.copy(), dict(self.arrays))
+
+    def copy(self) -> "_FakeMesh":
+        return self.extract_surface()
+
+
+class _FakeLines:
+    """contour() 出来的等值线（PolyData 替身），只需要支持压平与平移。"""
+
+    def __init__(self, points, arrays) -> None:
+        self.points = np.asarray(points, dtype=np.float64)
+        self.arrays = dict(arrays)
+
+    def project_points_to_plane(self, origin=None, normal=None, inplace: bool = False):
+        assert tuple(normal or ()) == (0, 0, 1), f"等高线要压到水平面，法线收到 {normal!r}"
+        out = self if inplace else _FakeLines(self.points.copy(), dict(self.arrays))
+        z = float(np.asarray(origin or (0, 0, 0))[2])
+        out.points = out.points.copy()
+        out.points[:, 2] = z
+        return out
+
+    def translate(self, vector, inplace: bool = False):
+        out = self if inplace else _FakeLines(self.points.copy(), dict(self.arrays))
+        out.points = out.points + np.asarray(vector, dtype=np.float64)
+        return out
 
 
 def _mk_plotter(payload: bytes, *, boom: bool = False, empty: bool = False):
@@ -46,17 +95,38 @@ def _mk_plotter(payload: bytes, *, boom: bool = False, empty: bool = False):
     class _P:
         live: list["_P"] = []
 
-        def __init__(self, off_screen=False, window_size=None) -> None:
+        def __init__(self, off_screen=False, window_size=None, shape=None) -> None:
             assert off_screen is True, "后端必须显式要求离屏，否则容器里会弹窗崩掉"
             self.off_screen = off_screen
             self.window_size = window_size
+            self.shape = shape
             self.calls: list[tuple[str, object]] = []
+            self.subplots: list[tuple[int, int]] = []
             self.closed = False
             self.camera_position = None
             _P.live.append(self)
 
         def add_mesh(self, mesh, **kw) -> None:
             self.calls.append(("add_mesh", kw))
+
+        def subplot(self, row, col) -> None:
+            self.subplots.append((int(row), int(col)))
+
+        def add_axes(self) -> None:
+            self.calls.append(("axes", None))
+
+        def view_xy(self) -> None:
+            self.calls.append(("view_xy", None))
+
+        def view_isometric(self) -> None:
+            self.calls.append(("view_iso", None))
+
+        def enable_parallel_projection(self) -> None:
+            self.calls.append(("parallel", None))
+
+        def save_graphic(self, filename) -> None:
+            self.calls.append(("save_graphic", str(filename)))
+            Path(filename).write_bytes(b"%PDF-1.4\n" + b"x" * 2048)
 
         def show_bounds(self, **kw) -> None:
             self.calls.append(("bounds", kw))
@@ -108,6 +178,7 @@ def _fake_pyvista(payload: bytes = b"\x89PNG\r\n\x1a\n" + b"x" * 4096, *,
             super().__init__(*a, **kw)
 
     return SimpleNamespace(OFF_SCREEN=False, Plotter=_Plotter, StructuredGrid=_FakeMesh,
+                           PolyData=lambda pts, faces=None: _FakeLines(pts, {}),
                            global_theme=_FakeTheme(), __version__="0.49.3-fake",
                            _plotter_cls=_Plotter)
 
@@ -266,3 +337,240 @@ async def test_data_error_is_not_masked_by_fallback(monkeypatch: pytest.MonkeyPa
     assert "已改用 matplotlib" not in str(exc.value), "数据错误不该被包装成引擎回落"
     assert not plot_3d._pv._plotter_cls.live, "护栏没过的数据根本不该进渲染引擎"
     assert not list(tmp_path.glob("*.png")), "失败请求不许留下半成品图片"
+
+
+# ------------------------------------------------- 分带填充：不再「整张图偷偷换方法」
+
+def _sparse() -> tuple[list[float], list[float], list[float]]:
+    """6x6 规则采样：cubic 在凸包边界附近会大量出 NaN，正是旧实现判「不可用」的场景。"""
+    x = np.linspace(0, 3, 6)
+    y = np.linspace(0, 2, 6)
+    X, Y = np.meshgrid(x, y)
+    Z = np.sin(X) * np.cos(Y)
+    return X.ravel().tolist(), Y.ravel().tolist(), Z.ravel().tolist()
+
+
+def test_interpolate_keeps_cubic_cells_instead_of_throwing_them_away() -> None:
+    x, y, z = _sparse()
+    xs, ys, zs, _dropped = plot_3d._clean(x, y, z, plot_3d.MAX_POINTS)
+    Xg, Yg = plot_3d._grid(60, xs, ys)
+    Zg, used, filled, note, bands, padded = plot_3d._interpolate(
+        xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS)
+
+    assert np.isfinite(Zg).all(), "分带填充之后不该再有 NaN"
+    assert bands.get("cubic", 0) > 0, "cubic 算出来的内区格必须保留，不能被 linear 整段覆盖"
+    assert used in plot_3d._CHAIN
+    # 旧文案「cubic 插值不可用，已自动降级为 …」是这次要消灭的误导：只要 cubic 补出过格子就不许出现
+    assert "不可用" not in note, note
+    assert "降级" not in note, note
+    assert filled == int(padded.sum()) if padded is not None else filled == 0
+    if filled:
+        assert "外推" in note, note
+
+
+def test_interpolate_reports_full_downgrade_when_primary_yields_nothing() -> None:
+    """两点决定一条线：cubic 一格都补不出时，必须明说「补不出」而不是假装用了 cubic。"""
+    xs = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    ys = np.array([0.0, 0.4, 0.8, 1.2, 1.6])
+    zs = xs + ys
+    Xg, Yg = plot_3d._grid(24, xs, ys)
+    try:
+        _Zg, used, _filled, note, bands, _p = plot_3d._interpolate(
+            xs, ys, zs, Xg, Yg, "cubic", plot_3d.MAX_POINTS)
+    except plot_3d.SurfaceError as exc:          # 近共线直接被判定做不到，同样算如实反馈
+        pytest.skip(f"该数据集被判为不可插值：{exc}")
+    assert used in plot_3d._CHAIN
+    if "cubic" not in bands:
+        assert "补不出" in note, note
+
+
+def test_prepare_surface_exposes_bands_and_ext_mask() -> None:
+    x, y, z = _sparse()
+    d = plot_3d._prepare_surface(x, y, z, "cubic", 50, "viridis")
+    assert set(d["bands"]) <= set(plot_3d._CHAIN) | {"mean"}
+    assert sum(d["bands"].values()) == 50 * 50, "每一格都要有归属，不然占比没法交代"
+    ext = d["ext_mask"]
+    if d["filled"]:
+        assert ext is not None and int(ext.sum()) == d["filled"]
+    else:
+        assert ext is None or int(ext.sum()) == 0
+
+
+# ---------------------------------------------------- 标量顺序：颜色必须落在它自己的格上
+
+def test_pv_scalars_follow_fortran_point_order() -> None:
+    """`StructuredGrid` 用 Fortran 序展平顶点；C 序 ravel 会把色标配到别的 (x,y) 上。
+
+    假网格刻意照抄真 pyvista 的 F 序（见 _FakeMesh 的 docstring），否则这条测试形同虚设。
+    """
+    gx = np.linspace(0, 1, 3)
+    gy = np.linspace(10, 14, 5)                       # 非方阵：C/F 序差异不会被对称性掩盖
+    Xg, Yg = np.meshgrid(gx, gy)
+    Zg = Xg * 100 + Yg
+    mesh = _FakeMesh(Xg, Yg, Zg)
+    surface = plot_3d._pv_smooth_surface(mesh, Zg)
+    got = np.asarray(mesh.arrays["Z"], dtype=np.float64)
+    assert np.allclose(got, Zg.ravel(order="F"))
+    assert not np.allclose(got, Zg.ravel(order="C")), "退回 C 序就是那张「形状对、配色错」的图"
+    assert surface is not mesh, "渲染层拿到的必须是三角化后的曲面，不是原始四边形网格"
+    assert np.allclose(np.asarray(surface.arrays["Z"], dtype=np.float64), Zg.ravel(order="F")), \
+        "三角化不能把标量场弄丢或弄错位"
+
+
+def test_pv_smooth_surface_rejects_mismatched_grid() -> None:
+    """点数与数组长度不符时宁可拒绝渲染，也不能出一张配色错位的图。"""
+    gx = np.linspace(0, 1, 3)
+    gy = np.linspace(0, 1, 4)
+    Xg, Yg = np.meshgrid(gx, gy)
+    mesh = _FakeMesh(Xg, Yg, Xg + Yg)
+    with pytest.raises(plot_3d._EngineError) as exc:
+        plot_3d._pv_smooth_surface(mesh, np.zeros(9))     # 3x4=12 个顶点，只给 9 个值
+    assert "顶点数" in str(exc.value)
+
+
+# --------------------------------------------------------------------- 三视图与矢量导出
+
+def test_pv_triptych_lays_out_three_subplots(monkeypatch: pytest.MonkeyPatch,
+                                             tmp_path: Path) -> None:
+    """shape=(1,3) + subplot(0,0..2) 一一对应，且曲面那格必须开 smooth_shading（方块图成因 A）。"""
+    x, y, z = _sample()
+    monkeypatch.setattr(plot_3d, "_HAVE_PV", True)
+    monkeypatch.setattr(plot_3d, "_pv", _fake_pyvista())
+    monkeypatch.setattr(plot_3d, "_pv_probe", None)
+    out = tmp_path / "tri.png"
+
+    info = plot_3d.generate_smooth_3d_surface_pyvista(
+        x, y, z, out, grid_resolution=36, views="triptych", title="响应面")
+
+    assert info["views"] == "triptych" and info["panels"] == 3
+    pl = plot_3d._pv._plotter_cls.live[-1]
+    assert pl.shape == (1, 3)
+    assert pl.subplots == [(0, 0), (0, 1), (0, 2)], "三格必须各就各位，少一格就是只画了单视图"
+    meshes = [c[1] for p in plot_3d._pv._plotter_cls.live for c in p.calls if c[0] == "add_mesh"]
+    assert any(m.get("smooth_shading") is True and m.get("show_edges") is False for m in meshes), \
+        "没有 smooth_shading 的四边形面片就是塑料方块"
+    assert any(m.get("style") == "wireframe" for m in meshes), "第三格必须是线框"
+    assert all(m.get("n_colors", 0) >= 64 for m in meshes if "n_colors" in m), \
+        "色标少于 64 级会出现分层色带"
+    assert pl.window_size[0] >= 960 and pl.window_size[1] >= 360
+    # 以下三组是真实 VTK 渲染截图取证出来的可读性红线，不是凭空设想的偏好
+    bounds = [c[1] for p in plot_3d._pv._plotter_cls.live for c in p.calls if c[0] == "bounds"]
+    assert len(bounds) == 3, "三格都要有坐标，② 俯视格没有刻度就只是一张色块图"
+    assert all(b.get("show_zlabels") is False for b in bounds), \
+        "VTK 把 z 刻度竖排贴在 z 轴上，数字首尾相接糊成一串（实测），量程只能交给色条"
+    assert not any(b.get("use_2d") for b in bounds), \
+        "use_2d 的标签按整窗坐标摆放，三视图里会跑到隔壁格子上（实测）"
+    bars = [c[1] for p in plot_3d._pv._plotter_cls.live for c in p.calls if c[0] == "bar"]
+    assert len(bars) == 3 and sum(1 for b in bars if b.get("unique_bar")) == 2, \
+        "色条对象跨 renderer 共享，②③ 不加 unique_bar 等于把 ① 那条搬走，两格都是空的"
+
+
+def test_pv_single_view_stays_single(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    x, y, z = _sample()
+    monkeypatch.setattr(plot_3d, "_HAVE_PV", True)
+    monkeypatch.setattr(plot_3d, "_pv", _fake_pyvista())
+    monkeypatch.setattr(plot_3d, "_pv_probe", None)
+    info = plot_3d.generate_smooth_3d_surface_pyvista(x, y, z, tmp_path / "s.png",
+                                                      grid_resolution=30)
+    assert info["views"] == "single" and info["panels"] == 1
+    pl = plot_3d._pv._plotter_cls.live[-1]
+    assert pl.shape is None and pl.subplots == []
+
+
+def test_pv_vector_exports_report_urls_and_failures(monkeypatch: pytest.MonkeyPatch,
+                                                    tmp_path: Path) -> None:
+    x, y, z = _sample()
+    monkeypatch.setattr(plot_3d, "_HAVE_PV", True)
+    monkeypatch.setattr(plot_3d, "_pv", _fake_pyvista())
+    monkeypatch.setattr(plot_3d, "_pv_probe", None)
+    out = tmp_path / "ex.png"
+
+    info = plot_3d.generate_smooth_3d_surface_pyvista(x, y, z, out, grid_resolution=28,
+                                                      exports=["svg", "pdf", "eps"])
+    # eps 不在白名单里：静默丢掉，绝不因为一个拼错的格式把整次渲染判失败
+    assert set(info["exports"]) == {"svg", "pdf"}
+    assert all(u.startswith("/api/surface3d/exports/") for u in info["exports"].values())
+    assert info["export_errors"] == []
+    pl = plot_3d._pv._plotter_cls.live[-1]
+    saved = [c[1] for c in pl.calls if c[0] == "save_graphic"]
+    assert saved and saved[-1].endswith(".pdf"), "矢量件必须在 close() 之前经 save_graphic 写出"
+    assert out.with_suffix(".pdf").is_file() and out.with_suffix(".svg").is_file()
+
+
+def test_matplotlib_triptych_and_exports(tmp_path: Path) -> None:
+    """matplotlib 引擎也要能吃同样的 views/exports 参数：换引擎不许换功能面。"""
+    x, y, z = _sample()
+    out = tmp_path / "m.png"
+    info = plot_3d.generate_smooth_3d_surface(x, y, z, out, grid_resolution=28, dpi=90,
+                                              views="triptych", exports=("svg", "pdf"))
+    assert info["engine_used"] == "matplotlib" and info["panels"] == 3
+    assert out.is_file() and out.stat().st_size > 2048
+    for fmt in ("svg", "pdf"):
+        p = out.with_suffix(f".{fmt}")
+        assert p.is_file() and p.stat().st_size > 512, f"{fmt} 没有真正落盘"
+        assert info["exports"][fmt] == f"/api/surface3d/exports/{p.name}"
+    svg = out.with_suffix(".svg").read_text(encoding="utf-8", errors="ignore")
+    assert svg.lstrip().startswith("<?xml") or "<svg" in svg[:400]
+    # 取证事实：matplotlib 的 3D 面片在 SVG 里是真实路径；pyvista 的 save_graphic 反而把
+    # 曲面栅格化后塞进 <image>（见 docs/PYVISTA_HEADLESS.md 的偏差清单），所以这里反向钉住。
+    assert "<image" not in svg, "矢量件里出现内嵌位图，说明导出退化成了截图包装"
+
+
+def test_matplotlib_colorbar_never_lands_on_the_3d_axes(monkeypatch: pytest.MonkeyPatch,
+                                                        tmp_path: Path) -> None:
+    """色条挂在 3D 轴上就会压住 z 刻度（两套数字+两条竖排标签糊成一串，真实截图取证）。"""
+    seen: list = []
+    real = plot_3d.plt.Figure.colorbar
+
+    def spy(self, mappable, *args, **kwargs):                    # type: ignore[no-untyped-def]
+        cb = real(self, mappable, *args, **kwargs)
+        seen.append((cb, kwargs.get("ax")))
+        return cb
+
+    monkeypatch.setattr(plot_3d.plt.Figure, "colorbar", spy)
+    x, y, z = _sample()
+    plot_3d.generate_smooth_3d_surface(x, y, z, tmp_path / "c.png", grid_resolution=24,
+                                       dpi=80, views="triptych")
+    assert len(seen) == 1, "三视图只允许等高线那一格带色条，① 的色条由 z 刻度代替"
+    assert type(seen[0][1]).__name__ != "Axes3D", "色条必须挂在 2D 格上"
+    assert seen[0][0].ax.yaxis.get_label().get_text(), "② 是整张图唯一的色标，量程名必须写出来"
+
+    seen.clear()
+    plot_3d.generate_smooth_3d_surface(x, y, z, tmp_path / "s.png", grid_resolution=24, dpi=80)
+    assert len(seen) == 1 and not seen[0][0].ax.yaxis.get_label().get_text(), \
+        "单视图的 z 轴已经标过量程名，色条再标一次就正好压在 z 刻度上"
+
+
+def test_norm_helpers_reject_garbage() -> None:
+    assert plot_3d._norm_views("TRIPTYCH") == "triptych"
+    assert plot_3d._norm_views("three") == "single", "认不出来的视图名回默认，不报错"
+    assert plot_3d._norm_views(None) == "single"
+    assert plot_3d._norm_exports("svg") == ("svg",)
+    assert plot_3d._norm_exports(["pdf", "svg", "eps", ""]) == ("svg", "pdf"), "顺序固定、非法值丢掉"
+    assert plot_3d._norm_exports(None) == ()
+
+
+def test_export_route_blocks_unknown_ext_and_traversal(monkeypatch: pytest.MonkeyPatch,
+                                                       tmp_path: Path) -> None:
+    """下载路由必须挡在磁盘之前：后缀白名单 + 路径必须落在 images 目录内。"""
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(plot_3d, "current_user", lambda request: {"id": "u1"})
+    monkeypatch.setattr(plot_3d.storage, "images_dir", lambda: tmp_path)
+
+    with pytest.raises(HTTPException) as exc:
+        plot_3d.get_surface_export("shell.svg.exe", None)      # type: ignore[arg-type]
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        plot_3d.get_surface_export("..%2Fapp.db", None)        # type: ignore[arg-type]
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc:
+        plot_3d.get_surface_export("missing.svg", None)        # type: ignore[arg-type]
+    assert exc.value.status_code == 404
+
+    (tmp_path / "ok.svg").write_text("<svg/>", encoding="utf-8")
+    resp = plot_3d.get_surface_export("ok.svg", None)          # type: ignore[arg-type]
+    assert resp.media_type == "image/svg+xml"
+    assert "attachment" in resp.headers.get("content-disposition", "")
+
+

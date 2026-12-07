@@ -71,6 +71,11 @@ paths:
                           pyvista_window_ok: { type: boolean, nullable: true, description: VTK 能否建出离屏渲染窗口；null=本次没启用 pyvista，未探测 }
                           pyvista_window_type: { type: string, description: 渲染窗口类名，用于区分 GPU / llvmpipe / 建不出窗口 }
                           cjk_font: { type: string, description: 探到的中文字体名，空串=图内中文会是方块（pyvista 侧没字体时改用 ASCII 标注） }
+                          cjk_font_file: { type: string, description: 中文字体的**文件路径**；VTK 只认 add_text(font_file=…)，族名匹配上了但这里是空串照样不出中文（三连验证第 ① 条） }
+                          views: { type: array, items: { type: string, enum: [single, triptych] }, description: 服务端支持的视图形态 }
+                          exports: { type: array, items: { type: string, enum: [svg, pdf] }, description: 支持的矢量下载格式 }
+                          contour_levels: { type: integer, description: 等高线条数，两个引擎共用同一个数才可比 }
+                          n_colors: { type: integer, description: 连续色标的级数；低于 64 就会出现分层色带（方块观感的成因之一） }
                       dataflow:
                         type: object
                         description: DataFlow 编排器自述（docs/DATAFLOW.md）——政策与扫描器事实，前端不猜、运维不用翻日志
@@ -301,6 +306,12 @@ paths:
                     cmap: { type: string, maxLength: 40, default: viridis }
                     view_elev: { type: number, default: 28.0 }
                     view_azim: { type: number, default: -60.0 }
+                    # single=一张平滑曲面；triptych=同一次渲染并排三格（① 曲面 ② 等高线投影 ③ 线框），
+                    # 数值完全相同，只多花 2~3 倍时间。非法值静默按 single，绝不因为拼错就把任务判死。
+                    views: { type: string, enum: [single, triptych], default: single }
+                    # 追加的矢量下载件；PNG 是主图永远有。单张导出失败只进 export_errors 说明，
+                    # 不把已经画好的 PNG 判成失败。
+                    exports: { type: array, items: { type: string, enum: [svg, pdf] }, default: [] }
                     # kind=dataflow（模块十三：DataFlow Orchestrator）：file_id 必填 + 可选口径
                     #   后端按 Magic Bytes 判真实类型，解析成统一 IR，再推荐图型、构建 spec、跑五项校验。
                     #   整条链路确定性、不调大模型（任务书「不得编造数据」）。详见 docs/DATAFLOW.md。
@@ -511,12 +522,43 @@ paths:
                 cmap: { type: string, maxLength: 40, default: viridis }
                 view_elev: { type: number, minimum: -90, maximum: 90, default: 28.0 }
                 view_azim: { type: number, minimum: -360, maximum: 360, default: -60.0 }
+                views: { type: string, enum: [single, triptych], default: single }
+                exports: { type: array, items: { type: string, enum: [svg, pdf] }, default: [] }
       responses:
         "200":
           description: |
             成功 {ok:true,image_url:"/api/images/x.png",method_used:"cubic",grid_shape:[120,120],
-            points_used:36,extrapolated_cells:0,note:"…",elapsed_seconds:0.42,id:"图片记录 id"}；
-            失败 {ok:false,error:"中文原因"}（image_url 为空串）
+            points_used:36,extrapolated_cells:0,views:"triptych",panels:3,
+            method_bands:{"cubic":13700,"linear":640,"nearest":220},
+            exports:{"svg":"/api/surface3d/exports/x.svg","pdf":"…"},note:"…",elapsed_seconds:0.42,
+            id:"图片记录 id"}；失败 {ok:false,error:"中文原因"}（image_url 为空串）。
+            method_used 是「补出格子最多的那一档」而不是整张图被换成的方法：插值按格分带保留，
+            各档实际格数在 method_bands 里如实回写，不会再出现「插值不可用，已自动降级」这种整段谎话。
         "401": { description: 未登录 }
         "422": { description: 三列长度不一致 / 有效点少于 4 / 点数或网格超上限（中文 detail） }
+
+  /api/surface3d/exports/{name}:
+    get:
+      summary: 下载 3D 曲面的矢量图（SVG / PDF）
+      description: |
+        矢量件与 PNG 同目录（data/images），但**没有挂 StaticFiles**：必须走这条带属主校验的路由，
+        FileResponse 会带上 Content-Disposition: attachment，前端的 a[download] 才会真的落盘。
+        后缀白名单只放 .svg/.pdf，其余 400；文件名必须过 storage.SAFE_NAME 且解析后仍落在 images
+        目录内，否则按路径穿越拒绝；文件不存在回 404（已被清理或从未产出）。
+        注意矢量程度取决于引擎：matplotlib 的 SVG/PDF 是真实矢量路径；pyvista 的 save_graphic
+        只把坐标轴与色条画成矢量，曲面本体是内嵌栅格（实测，见 docs/PYVISTA_HEADLESS.md §4.2）。
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]+$' }
+      responses:
+        "200":
+          description: 文件体
+          content:
+            image/svg+xml: { schema: { type: string, format: binary } }
+            application/pdf: { schema: { type: string, format: binary } }
+        "400": { description: 后缀不在白名单 / 文件名非法 / 解析后越出 images 目录 }
+        "401": { description: 未登录 }
+        "404": { description: 矢量文件不存在或已被清理 }
 

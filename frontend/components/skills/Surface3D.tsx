@@ -19,6 +19,17 @@ const METHODS = [
   { id: 'nearest', label: 'nearest · 最近邻（保底，绝不出现空洞）' },
 ];
 
+// 三联图 = 平滑曲面 / 等高线投影 / 线框。线框那格是自查工具：插值留没留台阶，看网格就看得出来。
+const VIEW_MODES = [
+  { id: 'single', label: '单视图 · 平滑曲面' },
+  { id: 'triptych', label: '三视图 · 曲面+等高线+线框' },
+] as const;
+
+const EXPORT_FMT = [
+  { id: 'svg', label: 'SVG' },
+  { id: 'pdf', label: 'PDF' },
+] as const;
+
 const CMAPS = ['viridis', 'plasma', 'inferno', 'magma', 'cividis', 'turbo', 'RdYlBu', 'seismic', 'coolwarm'];
 
 const SAMPLE = [
@@ -61,6 +72,8 @@ export default function Surface3D() {
   const [title, setTitle] = useState('');
   const [elev, setElev] = useState('28');
   const [azim, setAzim] = useState('-60');
+  const [views, setViews] = useState<'single' | 'triptych'>('single');
+  const [fmts, setFmts] = useState<Array<'svg' | 'pdf'>>([]);
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -112,6 +125,7 @@ export default function Surface3D() {
   const job = jobId ? jobs[jobId] : undefined;
   const running = job?.status === 'running';
   const png = job?.artifacts.find(a => a.kind === 'png');
+  const vectors = (job?.artifacts || []).filter(a => a.kind === 'svg' || a.kind === 'pdf');
 
   const submit = useCallback(async () => {
     setError(null);
@@ -120,7 +134,7 @@ export default function Surface3D() {
     if (zCol && zCol === xCol) { setError('Z 轴不能和 X 轴选同一列。'); return; }
     const g = Math.min(MAX_GRID, Math.max(MIN_GRID, Math.round(Number(grid) || MIN_GRID)));
     const payload: Record<string, unknown> = {
-      method, grid_resolution: g, cmap, title,
+      method, grid_resolution: g, cmap, title, views, exports: fmts,
       xlabel: xCol || 'X', ylabel: yCol || 'Y', zlabel: zCol || 'Z',
       view_elev: Number.isFinite(Number(elev)) ? Number(elev) : 28,
       view_azim: Number.isFinite(Number(azim)) ? Number(azim) : -60,
@@ -141,7 +155,8 @@ export default function Surface3D() {
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认后端已启动。');
     }
-  }, [source, text, fileId, cols, xCol, yCol, zCol, method, grid, cmap, title, elev, azim, start]);
+  }, [source, text, fileId, cols, xCol, yCol, zCol, method, grid, cmap, title, elev, azim,
+      views, fmts, start]);
 
   const onUpload = async (file: File) => {
     setUploading(true);
@@ -298,9 +313,47 @@ export default function Surface3D() {
           </label>
         </div>
 
+        <div className="skill-field-label">视图与矢量导出</div>
+        <div className="ims-presets">
+          {VIEW_MODES.map(v => (
+            <button key={v.id} className="ims-preset" type="button" disabled={running}
+                    onClick={() => setViews(v.id)}>
+              {views === v.id ? '✓ ' : ''}{v.label}
+            </button>
+          ))}
+          {EXPORT_FMT.map(f => (
+            <button key={f.id} className="ims-preset" type="button" disabled={running}
+                    onClick={() => setFmts(prev => prev.includes(f.id)
+                      ? prev.filter(x => x !== f.id)
+                      : [...prev, f.id])}>
+              {fmts.includes(f.id) ? '✓ ' : ''}导出 {f.label}
+            </button>
+          ))}
+        </div>
+        {views === 'triptych' && (
+          <div className="ims-notice">
+            三视图仍是同一次渲染、同一份数值，只是并排出三格：① 平滑着色曲面 ② 等高线投影 ③ 插值网格线框，
+            两个引擎的格子含义一致。CPU 软渲染下耗时约为单视图的 2~3 倍。
+          </div>
+        )}
+        {fmts.length > 0 && (
+          <div className="ims-notice">
+            矢量件与 PNG 同名同目录，产出后在结果区各给一个下载按钮；单张导出失败只在说明里如实标注，
+            不会把已经画好的 PNG 判成失败。
+          </div>
+        )}
+        {fmts.length > 0 && (
+          <div className="ims-notice">
+            矢量程度取决于服务端引擎：matplotlib 的 SVG/PDF 是真实矢量路径；pyvista 的
+            <code>save_graphic</code> 只把坐标轴和色条画成矢量，曲面本体会被栅格化后包进文件（实测）。
+            要投稿用的可编辑矢量图，请把 <code>SURFACE3D_ENGINE</code> 设为 matplotlib。
+          </div>
+        )}
+
         <div className="skill-toolbar">
           <span className="skill-toolbar-hint">
-            至少 4 个不共线的采样点；cubic 失败会自动降级为 linear / nearest，实际方法在产物说明里如实回写。
+            至少 4 个不共线的采样点；cubic 补不满的格子才交给 linear、nearest 逐格接管，
+            各档实际格数在产物说明里如实回写（不会整张图偷偷换方法）。
           </span>
           <button className="send-btn skill-run" type="button" disabled={running} onClick={() => void submit()}>
             <Icon name="send" size={14} /> {running ? '渲染中……' : '生成 3D 曲面'}
@@ -345,6 +398,11 @@ export default function Surface3D() {
                 <a className="btn-secondary" href={artifactUrl(png.url)} download={png.name}>
                   <Icon name="doc" size={14} /> 保存到本地
                 </a>
+                {vectors.map(a => (
+                  <a key={a.url} className="btn-secondary" href={artifactUrl(a.url)} download={a.name}>
+                    <Icon name="doc" size={14} /> 下载 {a.kind.toUpperCase()}
+                  </a>
+                ))}
               </div>
             </>
           )}

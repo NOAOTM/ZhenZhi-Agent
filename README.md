@@ -130,18 +130,28 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
 - **流式正文按块原样透传**：SSE 的 `delta` 不做逐块 `trim`。模型分块经常正好切在换行上，
   一旦吃掉这些换行，代码块与 Mermaid 源码会粘成一行，前端必然解析失败（思维链剥离只在非流式收口时 trim）。
 - **科研级 3D 平滑曲面**（模块十二）：侧栏「更多技能 → 3D 曲面图」粘贴 (x,y,z) 表格或选 CSV 文件，
-  后端 `scipy.interpolate.griddata` 按 cubic → linear → nearest 降级插值到规则网格，再用
+  后端 `scipy.interpolate.griddata` 把离散点插值到规则网格，再用
   `matplotlib`（Agg，无 display）渲染 300 DPI 平滑曲面：无网格描边、无锯齿、带 colorbar 与中文轴标签。
-  凸包外的网格点只用 nearest 补 NaN 并在图注与步骤里标注「边界外为外推，不可作科学解读」，实际插值方法按真实情况回写。
+  插值不是「整段换方法」：cubic 补不出的格子才交给 linear、再由 nearest 逐格接管，最后由均值兜底，
+  **每一档实际补出多少格**都在 `method_bands` 里如实回写并写进步骤摘要（不会再出现「cubic 不可用，
+  已自动降级为 nearest」这种把已有成果全抹掉的谎话）。凸包外的格子在图注与步骤里标注
+  「边界外为外推，不可作科学解读」。
   两条入口共用 `plot_3d.render_surface`：`POST /api/generate-3d-surface`（同步，便于脚本调用）与
   `POST /api/jobs {kind:"surface3d"}`（走折叠面板/取消/断线恢复，页面默认用这条）。
   数据点 <4、长度不一致、网格越界是渲染前置拦截 → HTTP 422 中文原因；渲染本身失败/超时/缺依赖 →
   HTTP 200 + `{ok:false,error:"中文原因"}`，绝不返回空 `image_url`。这条链路完全不碰 sd-cpp。
+- **3D 曲面的三视图与矢量下载**：`views="triptych"` 在同一次渲染、同一份数值上并排出三格
+  （① 平滑着色曲面 ② 等高线投影 ③ 插值网格线框），两个引擎的格子含义一致，专门用来区分
+  「塑料方块感」到底是没开平滑着色、色阶太离散还是网格太稀；耗时约为单视图的 2~3 倍，所以是勾选才出。
+  `exports=["svg","pdf"]` 追加矢量件，走 `GET /api/surface3d/exports/{name}`（属主校验 +
+  `Content-Disposition: attachment`），单张导出失败只记 `export_errors`，不把已经画好的 PNG 判成失败。
 - **3D 曲面的第二引擎（可选）**：`SURFACE3D_ENGINE=pyvista` 改走 VTK 离屏渲染，稠密曲面更快、立体感更强。
   两个引擎共用同一条「清洗 → 插值」数值链路，只换画法；缺 pyvista 或缺 libgl 时后端照常启动，
   渲染时透明回落 matplotlib 并在图片说明里写明「本次已改用 matplotlib」。`/health` 的
   `config.surface3d.engine_effective` 是唯一的生效口径。选型证据与无头渲染审计报告在
   `tools/pyvista-headless/`，接入说明与实测/推断分档见 `docs/PYVISTA_HEADLESS.md`。
+  验收不靠人眼：`python tools/verify_surface3d.py` 跑「三连验证」（中文字体是否真的可用、
+  三视图每格是否真有内容、PNG/SVG/PDF 是否真的落盘），任何一条不满足就退出码 1 并打印实测数字。
 - **数据编排 DataFlow**（模块十三）：侧栏「数据图表」新增「自动编排」档——上传任意表格文件
   （CSV/TSV/JSON/Markdown/XLSX/XLS，或带文本层的 PDF），后端按五阶段跑一条**确定性、不调大模型**的链路：
   准入（白名单 + Magic Bytes + NUL 截断符 + 扫描状态）→ 解析为统一 IR（保存单元格**原文**，缺失与零值分开计数，

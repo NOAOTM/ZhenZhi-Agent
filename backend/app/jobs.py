@@ -1186,7 +1186,10 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
                   zlabel=str(p.get("zlabel") or "Z")[:40],
                   cmap=str(p.get("cmap") or "viridis")[:40],
                   view_elev=max(-90.0, min(90.0, elev)),
-                  view_azim=max(-360.0, min(360.0, azim)))
+                  view_azim=max(-360.0, min(360.0, azim)),
+                  # 三联图与矢量导出：非法值在归一化时就丢掉，不跟用户计较拼写（主图必须出）
+                  views=plot_3d._norm_views(p.get("views")),
+                  exports=plot_3d._norm_exports(p.get("exports")))
 
     def lists_from_rows(rows: list[dict], note_prefix: str) -> tuple[list, str]:
         picked = plot_3d.xyz_from_rows(rows, str(p.get("x_col") or ""),
@@ -1279,10 +1282,23 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
         return
     url = str(info["image_url"])
     emit(jid, {"type": "artifact", "kind": "png", "name": url.rsplit("/", 1)[-1], "url": url})
+    # 矢量件（SVG/PDF）与 PNG 同一次渲染产出：kind 直接用格式名，前端按它渲染下载按钮
+    exports = dict(info.get("exports") or {})
+    for fmt in plot_3d._EXPORT_FMT:
+        eurl = exports.get(fmt)
+        if eurl:
+            emit(jid, {"type": "artifact", "kind": fmt, "name": eurl.rsplit("/", 1)[-1],
+                       "url": eurl})
     filled = int(info.get("extrapolated_cells") or 0)
+    panels = int(info.get("panels") or 1)
+    # note 里是「cubic 补了多少格 / 哪些格是外推 / 矢量件有没有失败」这类必须让人看见的实话。
+    # 写进步骤摘要而不是只塞 done 事件：/status 会回steps，刷新后这段话才不会丢。
+    detail = str(info.get("note") or "").strip()
     tr.finish("render3d", f"{info['method_used']} · {info['grid_shape'][0]}² 网格 · "
-                          f"{info['points_used']} 点"
-                          + (f" · 边界外 {filled} 格为外推填充，不可作科学解读" if filled else ""))
+                          f"{info['points_used']} 点 · {panels} 视图"
+                          + (f" · 边界外 {filled} 格为外推填充，不可作科学解读" if filled else "")
+                          + (f" · 矢量已导出 {'/'.join(sorted(exports))}" if exports else "")
+                          + (f" · {detail[:240]}" if detail else ""))
     tr.start("save")
     tr.finish("save", "已写入历史记录")
     tr.close(terminal=True)
@@ -1290,6 +1306,9 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
                "status": "ok", "url": url,
                "method_used": info["method_used"], "grid_shape": list(info["grid_shape"]),
                "points_used": info["points_used"], "extrapolated_cells": filled,
+               "views": info.get("views", "single"), "panels": panels,
+               "method_bands": dict(info.get("method_bands") or {}),
+               "exports": exports, "export_errors": list(info.get("export_errors") or []),
                "note": info.get("note", ""),
                "elapsed_seconds": info["elapsed_seconds"]})
 

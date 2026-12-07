@@ -78,6 +78,10 @@ export interface Health {
       backend: string; available: boolean; error: string;
       timeout_seconds: number; dpi: number; default_grid: number; max_grid: number;
       max_points: number; concurrency: number; cjk_font?: string;
+      /** VTK 只认 add_text(font_file=…)：这个路径能证明镜像里的中文字体真的被扫到了 */
+      cjk_font_file?: string;
+      /** 服务端支持的视图形态与矢量导出格式（当前 single/triptych、svg/pdf） */
+      views?: string[]; exports?: string[];
       /** pyvista 侧只报探测过的事实：没启用该引擎时 pyvista_window_ok 为 null（未探测） */
       pyvista_available?: boolean; pyvista_version?: string; pyvista_error?: string;
       pyvista_window_ok?: boolean | null; pyvista_window_type?: string;
@@ -598,6 +602,10 @@ export interface Surface3DReq {
   cmap?: string;
   view_elev?: number;
   view_azim?: number;
+  /** triptych = 平滑曲面 / 等高线投影 / 线框 三联图（默认单视图） */
+  views?: 'single' | 'triptych';
+  /** PNG 主图必出；这里追加 SVG / PDF 矢量下载件 */
+  exports?: Array<'svg' | 'pdf'>;
 }
 
 export interface Surface3DRes {
@@ -607,6 +615,14 @@ export interface Surface3DRes {
   grid_shape?: number[] | null;
   points_used?: number | null;
   extrapolated_cells?: number | null;
+  views?: string | null;
+  panels?: number | null;
+  /** 各插值方法实际补出的网格格数，如 {cubic: 8100, linear: 3200, nearest: 700} */
+  method_bands?: Record<string, number> | null;
+  /** 已产出的矢量下载件：{svg: '/api/surface3d/exports/x.svg', pdf: ...} */
+  exports?: Record<string, string> | null;
+  /** 矢量件单张失败的原因；只作说明，不影响 PNG 是否成功 */
+  export_errors?: string[] | null;
   note?: string | null;
   elapsed_seconds?: number | null;
   id?: string | null;

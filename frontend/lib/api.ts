@@ -61,6 +61,15 @@ export interface Health {
       cpu_capped?: boolean;
       /** sd-cpp 单队列的实时计数，用于说明「排队」而不是「失败」 */
       queued_now?: number; done?: number; timeout?: number; error?: number;
+      /** 真正会发出去的采样参数（研究报告口径：页面要显示实际值，不是配置表原值） */
+      cfg_scale?: number; sampler?: string; negative_preset?: string;
+      /** 分项超时：read 是 CPU 最坏耗时预算，connect 短到能快速失败 */
+      connect_timeout?: number; read_timeout?: number; pool_timeout?: number;
+      /** 最近 40 次成功出图的耗时分布，用来判断客户端超时是否配错 */
+      latency_p50_ms?: number; latency_p95_ms?: number; latency_samples?: number;
+      queue_p95_ms?: number;
+      /** 只对 connect 阶段重试，read 超时绝不重试，所以这个数应该很小 */
+      connect_retry?: number; polish?: number;
     };
     /** 模块十二：3D 曲面渲染引擎状态（available=false 时接口只回中文错误，不 500） */
     surface3d?: {

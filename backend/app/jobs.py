@@ -463,8 +463,13 @@ _INTENT_EXTRACT = (
     "你是「科研绘图」模块的动作判定器，只做选择，不写正文，不写代码。\n"
     "规则：\n"
     "1) 用户想要一张示意图/机制图/封面配图，且没有可读取的数值表 -> "
-    'action=generate_image，并在 prompt 给 40-160 词英文图像描述词（scientific figure 风格、'
-    "构图、配色、白底），描述词里不得出现代码、文件名或用户未提供的实验数值。\n"
+    "action=generate_image，并在 prompt 给 12-30 个英文关键词（逗号分隔，按"
+    "「主体与动作 + 关键外观/材质 + 构图/镜头/环境 + 光线/色彩/风格」四段排列）。"
+    "CLIP 文本编码器只吃约 75 个 token，长句会被静默截断，所以不要写整句、"
+    "不要堆 best quality/masterpiece/amazing 这类空泛词，也不要把否定写成 no xxx 塞进正面——"
+    "需要排除的东西一律写进 negative_prompt（如 blurry, watermark, text）。"
+    "若某个元素必须突出，最多给 1-2 个 (词:1.2) 权重，别超过 1.3。"
+    "描述词里不得出现代码、文件名或用户未提供的实验数值。\n"
     "2) 用户上传了 CSV 数据表并要求画折线图/柱状图/散点图/饼图 -> action=plot_data。\n"
     "3) 用户上传了 CSV 且要求「3D/三维/曲面/响应面/mesh/平滑曲面/热力面」-> "
     "action=plot_surface_3d（后端用 scipy 插值 + matplotlib 渲染，绝不走文生图）。\n"
@@ -703,7 +708,11 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
                 f"{'（超大文件只取前 8MB）' if cut else ''}。")
         return f"\n\n![{caption}]({url})\n\n[📥 保存到本地]({url})", note
     raw_prompt = str(intent.get("prompt") or "").strip() or (message or "").strip()
-    req = image_gen.ImageRequest(prompt=(raw_prompt or "scientific figure illustration")[:800])
+    # 意图里的 negative_prompt 必须带下去：模型按红线把「要排除的东西」写在这格，
+    # 丢掉就等于让负面词回到正面，正负条件又打起来
+    req = image_gen.ImageRequest(
+        prompt=(raw_prompt or "scientific figure illustration")[:image_gen.MAX_PROMPT],
+        negative_prompt=str(intent.get("negative_prompt") or "")[:image_gen.MAX_NEGATIVE])
     try:
         resp = await _with_beat(tr, image_gen.generate(uid, req, task_id=jid))
     except Exception as exc:
@@ -1025,9 +1034,11 @@ async def run_image(jid: str, p: dict, service) -> None:
         tr.close()
         return
     tr.start("image", "AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待…")
-    # 尺寸与步长由 image_gen 统一收口成 CPU 红线（256×256 / 10 步），这里不传也不允许覆写
-    req = image_gen.ImageRequest(prompt=prompt[:800],
-                                 negative_prompt=str(p.get("negative_prompt") or "")[:400])
+    # 尺寸与步长由 image_gen 统一收口成 CPU 红线（256×256 / 10 步），这里不传也不允许覆写；
+    # 负面词上限跟 image_gen 用同一个常量，别在前端与后端各留一张表
+    req = image_gen.ImageRequest(
+        prompt=prompt[:image_gen.MAX_PROMPT],
+        negative_prompt=str(p.get("negative_prompt") or "")[:image_gen.MAX_NEGATIVE])
     resp = await _with_beat(tr, image_gen.generate(uid, req, task_id=jid))
     if db.cancel_requested(jid):
         tr.close()

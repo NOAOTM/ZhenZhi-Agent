@@ -92,6 +92,12 @@ class Settings(BaseSettings):
     image_steps: int = 10
     image_width: int = 256
     image_height: int = 256
+    # 分辨率与步数是 CPU 红线，CFG/采样器/负面档位才是可以放心调的杠杆：
+    # image_cfg 会被夹进 5~12（量化模型 >12 直接把误差画成噪点），
+    # image_sampler 只认白名单，image_negative_preset ∈ minimal/standard/strict。
+    image_cfg: float = 7.0
+    image_sampler: str = "Euler a"
+    image_negative_preset: str = "standard"
 
     # ===== 模块十二：3D 平滑曲面（scipy 插值 + matplotlib，纯 CPU 确定性渲染）=====
     # 单次渲染的软超时（秒）：正常 120x120 网格实测不到 1 秒，90s 是极端数据的兜底

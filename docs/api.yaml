@@ -43,6 +43,34 @@ paths:
                           job_idle_seconds: { type: integer, description: 连续无进度事件多久判僵尸 }
                           node_timeouts: { type: object, description: search/retrieve/reason/diagram/export 各自的秒数上限 }
                           job_budget: { type: object, description: 每个 kind 的整任务熔断预算（秒） }
+                      image:
+                        type: object
+                        description: |
+                          sd-cpp 真正会发出去的参数与最近耗时分布（不是 .env 原值），
+                          调 IMAGE_TIMEOUT 必须对着 latency_p95_ms 看；只报状态，不含密钥与完整地址。
+                        properties:
+                          backend: { type: string, description: 恒为 sd-cpp（不接任何云端生图 API） }
+                          configured: { type: boolean }
+                          timeout_seconds: { type: integer, description: IMAGE_TIMEOUT 夹紧后的值（≥300） }
+                          size: { type: string, description: 恒为 CPU 红线 256x256 }
+                          steps: { type: integer }
+                          cfg_scale: { type: number, description: 已夹进 5~12（量化模型 >12 出伪影） }
+                          sampler: { type: string, description: 白名单校验后的真实枚举名 }
+                          negative_preset: { type: string, enum: [minimal, standard, strict] }
+                          cpu_capped: { type: boolean, description: true=尺寸/步数被强制收口 }
+                          read_timeout: { type: number, description: httpx read 分项超时（=IMAGE_TIMEOUT，≥300） }
+                          connect_timeout: { type: number, description: connect 分项超时，短到能快速失败 }
+                          pool_timeout: { type: number }
+                          latency_p50_ms: { type: integer, description: 最近 40 次成功出图的生成耗时中位数 }
+                          latency_p95_ms: { type: integer }
+                          latency_samples: { type: integer, description: 样本数，个位数时仅供参考 }
+                          queue_p95_ms: { type: integer, description: 等 CPU 锁的排队耗时 p95 }
+                          queued_now: { type: integer }
+                          done: { type: integer }
+                          timeout: { type: integer, description: read/write 超时与半路断连次数 }
+                          error: { type: integer }
+                          connect_retry: { type: integer, description: 仅 connect 阶段的重试次数，正常应远小于 done }
+                          polish: { type: integer, description: 提示词被后端整理过的次数 }
         "503": { description: status=degraded, llm.ok=false, 响应体同上 }
   /api/chat:
     post:
@@ -188,7 +216,9 @@ paths:
                     module: { type: string, enum: [agent, figure, polish, translate] }
                     # kind=image 必填：纯文生图任务，出图实现复用 image_gen.generate()
                     prompt: { type: string, minLength: 2, maxLength: 800 }
-                    negative_prompt: { type: string, maxLength: 400, default: "" }
+                    # 留空 = 后端挂 IMAGE_NEGATIVE_PRESET 档预设；填写时先按整词清洗，
+                    # 再与正面冲突的词删除，少于 3 个词时用 minimal 档补齐基础项
+                    negative_prompt: { type: string, maxLength: 600, default: "" }
                     # kind=surface3d（模块十二链路 B）：数据三选一 + 可选渲染参数
                     #   text: 粘贴的 CSV/TSV 表格文本（首行表头或纯数值行）
                     #   file_id: 已上传的 CSV 文件 id（配合 x_col/y_col/z_col 选列）
@@ -302,14 +332,21 @@ paths:
         前端已改用 POST /api/jobs {kind:"image"} 异步任务：提交即返回 task_id，进度与产物走
         /api/jobs/{id}/events 的 step/artifact 事件与折叠面板，不再占用一条 3 分钟的 HTTP 长连接。
         本接口仍可用于脚本调用，出图实现与异步任务共用 image_gen.generate()（同一把并发锁、同一份落盘逻辑）。
-        后端 HTTP 超时固定 300s（IMAGE_TIMEOUT 低于 300 会被 image_gen 抬回 300，不可缩短）；
-        前端熔断按任务返回的 budget_seconds（image 档 = 300+90+60=450s）停表，绝不早于后端判死。
-        请求体的 steps/width/height 只是形参：真正发给 sd-cpp 的载荷一律被强制为 256×256 / 10 步，
+        前端熔断按任务返回的 budget_seconds（image 档 = read 超时 + 90 + 60）停表，绝不早于后端判死。
+        后端 HTTP 超时按阶段分设（研究报告第七章口径）：read=IMAGE_TIMEOUT（≥300s，覆盖 CPU 最坏耗时）、
+        connect=5s（快速失败）、write=60s、pool=20s，连接池上限 2 条（只有一条 CPU 队列，开大只会堆积）。
+        请求体的 steps/width/height 只是形参：真正发给 sd-cpp 的载荷一律被强制为 ≤256×256 / ≤10 步，
         偏离值会留下一条 WARNING 日志，发送前再有一次 _enforce_cpu 兜底断言。
+        cfg_scale 夹进 5~12、sampler_name 只认白名单（Euler a / Euler / DPM++ 2M Karras / UniPC），
+        提示词与负面词在 image_gen.polish_prompt() 里做确定性整理（去重、删空泛词、
+        把 no xxx 搬进负面、越界权重回正 1.3、补 standard 档负面词），整理痕迹进日志与 polish 计数。
+        每次提交带 Idempotency-Key: keyan-img-{task_id}，只重试 connect 阶段一次；
+        read 超时绝不重试（sd-cpp 很可能仍在算，重试只会把唯一 CPU 队列堵死）。
         出图并发为 1（asyncio.Semaphore），CPU 推理排队，避免把 4C 机器打满。
-        超时/断连（ReadTimeout/ConnectTimeout/RemoteProtocolError/ReadError/CancelledError）
+        read/write 超时与半路断连（ReadTimeout/RemoteProtocolError/ReadError）
         一律回 {ok:false,state:"排队中",message:"CPU 算力正在排队，请稍后在历史记录中查看"}，
-        任务落 timeout 而不是 error；未配置/连不上/非 PNG/403 回 state:"失败" + 中文原因，均不抛 500。
+        任务落 timeout 而不是 error；连不上（connect 已重试）、连接池满、非 PNG、403
+        回 state:"失败" + 中文原因——这几种情况图一定不存在，不能谎报「稍后到历史里看」，均不抛 500。
       requestBody:
         content:
           application/json:
@@ -318,7 +355,9 @@ paths:
               required: [prompt]
               properties:
                 prompt: { type: string, minLength: 2, maxLength: 800 }
-                negative_prompt: { type: string, maxLength: 400, default: "" }
+                negative_prompt: { type: string, maxLength: 600, default: "" }
+                cfg_scale: { type: number, nullable: true, minimum: 1.0, maximum: 30.0, description: "仅作形参，实际夹进 5~12" }
+                sampler_name: { type: string, nullable: true, enum: [Euler a, Euler, "DPM++ 2M Karras", UniPC], description: "非白名单值回退 IMAGE_SAMPLER 并记 WARNING" }
                 steps: { type: integer, nullable: true, minimum: 4, maximum: 60, description: "仅作形参，发送前被强制为 10" }
                 width: { type: integer, nullable: true, minimum: 256, maximum: 1024, description: "仅作形参，发送前被强制为 256" }
                 height: { type: integer, nullable: true, minimum: 256, maximum: 1024, description: "仅作形参，发送前被强制为 256" }

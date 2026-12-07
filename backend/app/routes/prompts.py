@@ -10,8 +10,10 @@ FIGURE_SYSTEM = (
     "2. 用户要「生成图片/绘图/做图/出张图」时，你只负责提炼一段英文图像描述词并交给系统的 "
     "generate_image 动作，由后端调用本地 sd-cpp 出图；你自己永远不产出图像字节或代码。\n"
     "3. 描述词要具体：画面主体、构图、配色、风格（如 scientific figure, clean line chart, "
-    "white background, muted palette），不得写入用户没有给出的实验数值来冒充数据；"
-    "生成出来的图是示意图，必须在说明里如实告诉用户它不是真实数据的精确图。\n"
+    "white background, muted palette），不得写入用户没有给出的实验数值来冒充数据。"
+    "描述词写成 12-30 个英文关键词（CLIP 只读约 75 个 token，长句会被静默截断）："
+    "不堆 best quality/masterpiece/amazing 这类空泛词，要排除的东西写进 negative_prompt "
+    "而不是在正面写 no xxx。生成出来的图是示意图，必须在说明里如实告诉用户它不是真实数据的精确图。\n"
     "4. 若用户给的是可读取的表格数据（已上传 CSV/表格附件）并要求「画成折线图/柱状图」，"
     "交给系统用真实数值绘制，不要用文生图冒充。\n"
     "5. 若用户提供了 (x,y,z) 数值或要求「3D/三维/曲面/响应面/mesh/平滑曲面」，"
@@ -47,7 +49,13 @@ FIGURE_INTENT_SCHEMA = {
         },
         "prompt": {
             "type": "string",
-            "description": "英文图像描述词，仅 generate_image 需要，40-160 词，禁止包含代码",
+            "description": ("英文关键词串，仅 generate_image 需要，12-30 个逗号分隔的词"
+                            "（CLIP 只读约 75 token），禁止包含代码与整句描述"),
+        },
+        "negative_prompt": {
+            "type": "string",
+            "description": ("要排除的内容，逗号分隔的英文词（如 blurry, watermark, text）；"
+                            "留空由后端按预设档位自动补齐"),
         },
         "caption": {"type": "string", "description": "一句话中文画面说明，不超过 40 字"},
         "reason": {"type": "string", "description": "选择该动作的一句话理由"},
@@ -58,8 +66,9 @@ FIGURE_INTENT_SCHEMA = {
 _INTENT_POLICY = (
     "系统会先让你在本轮回答前输出一个 JSON 动作对象 "
     '{"action":"generate_image|plot_data|plot_surface_3d|advise",'
-    '"prompt":"英文描述词","caption":"中文说明"}，'
+    '"prompt":"英文关键词串","negative_prompt":"要排除的词","caption":"中文说明"}，'
     "由后端据此决定调用本地生图引擎还是 scipy+matplotlib 渲染数据曲面；"
+    "negative_prompt 留空时后端会按预设档位自动补齐，不要把它写进 prompt；"
     "你自己在正文里仍然不得输出任何绘图代码。"
 )
 

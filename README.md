@@ -99,6 +99,26 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   完成后可直接保存到本地，历史记录支持删除；超时/断连统一提示
   **「CPU 算力正在排队，请稍后在历史记录中查看」**并落 `timeout` 终态，而不是永远「进行中」。
   未配 `IMAGE_BACKEND_URL` 时页面直接说明原因，不报错。
+- **CPU 生图的质量与耗时杠杆**（不改分辨率/步数这两条红线）：
+  - **提示词整理**（`image_gen.polish_prompt()`，纯函数、可单测）：按中英文逗号/分号/顿号/换行切词，
+    大小写无关去重、删 `best quality/masterpiece/amazing/8k` 这类空泛词、把 `no blur`「不含文字」
+    这类否定语义从正面搬进负面、越界权重（`(x:1.8)`）夹回 **1.3**、补 `sharp focus, high resolution` 质量尾，
+    关键词数收在 **12~25** 个（SD1.5 的 CLIP 只读约 75 token，长句会被静默截断）。
+    整理痕迹进日志（`[IMG xxxx] 提示词整理：…`）并计入 `polish` 次数，不替用户编造画面内容。
+  - **负面提示词**：页面可直接填（≤600 字）；留空时挂 `IMAGE_NEGATIVE_PRESET` 档预设
+    （`minimal` / `standard` / `strict` 三档词表），只写一两个词时用 `minimal` 档补齐基础项，
+    与正面冲突的词一律从负面删除（正面才是用户真正想要的）。
+  - **CFG 与采样器**：`IMAGE_CFG` 默认 7.0 并夹进 **5~12**（Q4_0 量化模型 >12 会把误差画成噪点）；
+    `IMAGE_SAMPLER` 与请求里的 `sampler_name` 只认白名单
+    `Euler a / Euler / DPM++ 2M Karras / UniPC`（用 sd.cpp 的真实枚举名，不是 WebUI 显示名），非法值回退并记 WARNING。
+  - **httpx 分项超时**：`read=IMAGE_TIMEOUT(≥300s)`、`connect=5s`、`write=60s`、`pool=20s`，
+    连接池 `max_connections=2 / keepalive=1 / expiry=30s`。**只有 connect 阶段会重试一次**并带
+    `Idempotency-Key: keyan-img-{task_id}`；read 超时绝不重试（sd-cpp 可能仍在算，重试只会堵死唯一 CPU 队列）。
+    因此状态语义是分的：连接失败/连接池满 → `失败`（图一定不存在，不说「稍后到历史里看」），
+    read 超时/半路断连 → `排队中`（`timeout` 终态）。
+  - **可观测性**：`/health` 的 `config.image` 报真实下发参数与最近 40 次的
+    `latency_p50_ms / latency_p95_ms / queue_p95_ms / connect_retry / polish`——
+    要调 `IMAGE_TIMEOUT` 就对着 `latency_p95_ms` 调，而不是凭感觉改数字。
 - **科研绘图出真图**（模块十一接入对话）：「科研绘图 Agent」不再只贴 matplotlib 代码。系统提示词禁止输出
   任何绘图代码，改由后端解析模型的意图 JSON（`generate_image|diagram|plot_data|plot_surface_3d|advise`）后决定动作：
   要示意图 → 调本地 sd-cpp，图直接以 `<img>` 渲染在回答里并可下载；上传表格文件（CSV/XLSX/TSV/JSON）且要求画折线/柱状图 →

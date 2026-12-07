@@ -5,7 +5,7 @@ __pycache__/
 node_modules/
 .next/
 data/
-tools/
+tools/*
 *.log
 .DS_Store
 # 环境与配置
@@ -31,3 +31,11 @@ node_modules/
 cli-out/
 .pytest_cache/
 tests/fixtures/excel/
+
+# PyVista 无头渲染工具包（tools/pyvista-headless）：交付物要入库，虚拟环境和缓存不入库。
+# 上面写成 tools/* 而不是 tools/ —— 父目录被整体排除时，Git 不会再往下找任何 ! 反排除规则。
+!tools/pyvista-headless/
+!tools/pyvista-headless/data/
+!tools/pyvista-headless/output/logs/render.log
+!tools/pyvista-headless/output/verify.log
+tools/pyvista-headless/.venv/

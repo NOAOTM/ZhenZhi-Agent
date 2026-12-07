@@ -1,0 +1,24 @@
+# 无头渲染主力组合：本文件里的每一个版本都在 Python 3.11.17 上实测通过（见 output/report.md §3、§9）。
+# 刻意不写 pyvista[all]：extras 会带进 scipy / meshio / jupyter / imageio 这一堆
+# 与「读网格 → 离屏渲染 → 存 PNG」无关的大包，既拖慢容器构建，也多一批攻击面。
+# 确实要导出 .vtu 之外格式或做多进程科学计算时，按需加装文件末尾注释里的可选件。
+pyvista>=0.45,<0.50
+vtk>=9.3,<9.5
+numpy>=1.24,<3
+Pillow>=9.0
+scooby>=0.9
+
+# 实测锁定的版本（pip install -r 走上面的区间；需要完全复现时用这组）：
+# pyvista==0.49.3
+# vtk==9.4.2
+# numpy==2.4.6
+# pillow==13.0.0
+# scooby==0.12.1
+# contourpy==1.3.3        # pyvista 间接依赖（matplotlib 带进来的）
+# matplotlib==3.11.2      # pyvista 间接依赖，非本管线直接调用
+# pooch==1.9.0            # pyvista 拉示例数据用，离线环境可无视
+
+# 可选件（默认不装，装了才启用对应能力）：
+# meshio>=5.3             # 读取 .obj/.stl 之外的更多网格格式
+# scipy>=1.10             # 网格平滑、点云插值
+# pyvista[all]            # 一次性装齐，体积大，仅交互开发机使用

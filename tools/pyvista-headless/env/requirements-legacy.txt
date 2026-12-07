@@ -1,0 +1,22 @@
+# ⚠️ 高风险，仅遗留系统 —— 不要在新环境使用本文件。
+#
+# 适用前提（三条同时成立才考虑）：
+#   1. 目标机器只能装 VTK 8.2（老 glibc / 老 CUDA 驱动 / 只有 cp37-cp38 wheel）；
+#   2. 已经确认新版组合渲染失败，且 compat.decide_downgrade() 给出 action=legacy_combo；
+#   3. 有人愿意承担「出问题只能自己查」的后果——这套组合早已停止维护。
+#
+# 已知代价：
+#   - pyvista 0.23 缺 render_window / screenshot(return_img=) 等新接口，
+#     src/compat.py 的兜底路径会明显更容易失败；
+#   - VTK 8.2 的离屏后端在部分 Mesa 版本上直接给出全黑图且不报错；
+#   - numpy 1.24 之后禁止隐式浮点截断，0.23 的若干调用点会抛异常；
+#   - 无法与 vtk 9.x 共存于同一个环境，混装会出现「pip 说 9.4、实际加载 8.2」，
+#     compat.get_versions()['vtk_mismatch'] 就是专门用来抓这件事的。
+#
+# 降级不是静默发生的：本文件对应的每一次版本变更都必须落进
+# output/report.md §6 的 CompatibilityLog 表格，且 --allow-downgrade 显式开启。
+pyvista==0.23.0
+vtk==8.2.0
+numpy==1.21.6
+Pillow==8.4.0
+scooby==0.5.2

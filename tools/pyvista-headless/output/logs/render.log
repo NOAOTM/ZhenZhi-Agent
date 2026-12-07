@@ -1,0 +1,13 @@
+2026-12-07 15:25:57 INFO    pvkit.render | === 开始：pyvista-headless 渲染与报告 ===
+2026-12-07 15:25:57 INFO    pvkit.render | 参数：data=data/input.vtk out=output window=(1600, 1200) format=png
+2026-12-07 15:25:58 INFO    pvkit.render | 版本：python=3.11.17 pyvista=0.49.3 vtk(pkg)=9.4.2 vtk(runtime)=9.4.2
+2026-12-07 15:25:58 INFO    pvkit.render | 可用标量：point=['HEIGHT', 'Normals'] cell=[]，自动选中 HEIGHT
+2026-12-07 15:25:58 INFO    pvkit.render | 网格：PolyData 点=730 单元=1456
+2026-12-07 15:25:58 INFO    pvkit.render | 无头渲染参数：OFF_SCREEN=True off_screen=True window_size=(1600,1200)
+2026-12-07 15:25:58 INFO    pvkit.render | 主视图（等轴测） -> main_view.png (114353 bytes, 1600×1200)
+2026-12-07 15:25:58 INFO    pvkit.render | 前视图（-Y） -> front.png (78786 bytes, 1600×1200)
+2026-12-07 15:25:59 INFO    pvkit.render | 顶视图（+Z） -> top.png (129652 bytes, 1600×1200)
+2026-12-07 15:25:59 INFO    pvkit.render | 右视图（+X） -> right.png (79174 bytes, 1600×1200)
+2026-12-07 15:25:59 INFO    pvkit.render | 环境快照已写入 output/env.json
+2026-12-07 15:25:59 INFO    pvkit.render | 报告初稿已写入 output/report.md（16318 字节）
+2026-12-07 15:25:59 INFO    pvkit.render | 落盘自查：9 项，未通过 0 项

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileMeta, artifactUrl, fileDownloadUrl, jobStatusLabel, listFiles, uploadFile } from '@/lib/api';
+import { FileMeta, artifactUrl, isTableFile, jobStatusLabel, listFiles, tableInfo, uploadFile } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import { Icon } from '../Icons';
 
@@ -12,23 +12,8 @@ const CHART_TYPES = [
   { id: 'pie', label: '饼图' },
 ];
 
-function parseHeader(line: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let q = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (q) {
-      if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; } else q = false;
-      } else cur += ch;
-    } else if (ch === '"') q = true;
-    else if (ch === ',') { out.push(cur.trim()); cur = ''; }
-    else cur += ch;
-  }
-  out.push(cur.trim());
-  return out.filter(Boolean);
-}
+/** 与后端 storage.TABLE_EXT 对齐的口径说明，避免用户以为传什么都能画 */
+const TABLE_HINT = '支持 CSV / TSV / XLSX / XLSM / JSON 等表格文件；老格式 .xls 请先另存为 .xlsx 或 .csv。';
 
 export default function DataChart() {
   const { jobs, start, cancel, restoreLatest } = useJobs();
@@ -45,22 +30,24 @@ export default function DataChart() {
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const loadFiles = useCallback(() => {
-    listFiles().then(fs => setFiles(fs.filter(f => f.ext === 'csv'))).catch(() => {});
+    // 不再只看 .csv：XLSX/TSV/JSON 由后端统一解析成行列，前端只按「能不能解析成表」筛候选
+    listFiles().then(fs => setFiles(fs.filter(f => isTableFile(f.ext)))).catch(() => {});
   }, []);
   useEffect(loadFiles, [loadFiles]);
 
   const loadCols = useCallback(async (fid: string) => {
     try {
-      const r = await fetch(fileDownloadUrl(fid), { cache: 'no-store' });
-      if (!r.ok) throw new Error(`读取文件失败 (${r.status})`);
-      const text = await r.text();
-      const header = parseHeader(text.split(/\r?\n/)[0] || '');
-      if (!header.length) throw new Error('CSV 首行为空，无法识别列');
-      setCols(header);
-      setXCol(header[0]);
-      setYCol(header[1] || header[0]);
+      const t = await tableInfo(fid);
+      if (!t.columns.length) throw new Error('未能识别到列名，请确认首行是表头。');
+      setCols(t.columns);
+      setXCol(t.columns[0]);
+      setYCol(t.columns[1] || t.columns[0]);
+      if (t.truncated) {
+        setUploadNotice(`数据行数较多，后端只解析了前 ${t.rows} 行用于选列与绘图。`);
+      }
     } catch (e: any) {
-      setError(e?.message || '无法解析 CSV 列');
+      // 后端 422 的 detail 已经是中文原因（如 .xls 需另存），原样展示，不换成通用报错
+      setError(e?.message || '无法解析表格列');
       setCols([]);
     }
   }, []);
@@ -107,8 +94,8 @@ export default function DataChart() {
 
   const submit = useCallback(async () => {
     setError(null);
-    if (!fileId) { setError('请先上传或选择一个 CSV 文件。'); return; }
-    if (!cols.length) { setError('尚未识别到 CSV 列，请重新选择文件。'); return; }
+    if (!fileId) { setError('请先上传或选择一个数据文件。'); return; }
+    if (!cols.length) { setError('尚未识别到数据列，请重新选择文件或检查首行表头。'); return; }
     try {
       const id = await start('chart', {
         file_id: fileId, x_col: xCol, y_col: yCol, chart_type: chartType, title,
@@ -127,14 +114,14 @@ export default function DataChart() {
         <span className="skill-head-icon"><Icon name="chart" size={20} /></span>
         <div>
           <h1 className="skill-head-title">数据图表</h1>
-          <p className="skill-head-desc">上传 CSV，选择横纵列与图表类型，由后端 matplotlib 渲染出版级 PNG（含中文字体）。</p>
+          <p className="skill-head-desc">上传表格文件（CSV / XLSX / TSV / JSON），选择横纵列与图表类型，由后端 matplotlib 用真实数值渲染出版级 PNG（含中文字体）。</p>
         </div>
       </div>
 
       <div className="skill-card">
-        <div className="skill-field-label">CSV 数据文件</div>
+        <div className="skill-field-label">数据文件</div>
         <div className="skill-files">
-          {files.length === 0 && <div className="skill-empty">暂无 CSV 文件，请上传。</div>}
+          {files.length === 0 && <div className="skill-empty">暂无可解析为表格的文件，请上传。</div>}
           {files.map(f => (
             <button
               key={f.id}
@@ -150,15 +137,16 @@ export default function DataChart() {
           ))}
         </div>
         <label className="btn-secondary skill-upload">
-          <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传 CSV'}
+          <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传数据文件'}
+          {/* 不设 accept：文件选择器不给类型门槛，能不能画由后端解析结果说话 */}
           <input
             type="file"
-            accept=".csv,text/csv"
             style={{ display: 'none' }}
             disabled={uploading}
             onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }}
           />
         </label>
+        <div className="chat-notice">支持选择任意文件，服务端处理能力以实际上传结果为准。{TABLE_HINT}</div>
         {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
 
         {cols.length > 0 && (

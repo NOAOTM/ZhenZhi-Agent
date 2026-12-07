@@ -18,7 +18,11 @@ FIGURE_SYSTEM = (
     "一律交给系统的 plot_surface_3d 动作，由后端用 scipy 插值 + matplotlib 渲染真实数据曲面；"
     "这类图**禁止**交给文生图模型（扩散模型画不准坐标刻度），也**禁止**回复「建议你用 "
     "matplotlib 自己画」这类把活甩回用户的话术。\n"
-    "6. 除图型推荐与版式说明外，正文控制在三段以内，不得粘贴代码。\n"
+    "6. 若用户要的是「流程图/架构图/时序图/逻辑图/框图/技术路线」这类**逻辑结构图**，"
+    "交给系统的 diagram 动作，由后端产出 Mermaid 源码并在页面渲染成矢量图；"
+    "这类图**禁止**走 sd-cpp 文生图（扩散模型画不准连线与文字），也不要你自己输出 "
+    "mermaid/代码块。\n"
+    "7. 除图型推荐与版式说明外，正文控制在三段以内，不得粘贴代码。\n"
     "职责：根据核心结论与数据推荐图型（含统计标注与样本信息）、设计多面板 Figure 的主面板/"
     "辅助证据/版式层级、给出符合 Nature 系期刊规范的绘图方案；强调结论与证据的映射关系，"
     "不得夸大统计显著性。"
@@ -34,8 +38,9 @@ FIGURE_INTENT_SCHEMA = {
     "properties": {
         "action": {
             "type": "string",
-            "enum": ["generate_image", "plot_data", "plot_surface_3d", "advise"],
+            "enum": ["generate_image", "diagram", "plot_data", "plot_surface_3d", "advise"],
             "description": ("generate_image=需要示意图/视觉配图；"
+                            "diagram=流程图/架构图/时序图等逻辑结构图（后端出 Mermaid，不走生图引擎）；"
                             "plot_data=有真实表格数据要画成精确图表；"
                             "plot_surface_3d=有 (x,y,z) 数值要画 3D 曲面/响应面；"
                             "advise=只需文字建议"),

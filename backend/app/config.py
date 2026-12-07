@@ -84,11 +84,14 @@ class Settings(BaseSettings):
 
     # ===== 模块十一：本地文生图（sd-cpp 容器）=====
     # 例：http://sd-cpp:1234（compose 网络内的 A1111 兼容服务）。留空 = 未启用，接口如实报错。
+    # 超时红线 300s：纯 CPU 一次 1~3 分钟，低于它后端会先断开、sd-cpp 会丢弃这次生成。
     image_backend_url: str = ""
-    image_timeout: int = 180
-    image_steps: int = 20
-    image_width: int = 768
-    image_height: int = 768
+    image_timeout: int = 300
+    # 下面三项只是上限提示：image_gen 会按 CPU 红线（256×256 / 10 步）再夹一次，
+    # 调大不会生效，只会被覆盖并留下一条 WARNING 日志。
+    image_steps: int = 10
+    image_width: int = 256
+    image_height: int = 256
 
     # ===== 模块十二：3D 平滑曲面（scipy 插值 + matplotlib，纯 CPU 确定性渲染）=====
     # 单次渲染的软超时（秒）：正常 120x120 网格实测不到 1 秒，90s 是极端数据的兜底

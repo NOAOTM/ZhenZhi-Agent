@@ -16,10 +16,14 @@ import { zoomBy, getScrollEl } from './tools';
 interface MenuItem { label: string; shortcut?: string; run: () => void }
 interface Menu { label: string; items: MenuItem[] }
 
-function pickFile(accept: string, cb: (f: File) => void): void {
+/**
+ * 文件选择器不设 accept 白名单：任何文件都能选，能不能用交给打开逻辑判定。
+ * 非图像回「无法打开图像文件」、非法工程回「工程文件格式无效」，
+ * 比在系统对话框里把文件直接藏起来更让用户明白发生了什么。
+ */
+function pickFile(cb: (f: File) => void): void {
   const input = document.createElement('input');
   input.type = 'file';
-  input.accept = accept;
   input.style.display = 'none';
   input.addEventListener('change', () => {
     const f = input.files && input.files[0];
@@ -37,9 +41,9 @@ function buildMenus(): Menu[] {
       label: '文件(F)',
       items: [
         { label: '新建…', shortcut: 'Ctrl+N', run: () => openDialog({ type: 'new' }) },
-        { label: '打开图像…', run: () => pickFile('image/*', (f) => void openImageFile(f)) },
+        { label: '打开图像…', run: () => pickFile((f) => void openImageFile(f)) },
         { label: '保存工程', shortcut: 'Ctrl+S', run: saveProject },
-        { label: '打开工程…', run: () => pickFile('.json,application/json', (f) => void openProject(f)) },
+        { label: '打开工程…', run: () => pickFile((f) => void openProject(f)) },
         { label: '导出 PNG', run: exportPNG },
         { label: '导出 JPEG…', run: () => openDialog({ type: 'jpeg' }) },
       ],

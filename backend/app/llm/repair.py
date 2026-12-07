@@ -35,8 +35,12 @@ def repair_json(text: str) -> str:
         return original
 
 
-def strip_think_noise(content: str) -> tuple[str, str]:
-    """分离混入 content 的思维链与特殊 token 残留，返回 (content, extra_reasoning)"""
+def strip_think_noise(content: str, *, keep_edges: bool = False) -> tuple[str, str]:
+    """分离混入 content 的思维链与特殊 token 残留，返回 (content, extra_reasoning)
+
+    keep_edges=True 只给流式分块用：逐块 trim 会把恰好落在块边界的换行吃掉，
+    代码块和 Mermaid 源码于是粘成一行，前端必然解析失败。
+    """
     if not content:
         return content, ""
     extra = ""
@@ -51,4 +55,6 @@ def strip_think_noise(content: str) -> tuple[str, str]:
         content = content[idx + len("</think>"):]
     content = re.sub(r"</?think>", "", content)
     content = _SPECIAL_TOKEN_RE.sub("", content)
+    if keep_edges:
+        return content, extra
     return content.strip(), extra

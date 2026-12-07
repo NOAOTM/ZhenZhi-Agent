@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { ChatMessage } from '@/lib/api';
-import BlogMarkdown from './skills/blogMarkdown';
+import BlogMarkdown, { hasMermaidFence } from './skills/blogMarkdown';
 import { Icon } from './Icons';
 
 /** 深度联网分析报告的正文里固定带这一节，据此把该条消息按 Markdown 渲染 */
@@ -44,7 +44,8 @@ export default function ChatView({ messages, streaming, reportLive }: {
         const isLast = i === messages.length - 1;
         const live = streaming && isLast && m.role === 'assistant';
         const asMd = m.role === 'assistant' && !!m.content
-          && (isReport(m.content) || hasLocalImage(m.content) || (isLast && !!reportLive));
+          && (isReport(m.content) || hasLocalImage(m.content) || hasMermaidFence(m.content)
+              || (isLast && !!reportLive));
         return (
           <div key={i} className={`msg ${m.role}`}>
             {m.role === 'assistant' && m.reasoning ? (
@@ -52,7 +53,7 @@ export default function ChatView({ messages, streaming, reportLive }: {
             ) : null}
             <div className={`msg-bubble ${live ? 'streaming-cursor' : ''} ${asMd ? 'is-md' : ''}`}>
               {asMd
-                ? <BlogMarkdown text={m.content} />
+                ? <BlogMarkdown text={m.content} streaming={live} />
                 : (m.content || (live ? '正在等待模型响应…' : ''))}
             </div>
             {m.role === 'assistant' && !live && (m.model || m.status) ? (

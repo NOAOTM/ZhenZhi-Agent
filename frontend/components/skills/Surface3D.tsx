@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  FileMeta, artifactUrl, fetchHealth, fileDownloadUrl, jobStatusLabel, listFiles, uploadFile,
+  FileMeta, artifactUrl, fetchHealth, isTableFile, jobStatusLabel, listFiles, tableInfo, uploadFile,
 } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import TaskProgressPanel from '../TaskProgressPanel';
@@ -64,6 +64,7 @@ export default function Surface3D() {
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [engineError, setEngineError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -74,28 +75,30 @@ export default function Surface3D() {
   }, []);
 
   const loadFiles = useCallback(() => {
-    listFiles().then(fs => setFiles(fs.filter(f => f.ext === 'csv'))).catch(() => {});
+    listFiles().then(fs => setFiles(fs.filter(f => isTableFile(f.ext)))).catch(() => {});
   }, []);
   useEffect(loadFiles, [loadFiles]);
 
   // 列名只影响下拉框与轴标签，识别失败也能渲染：留空由后端自动挑三列数值
-  const applyCols = useCallback((t: string) => {
-    const c = sniffCols(t);
+  const applyColNames = useCallback((c: string[]) => {
     setCols(c);
     setXCol(p => p || c[0] || '');
     setYCol(p => p || c[1] || '');
     setZCol(p => p || c[2] || '');
   }, []);
 
+  const applyCols = useCallback((t: string) => applyColNames(sniffCols(t)), [applyColNames]);
+
   const loadFileCols = useCallback(async (fid: string) => {
     try {
-      const r = await fetch(fileDownloadUrl(fid), { cache: 'no-store' });
-      if (!r.ok) throw new Error(`读取文件失败 (${r.status})`);
-      applyCols(await r.text());
+      // 列名走后端解析：XLSX 是 zip+xml，浏览器 readAsText 只会拿到乱码表头
+      const info = await tableInfo(fid);
+      applyColNames(info.columns);
     } catch (e: any) {
-      setError(e?.message || '无法读取该 CSV 的表头，可留空由后端自动选列');
+      // 后端 detail 已是中文原因，照抄展示；选列失败不阻断渲染（后端会自己挑数值列）
+      setError(e?.message || '无法读取该文件的表头，可留空由后端自动选列');
     }
-  }, [applyCols]);
+  }, [applyColNames]);
 
   useEffect(() => {
     if (jobId) return;
@@ -113,7 +116,7 @@ export default function Surface3D() {
   const submit = useCallback(async () => {
     setError(null);
     if (source === 'paste' && !text.trim()) { setError('请先粘贴 (x,y,z) 表格，或点「填入示例数据」。'); return; }
-    if (source === 'file' && !fileId) { setError('请先选择或上传一个 CSV 数据文件。'); return; }
+    if (source === 'file' && !fileId) { setError('请先选择或上传一个数据文件（CSV / XLSX / TSV / JSON）。'); return; }
     if (zCol && zCol === xCol) { setError('Z 轴不能和 X 轴选同一列。'); return; }
     const g = Math.min(MAX_GRID, Math.max(MIN_GRID, Math.round(Number(grid) || MIN_GRID)));
     const payload: Record<string, unknown> = {
@@ -143,10 +146,13 @@ export default function Surface3D() {
   const onUpload = async (file: File) => {
     setUploading(true);
     setError(null);
+    setNotice(null);
     try {
       const meta = await uploadFile(file);
       setFiles(prev => [meta, ...prev]);
       setFileId(meta.id);
+      // 后端对不能解析的类型会给「已上传，暂不支持预览」这类实话，原样贴出来
+      if (meta.notice) setNotice(meta.notice);
       void loadFileCols(meta.id);
     } catch (e: any) {
       setError(e?.message || '上传失败');
@@ -189,7 +195,7 @@ export default function Surface3D() {
             {source === 'paste' ? '✓ ' : ''}粘贴表格
           </button>
           <button className="ims-preset" type="button" disabled={running} onClick={() => pickSource('file')}>
-            {source === 'file' ? '✓ ' : ''}CSV 文件
+            {source === 'file' ? '✓ ' : ''}表格文件
           </button>
           <button className="ims-preset" type="button" disabled={running}
                   onClick={() => { setSource('paste'); setText(SAMPLE); setCols([]); setXCol(''); setYCol(''); setZCol(''); applyCols(SAMPLE); setError(null); }}>
@@ -213,7 +219,7 @@ export default function Surface3D() {
         ) : (
           <>
             <div className="skill-files">
-              {files.length === 0 && <div className="skill-empty">暂无 CSV 文件，请上传。</div>}
+              {files.length === 0 && <div className="skill-empty">暂无可解析为表格的文件，请上传。</div>}
               {files.map(f => (
                 <button key={f.id} type="button"
                         className={`skill-file-row ${fileId === f.id ? 'selected' : ''}`}
@@ -227,10 +233,13 @@ export default function Surface3D() {
               ))}
             </div>
             <label className="btn-secondary skill-upload">
-              <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传 CSV'}
-              <input type="file" accept=".csv,text/csv" style={{ display: 'none' }} disabled={uploading}
+              <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传数据文件'}
+              {/* 不设 accept：任何文件都能选，能否解析成 (x,y,z) 由后端如实反馈 */}
+              <input type="file" style={{ display: 'none' }} disabled={uploading}
                      onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }} />
             </label>
+            <div className="ims-notice">支持选择任意文件，服务端处理能力以实际上传结果为准。</div>
+            {notice && <div className="ims-notice">{notice}</div>}
           </>
         )}
 

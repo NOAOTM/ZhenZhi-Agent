@@ -132,6 +132,17 @@ class JobRequest(BaseModel):
     payload: dict = Field(default_factory=dict)
 
 
+class QueuedTimeout(ValueError):
+    """sd-cpp 还没回图、连接已经超时或被掐断。
+
+    这不是任务失败也不是用户的错：CPU 只有一条队列，重试只会把它堵得更久，
+    所以任务状态落 timeout（而不是 error），话术固定为「排队中，请稍后看历史」。
+    """
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message or image_gen.QUEUE_MESSAGE)
+
+
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -145,7 +156,7 @@ class StepTracker:
 
     GUESS = {"reason": 45.0, "format": 18.0, "audit": 8.0, "retrieve": 2.0,
              "index": 6.0, "attach": 3.0, "export": 1.0, "load": 2.0, "plot": 4.0,
-             "search": 8.0, "diagram": 16.0, "intent": 6.0, "image": 105.0,
+             "search": 8.0, "diagram": 16.0, "intent": 6.0, "image": 40.0,
              "render3d": 3.0, "save": 1.0}
 
     def __init__(self, jid: str, kind: str):
@@ -423,10 +434,25 @@ async def _attach_block(uid: str, file_ids: list[str], query: str,
 # 层 3 是 _figure_image()：拿到动作后由后端亲自调 image_gen / matplotlib，
 # 模型只负责描述词与说明文字，出不出图不靠「劝」。
 
-_TABLE_EXT = {"csv", "xlsx", "xls", "json"}
+_TABLE_EXT = storage.TABLE_EXT
+
+
+def _pick_table(files: list[dict]) -> dict | None:
+    """附件里挑一张能绘数的表：CSV/TSV/JSON/XLSX 都算，旧 .xls 由解析层如实拒绝。"""
+    return next((f for f in files if str(f.get("ext") or "").lower() in _TABLE_EXT), None)
+
+
+async def _table_rows(f: dict, *, node: str = "load") -> tuple[list[dict], bool]:
+    """表格文件 -> [{列名: 值}]，走 storage 的统一解析口径（浏览器拆不动 XLSX）。"""
+    rows, cut = await _await_thread(storage.table_rows, str(f["path"]), f["ext"],
+                                   node=node, default=60)
+    return rows, cut
 _IMAGE_WORDS = ("生成图", "生成一张", "生图", "画一张", "画个", "画出", "画张", "做张图",
                 "做图", "出图", "绘图", "配图", "示意图", "插图", "可视化", "来张图",
-                "generate image", "draw a figure", "make a figure", "plot a figure")
+                # 「画一只猫」这类口语诉求原先一个都不命中，直接被降级成 advise（等于不出图）
+                "画一只", "画一幅", "画幅", "帮我画", "给我画",
+                "generate image", "draw a figure", "make a figure", "plot a figure",
+                "draw a", "picture of")
 _PLOT_WORDS = ("折线图", "柱状图", "条形图", "散点图", "饼图", "曲线图", "画成图",
                "数据图", "统计图", "line chart", "bar chart", "scatter", "pie chart")
 # 模块十二链路 B 的触发词：只要出现这些词且有数值表，就绝不能再交给 sd-cpp 画示意图
@@ -442,9 +468,19 @@ _INTENT_EXTRACT = (
     "2) 用户上传了 CSV 数据表并要求画折线图/柱状图/散点图/饼图 -> action=plot_data。\n"
     "3) 用户上传了 CSV 且要求「3D/三维/曲面/响应面/mesh/平滑曲面/热力面」-> "
     "action=plot_surface_3d（后端用 scipy 插值 + matplotlib 渲染，绝不走文生图）。\n"
-    "4) 只是在咨询图型、版式、期刊规范 -> action=advise。\n"
+    "4) 用户要的是流程图/架构图/时序图/逻辑图/框图/技术路线这类**逻辑结构图** -> "
+    "action=diagram（后端输出 Mermaid，由前端渲染成矢量图；绝不发往 sd-cpp）。\n"
+    "5) 只是在咨询图型、版式、期刊规范 -> action=advise。\n"
     "caption 用一句不超过 40 字的中文说明画面内容。任何情况下都不得输出绘图代码。"
 )
+
+
+# 链路 B 的另一半：逻辑结构图属于「文字+连线」，Mermaid 能画准，扩散模型画不准。
+# 这些词必须在 generate_image 之前判，否则「画一张流程图」又被塞进 sd-cpp。
+_DIAGRAM_WORDS = ("流程图", "时序图", "架构图", "逻辑图", "框图", "组织图", "结构图",
+                  "拓扑图", "技术路线", "步骤图", "类图", "状态图", "数据流图",
+                  "flowchart", "sequence diagram", "block diagram",
+                  "architecture diagram", "er diagram", "mermaid")
 
 
 def _keyword_action(message: str, has_csv: bool) -> str:
@@ -459,6 +495,9 @@ def _keyword_action(message: str, has_csv: bool) -> str:
         return "plot_surface_3d"
     if has_csv and any(w in low for w in _PLOT_WORDS):
         return "plot_data"
+    # 逻辑图优先于示意图：连线与框里的文字必须由 Mermaid 精确渲染，不能交给扩散模型猜
+    if any(w in low for w in _DIAGRAM_WORDS):
+        return "diagram"
     if any(w in low for w in _IMAGE_WORDS) or any(w in message for w in _IMAGE_WORDS):
         return "generate_image"
     if any(w in low for w in _PLOT_WORDS):
@@ -509,17 +548,22 @@ async def _figure_intent(jid: str, service, message: str, has_csv: bool,
         logger.warning("[JOB %s] 绘图意图判定异常，改用关键词兜底：%s: %s",
                        jid, type(exc).__name__, exc)
     action = str(obj.get("action") or "").strip()
-    if action not in ("generate_image", "plot_data", "plot_surface_3d", "advise"):
+    if action not in ("generate_image", "diagram", "plot_data", "plot_surface_3d", "advise"):
         action = _keyword_action(message, has_csv)
         obj = {**obj, "action": action}
         if action != "advise":
             emit(jid, {"type": "notice",
                        "message": "模型未按约定返回动作 JSON，后端已按关键词判定为需要出图"})
+    if action == "generate_image" and any(w in (message or "").lower() for w in _DIAGRAM_WORDS):
+        # 小模型常把「画一张流程图」也归到生图，而 sd-cpp 画出来的框图全是糊的字
+        logger.info("[JOB %s] 逻辑图被判成 generate_image，按关键词改判 diagram", jid)
+        emit(jid, {"type": "notice", "message": "流程图/架构图改用 Mermaid 渲染，不占用 CPU 生图队列"})
+        action = "diagram"
     if action in ("plot_data", "plot_surface_3d") and not has_csv:
         emit(jid, {"type": "notice",
-                   "message": ("真实数据的 3D 曲面需要可读取的数值表：请先上传含 X/Y/Z 三列的 CSV"
+                   "message": ("真实数据的 3D 曲面需要可读取的数值表：请先上传含 X/Y/Z 三列的 CSV/XLSX"
                                if action == "plot_surface_3d" else
-                               "真实数据图需要可读取的数值表：请先上传 CSV 再要求「画成折线图」")})
+                               "真实数据图需要可读取的数值表：请先上传 CSV/XLSX 再要求「画成折线图」")})
         action = "advise"
     prompt = str(obj.get("prompt") or "").strip()
     if action == "generate_image" and not prompt:
@@ -528,6 +572,7 @@ async def _figure_intent(jid: str, service, message: str, has_csv: bool,
         obj = {**obj, "prompt": prompt}
     obj["action"] = action
     tr.finish("intent", {"generate_image": "需要本地生图",
+                         "diagram": "用 Mermaid 画逻辑图",
                          "plot_data": "用真实数据绘图",
                          "plot_surface_3d": "用真实数据渲染 3D 曲面",
                          "advise": "仅文字建议"}[action])
@@ -584,22 +629,25 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
     caption = (str(intent.get("caption") or "").strip()
                or ("AI 生成的科研示意图" if action == "generate_image" else "真实数据 3D 曲面"))[:40]
     if action == "plot_surface_3d":
-        csv_file = next((f for f in files if f.get("ext") == "csv"), None)
-        if not csv_file:
-            tr.fail("image", "附件中没有 CSV")
+        table = _pick_table(files)
+        if not table:
+            tr.fail("image", "附件中没有可解析的数据表")
             return "", ("3D 曲面必须由真实数值插值而来，扩散模型画不出可信坐标轴。"
-                        "请先上传含 X/Y/Z 三列的 CSV 再要求「画成 3D 曲面」。")
+                        "请先上传含 X/Y/Z 三列的 CSV/XLSX 再要求「画成 3D 曲面」。")
         try:
-            text, cut = await _await_thread(storage.read_head, str(csv_file["path"]),
-                                            8 * 1024 * 1024, node="load", default=60)
+            rows, cut = await _table_rows(table)
         except asyncio.TimeoutError:
-            tr.fail("image", "CSV 读取超时")
-            return "", "数据表读取超时，已只给文字建议；请把数据另存为较小的 CSV 再试。"
+            tr.fail("image", "数据表读取超时")
+            return "", "数据表读取超时，已只给文字建议；请把数据另存为较小的 CSV/XLSX 再试。"
+        except ValueError as exc:
+            tr.fail("image", str(exc)[:160])
+            return "", f"没能从「{table['name']}」读出数据：{exc}"
         try:
-            picked = plot_3d.xyz_from_rows(list(csv.DictReader(io.StringIO(text))))
+            picked = plot_3d.xyz_from_rows(rows)
             req = plot_3d.Surface3DRequest(
                 x=picked["x"], y=picked["y"], z=picked["z"],
-                title=(str(intent.get("caption") or "").strip() or f"{csv_file['name']} 3D 曲面")[:80],
+                title=(str(intent.get("caption") or "").strip()
+                       or f"{table['name']} 3D 曲面")[:80],
                 xlabel=picked["columns"]["x"], ylabel=picked["columns"]["y"],
                 zlabel=picked["columns"]["z"])
             info = await _with_beat(tr, plot_3d.render_surface(uid, req))
@@ -618,21 +666,22 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
                 + (f"补充说明：{info['note']}。" if info.get("note") else ""))
         return f"\n\n![{caption}]({url})\n\n[📥 保存到本地]({url})", note
     if action == "plot_data":
-        csv_file = next((f for f in files if f.get("ext") == "csv"), None)
-        if not csv_file:
-            tr.fail("image", "附件中没有 CSV")
-            return "", "没有找到可解析的 CSV 数据表，已只给文字建议；请上传 CSV 后重试。"
+        table = _pick_table(files)
+        if not table:
+            tr.fail("image", "附件中没有可解析的数据表")
+            return "", "没有找到可解析的数据表（CSV/TSV/JSON/XLSX），已只给文字建议；请上传后重试。"
         try:
-            text, cut = await _await_thread(storage.read_head, str(csv_file["path"]),
-                                            8 * 1024 * 1024, node="load", default=60)
+            rows, cut = await _table_rows(table)
         except asyncio.TimeoutError:
-            tr.fail("image", "CSV 读取超时")
-            return "", "数据表读取超时，已只给文字建议；请把待作图的列另存为较小的 CSV 再试。"
-        rows = list(csv.DictReader(io.StringIO(text)))
+            tr.fail("image", "数据表读取超时")
+            return "", "数据表读取超时，已只给文字建议；请把数据另存为较小的 CSV/XLSX 再试。"
+        except ValueError as exc:
+            tr.fail("image", str(exc)[:160])
+            return "", f"没能从「{table['name']}」读出数据：{exc}"
         picked = _auto_cols(rows)
         if not rows or not picked:
-            tr.fail("image", "CSV 无可绘制的数值列")
-            return "", (f"「{csv_file['name']}」里没找到可用的数值列"
+            tr.fail("image", "数据表里没有可用的数值列")
+            return "", (f"「{table['name']}」里没找到可用的数值列"
                         + ("（文件过大已截断）" if cut else "") + "，已只给文字建议。")
         x_col, y_col = picked
         # 逐行配对再筛，避免「跳过空值」把 X/Y 拉错位画出不存在的趋势
@@ -640,12 +689,12 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
         pairs = [(a, b) for a, b in pairs if b is not None]
         if len(pairs) < 2:
             tr.fail("image", "有效数值行不足 2 行")
-            return "", f"「{csv_file['name']}」的「{y_col}」列有效数值不足 2 行，无法绘图。"
+            return "", f"「{table['name']}」的「{y_col}」列有效数值不足 2 行，无法绘图。"
         xs_raw = [a for a, _ in pairs]
         ys = [float(b) for _, b in pairs]
         xs_num = [_num(v) for v in xs_raw]
         png = await run_in_threadpool(
-            _chart_png, _chart_kind_of(message), csv_file["name"], x_col, y_col,
+            _chart_png, _chart_kind_of(message), table["name"], x_col, y_col,
             xs_raw, xs_num, ys)
         url = storage.write_artifact(jid, "chart.png", png)
         emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url})
@@ -656,12 +705,16 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
     raw_prompt = str(intent.get("prompt") or "").strip() or (message or "").strip()
     req = image_gen.ImageRequest(prompt=(raw_prompt or "scientific figure illustration")[:800])
     try:
-        resp = await _with_beat(tr, image_gen.generate(uid, req))
+        resp = await _with_beat(tr, image_gen.generate(uid, req, task_id=jid))
     except Exception as exc:
         logger.error("[JOB %s] sd-cpp 生图异常：%s: %s", jid, type(exc).__name__, exc)
         tr.fail("image", f"生图异常：{type(exc).__name__}")
         return "", f"本地生图过程中出现异常（{type(exc).__name__}），文字建议仍已给出。"
     if not resp.ok or not resp.url:
+        if resp.state in ("排队中", "超时"):
+            # 出图只是回答的补充，正文已经给出；这里不判死任务，只如实说明排队状态
+            tr.fail("image", image_gen.QUEUE_MESSAGE[:120])
+            return "", f"示意图尚未生成：{image_gen.QUEUE_MESSAGE}。文字建议不受影响。"
         tr.fail("image", resp.message[:120])
         return "", f"本地生图未完成：{resp.message}"
     emit(jid, {"type": "artifact", "kind": "png", "name": resp.url.rsplit("/", 1)[-1],
@@ -670,6 +723,26 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
     note = (f"图已由本地 sd-cpp 生成（耗时 {resp.elapsed_seconds:.0f} 秒）。"
             "这是按描述词画出的**示意图**，不是真实数据的精确图表。")
     return f"\n\n![{caption}]({resp.url})\n\n[📥 保存到本地]({resp.url})", note
+
+
+async def _figure_diagram(jid: str, service, message: str, content: str,
+                          tr: StepTracker) -> tuple[str, str]:
+    """链路 B 的另一条分支：逻辑图由 Mermaid 源码 + 前端渲染，一次 sd-cpp 都不碰。
+
+    与 _figure_image 分开写是因为两者的失败语义不同：生图失败可以「稍后看历史」，
+    Mermaid 失败只能当场说明原因——它不排队，也没有第二份产物。
+    """
+    tr.start("image", "正在生成 Mermaid 逻辑图…")
+    block, code, reason = await diagrams.force_mermaid(service, question=message, answer=content)
+    if not block:
+        tr.fail("image", (reason or "未能生成逻辑图")[:160])
+        return "", reason
+    if code:
+        # 源码同时落成可下载的 .mmd：与深度研究报告同一口径，前端不用为这条链路特判
+        url = storage.write_artifact(jid, "diagram.mmd", code)
+        emit(jid, {"type": "artifact", "kind": "mmd", "name": "diagram.mmd", "url": url})
+    tr.finish("image", "Mermaid 矢量图（不占用 CPU 生图队列）")
+    return block, ""
 
 
 async def run_chat(jid: str, p: dict, service) -> None:
@@ -703,11 +776,16 @@ async def run_chat(jid: str, p: dict, service) -> None:
     if is_figure:
         # 层 2：先拿到动作对象，再由后端决定要不要调本地引擎
         intent = await _figure_intent(jid, service, message,
-                                      any(f.get("ext") == "csv" for f in files), tr)
+                                      any(str(f.get("ext") or "").lower() in _TABLE_EXT
+                                          for f in files), tr)
         if intent["action"] == "generate_image":
             system += ("\n\n后端本轮已判定为「需要示意图」，将由系统调用本地 sd-cpp 出图。"
                        "你的正文只写：这张图要表达什么、建议的图型与版式、以及它是示意图而非"
                        "真实数据图这一事实；不得输出任何绘图代码。")
+        elif intent["action"] == "diagram":
+            system += ("\n\n后端本轮已判定为「逻辑结构图」，将由系统输出 Mermaid 源码并在页面渲染成"
+                       "矢量流程图，不会调用文生图引擎。你的正文只写：这张图表达的链路与各节点含义、"
+                       "读图要点；不得自己输出 mermaid 或任何绘图代码。")
         elif intent["action"] == "plot_data":
             system += ("\n\n后端本轮已判定为「用真实数据绘图」，将由系统读取 CSV 用真实数值画坐标图。"
                        "你的正文只写：坐标轴与图型建议、读图要点；不得输出任何绘图代码。")
@@ -735,8 +813,11 @@ async def run_chat(jid: str, p: dict, service) -> None:
         deadline=_node_budget("reason", 300.0))
     tr.finish("reason", f"{len(content)} 字")
     if is_figure and content and not db.cancel_requested(jid):
-        # 层 3：正文先流式给用户看，随后由后端亲自出图（纯 CPU 慢，放在最后不阻塞阅读）
-        block, note = await _figure_image(jid, uid, intent, files, message, tr)
+        # 层 3：正文先流式给用户看，随后由后端亲自产图（纯 CPU 慢，放在最后不阻塞阅读）
+        if intent.get("action") == "diagram":
+            block, note = await _figure_diagram(jid, service, message, content, tr)
+        else:
+            block, note = await _figure_image(jid, uid, intent, files, message, tr)
         if block:
             content += block
             emit(jid, {"type": "content", "delta": block})
@@ -944,15 +1025,17 @@ async def run_image(jid: str, p: dict, service) -> None:
         tr.close()
         return
     tr.start("image", "AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待…")
-    # 尺寸与步长一律取 IMAGE_WIDTH/HEIGHT/STEPS，不接受前端覆写，避免越界参数把队列堵死
+    # 尺寸与步长由 image_gen 统一收口成 CPU 红线（256×256 / 10 步），这里不传也不允许覆写
     req = image_gen.ImageRequest(prompt=prompt[:800],
                                  negative_prompt=str(p.get("negative_prompt") or "")[:400])
-    resp = await _with_beat(tr, image_gen.generate(uid, req))
+    resp = await _with_beat(tr, image_gen.generate(uid, req, task_id=jid))
     if db.cancel_requested(jid):
         tr.close()
         return
     if not resp.ok or not resp.url:
         tr.fail("image", resp.message[:120])
+        if resp.state in ("排队中", "超时"):
+            raise QueuedTimeout(resp.message or image_gen.QUEUE_MESSAGE)
         raise ValueError(resp.message)
     emit(jid, {"type": "artifact", "kind": "png", "name": resp.url.rsplit("/", 1)[-1],
                "url": resp.url})
@@ -1049,13 +1132,13 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
     if p.get("file_id"):
         f = db.get_file(str(p["file_id"]))
         if not f:
-            raise plot_3d.SurfaceError("未找到数据文件，请重新上传 CSV")
-        if f["ext"] != "csv":
-            raise plot_3d.SurfaceError("3D 曲面任务目前只支持 CSV 文件；其它格式请先另存为 CSV")
-        text, cut = storage.read_head(str(f["path"]), 8 * 1024 * 1024)
-        rows = list(csv.DictReader(io.StringIO(text)))
-        picked, note = lists_from_rows(rows, f"数据源：{f['name']}"
-                                       + ("（超过 8MB 已截断）" if cut else ""))
+            raise plot_3d.SurfaceError("未找到数据文件，请重新上传 CSV/XLSX")
+        if str(f["ext"]).lower() not in _TABLE_EXT:
+            raise plot_3d.SurfaceError(f"「{f['name']}」不是可解析的表格；"
+                                       "3D 曲面支持 CSV/TSV/JSON/XLSX，其它格式请先另存为其中之一")
+        rows, cut = storage.table_rows(str(f["path"]), f["ext"])
+        picked, note = lists_from_rows(rows, f"数据源：{f['name']} · {str(f['ext']).upper()}"
+                                       + ("（超大文件已截断）" if cut else ""))
         return plot_3d.Surface3DRequest(x=picked["x"], y=picked["y"], z=picked["z"],
                                         **common), f"{note} · {picked['rows']} 行"
 
@@ -1151,16 +1234,24 @@ async def run_chart(jid: str, p: dict, service) -> None:
     f = db.get_file(p.get("file_id", ""))
     if not f:
         tr.fail("load", "未找到数据文件")
-        raise ValueError("请先上传 CSV 数据文件")
-    if f["ext"] != "csv":
-        tr.fail("load", "仅支持 CSV")
-        raise ValueError("数据图表仅支持 CSV 文件")
-    text, cut = storage.read_head(str(f["path"]), 8 * 1024 * 1024)
-    rows = list(csv.DictReader(io.StringIO(text)))
+        raise ValueError("请先上传数据文件（CSV/TSV/JSON/XLSX）")
+    if str(f["ext"]).lower() not in _TABLE_EXT:
+        tr.fail("load", f"「.{f['ext']}」不是表格文件")
+        raise ValueError(f"「{f['name']}」不是可绘图的表格；"
+                         "请上传 CSV/TSV/JSON/XLSX，或先在原文件里「另存为」CSV")
+    try:
+        rows, cut = await _table_rows(f)
+    except asyncio.TimeoutError:
+        tr.fail("load", "数据表读取超时")
+        raise ValueError("数据表读取超时，请把文件拆小或另存为 CSV 后重试")
+    except ValueError as exc:
+        tr.fail("load", str(exc)[:160])
+        raise
     if not rows:
-        tr.fail("load", "CSV 无数据行")
-        raise ValueError("CSV 无数据行")
-    tr.finish("load", f"{len(rows)} 行" + ("（超大文件已截断前 8MB）" if cut else ""))
+        tr.fail("load", "数据表无有效行")
+        raise ValueError("数据表没有可绘制的数据行")
+    tr.finish("load", f"{len(rows)} 行 · {f['ext'].upper()}"
+                      + ("（超大文件已截断）" if cut else ""))
     cols = list(rows[0].keys())
     x_col = p.get("x_col") or cols[0]
     y_col = p.get("y_col") or (cols[1] if len(cols) > 1 else cols[0])
@@ -1369,6 +1460,11 @@ async def _run(jid: str, kind: str, payload: dict, service) -> None:
                   "任务超时（疑似文献过长或模型无响应），服务端已熔断该任务。"
                   "请缩短文献篇幅或减少联网内容后重试。")
         raise
+    except QueuedTimeout as exc:
+        logger.warning("[JOB %s] 排队超时（非任务失败）kind=%s 运行 %.1fs :: %s",
+                       jid, kind, time.monotonic() - t0, exc)
+        _fail(jid, "timeout", str(exc))
+        return
     except (ValueError, LLMError) as exc:
         if db.cancel_requested(jid):
             _fail(jid, "cancelled", "任务已取消")

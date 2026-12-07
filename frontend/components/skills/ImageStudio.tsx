@@ -9,7 +9,8 @@ import { Icon } from '../Icons';
 
 /** 提示词要求的等待文案，逐字保留（纯 CPU 出图确实要 1~2 分钟） */
 const LOADING_TEXT = 'AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待...';
-const TIMEOUT_TEXT = '生成超时，请稍后在「历史记录」中查看，或把描述词写得更具体一些。';
+/** 与后端 image_gen.QUEUE_MESSAGE 逐字一致：超时不是任务失败，只是排在别人的 CPU 队列后面 */
+const TIMEOUT_TEXT = 'CPU 算力正在排队，请稍后在历史记录中查看';
 
 const PRESETS = [
   '学术期刊封面风格，深蓝渐变背景，抽象分子结构与光线，简洁留白，无文字',

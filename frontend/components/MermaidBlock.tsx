@@ -12,14 +12,19 @@ let mermaidInit = false;
 
 type State = { svg: string } | { error: string } | null;
 
-export default function MermaidBlock({ code, caption }: { code: string; caption?: string }) {
+export default function MermaidBlock({ code, caption, pending }: {
+  code: string; caption?: string; pending?: boolean;
+}) {
   const [state, setState] = useState<State>(null);
   const src = (code || '').trim();
 
   useEffect(() => {
     let alive = true;
+    // 流式途中围栏还没闭合：半截源码必然语法报错，渲染一次就闪一次错误框，索性等着
+    if (pending) return undefined;
     if (!src) { setState({ error: '图示为空' }); return undefined; }
     setState(null);
+    const domId = `keyan-mmd-${(mermaidSeq += 1)}`;
     import('mermaid')
       .then(mod => {
         const mermaid = mod.default;
@@ -32,13 +37,18 @@ export default function MermaidBlock({ code, caption }: { code: string; caption?
           });
           mermaidInit = true;
         }
-        return mermaid.render(`keyan-mmd-${(mermaidSeq += 1)}`, src);
+        return mermaid.render(domId, src);
       })
       .then(res => { if (alive) setState({ svg: res.svg }); })
-      .catch(err => { if (alive) setState({ error: (err as Error)?.message || '渲染失败' }); });
+      .catch(err => {
+        // mermaid 渲染失败会往 body 里塞一个临时节点，不清理就是每挂一张图留一个垃圾
+        document.getElementById(domId)?.remove();
+        if (alive) setState({ error: (err as Error)?.message || '渲染失败' });
+      });
     return () => { alive = false; };
-  }, [src]);
+  }, [src, pending]);
 
+  if (pending) return <div className="mmd-block is-loading">图表生成中……</div>;
   if (state && 'error' in state) {
     return (
       <div className="mmd-block is-fallback">

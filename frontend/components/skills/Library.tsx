@@ -2,13 +2,14 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { FileMeta, deleteFile, extractFile, fileDownloadUrl, listFiles, uploadFile } from '@/lib/api';
+import { FileMeta, IMAGE_EXT, deleteFile, extractFile, fileDownloadUrl, isReadableDoc, listFiles, uploadFile } from '@/lib/api';
 import { Icon } from '../Icons';
 import { Modal } from '../Modals';
 import './library.css';
 
-const ACCEPT = '.pdf,.txt,.md,.csv,.json,.tex,.png,.jpg,.jpeg,.webp';
-const TEXT_EXTS = ['pdf', 'txt', 'md', 'csv', 'json', 'tex'];
+/** 数据 tab 与后端 storage.TABLE_EXT 对齐，否则上传 XLSX 后在库里「找不到」 */
+const DATA_EXTS = ['csv', 'tsv', 'json', 'xlsx', 'xlsm', 'xls'];
+const TEXT_EXTS = ['txt', 'md', 'tex', 'log', 'yaml', 'yml', 'xml', 'html'];
 
 type TypeTab = 'all' | 'pdf' | 'text' | 'data' | 'image';
 type SortKey = 'new' | 'old' | 'az';
@@ -16,9 +17,9 @@ type SortKey = 'new' | 'old' | 'az';
 const TYPE_TABS: { key: TypeTab; label: string; exts: string[] | null; icon: string }[] = [
   { key: 'all', label: '全部文献', exts: null, icon: 'book' },
   { key: 'pdf', label: 'PDF', exts: ['pdf'], icon: 'doc' },
-  { key: 'text', label: '文本', exts: ['txt', 'md', 'tex'], icon: 'doc' },
-  { key: 'data', label: '数据', exts: ['csv', 'json'], icon: 'chart' },
-  { key: 'image', label: '图片', exts: ['png', 'jpg', 'jpeg', 'webp', 'gif'], icon: 'figure' },
+  { key: 'text', label: '文本', exts: TEXT_EXTS, icon: 'doc' },
+  { key: 'data', label: '数据', exts: DATA_EXTS, icon: 'chart' },
+  { key: 'image', label: '图片', exts: IMAGE_EXT, icon: 'figure' },
 ];
 
 const SORT_TABS: { key: SortKey; label: string }[] = [
@@ -36,8 +37,8 @@ function fmtDate(ts: number): string {
 }
 
 function typeIcon(ext: string): string {
-  if (['csv', 'json'].includes(ext)) return 'chart';
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) return 'figure';
+  if (DATA_EXTS.includes(ext)) return 'chart';
+  if (IMAGE_EXT.includes(ext)) return 'figure';
   return 'doc';
 }
 
@@ -63,16 +64,28 @@ export default function Library() {
     setUploading(true);
     setError(null);
     setHint(null);
+    let ok = 0;
+    let lastNotice = '';
+    const failed: string[] = [];
+    // 任意类型都交给后端判定，单个文件失败不再中断整批：逐条收集可读原因
     try {
-      let lastNotice = '';
       for (const f of Array.from(fileList)) {
-        const meta = await uploadFile(f);
-        if (meta.notice) lastNotice = meta.notice;
+        try {
+          const meta = await uploadFile(f);
+          ok += 1;
+          if (meta.notice) lastNotice = meta.notice;
+        } catch (e: any) {
+          failed.push(`「${f.name}」${e?.message || '上传失败'}`);
+        }
       }
-      if (lastNotice) setHint(lastNotice);
-      load();
-    } catch (e: any) {
-      setError(e?.message || '上传失败');
+      if (failed.length) {
+        setError(`成功 ${ok} 个，失败 ${failed.length} 个：${failed.join('；')}`);
+      }
+      if (ok) {
+        // 成功文件的后端 notice 原样展示，缺失时用计数兜底
+        setHint(lastNotice || `成功 ${ok} 个，失败 ${failed.length} 个。`);
+        load();
+      }
     } finally {
       setUploading(false);
     }
@@ -139,7 +152,6 @@ export default function Library() {
         ref={inputRef}
         type="file"
         multiple
-        accept={ACCEPT}
         style={{ display: 'none' }}
         disabled={uploading}
         onChange={e => { void onUpload(e.target.files); e.target.value = ''; }}
@@ -248,10 +260,12 @@ export default function Library() {
                 <p className="jr-article-meta">
                   {f.ext} · {fmtSize(f.size)} · 上传于 {fmtDate(f.created_at)}
                 </p>
-                <p className="jr-article-abstract">上传文献 · 支持解析详情与 AI 导读</p>
+                <p className="jr-article-abstract">
+                  {isReadableDoc(f.ext) ? '上传文献 · 支持解析详情与 AI 导读' : '文件已上传，暂不支持预览'}
+                </p>
                 <div className="jr-article-actions">
                   <a className="jr-link" href={fileDownloadUrl(f.id)} download={f.name}>下载</a>
-                  {TEXT_EXTS.includes(f.ext) && (
+                  {isReadableDoc(f.ext) && (
                     <button
                       className="jr-link"
                       type="button"
@@ -261,7 +275,7 @@ export default function Library() {
                       {busyId === f.id ? '解析中…' : '解析详情'}
                     </button>
                   )}
-                  {['pdf', 'txt', 'md'].includes(f.ext) && (
+                  {isReadableDoc(f.ext) && (
                     <Link className="jr-link" href="/skill/lit-guide">导读</Link>
                   )}
                   <button className="jr-link jr-link-danger" type="button" onClick={() => void onDelete(f)}>
@@ -288,11 +302,11 @@ export default function Library() {
                 <b>{fmtSize(totalSize)}</b>
               </li>
             </ul>
-            <p className="jr-card-note">≤5GB · PDF 仅支持文字版，扫描件如实报错</p>
+            <p className="jr-card-note">任意类型均可上传 · 单文件上限见服务端配置（默认 5GB）· PDF 仅支持文字版，扫描件如实报错</p>
           </section>
           <section className="jr-card jr-card-submit">
             <h2 className="jr-card-title">上传你的文献</h2>
-            <p className="jr-submit-desc">支持 PDF / TXT / MD / CSV / JSON / TEX / 图片，可多选。</p>
+            <p className="jr-submit-desc">支持选择任意文件，服务端处理能力以实际上传结果为准。</p>
             <button className="jr-btn-submit" type="button" disabled={uploading} onClick={pickFiles}>
               <Icon name="plus" size={14} /> {uploading ? '上传中……' : 'Submit your article'}
             </button>
@@ -322,9 +336,12 @@ export default function Library() {
             </div>
             {info.notice && <div className="lib-info-notice">{info.notice}</div>}
             {info.index_error && <div className="lib-info-notice is-error">{info.index_error}</div>}
+            <div className="lib-info-notice">
+              {isReadableDoc(info.ext) ? '该文件的正文可被检索引用，可用作对话附件与 AI 导读。' : '文件已上传，暂不支持预览（后端抽不出文本，只能下载原件）。'}
+            </div>
             <div className="lib-info-actions">
               <a className="jr-link" href={fileDownloadUrl(info.id)} download={info.name}>下载</a>
-              {['pdf', 'txt', 'md'].includes(info.ext) && (
+              {isReadableDoc(info.ext) && (
                 <Link className="jr-link" href="/skill/lit-guide">导读</Link>
               )}
               <button className="jr-link jr-link-danger" type="button" onClick={() => void onDelete(info)}>删除</button>

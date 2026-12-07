@@ -77,6 +77,26 @@ async def extract(fid: str, request: Request):
     return meta
 
 
+@router.get("/api/files/{fid}/table", summary="读取表格文件的列名与行数（供绘图选列）")
+def table_columns(fid: str, request: Request, preview: int = 3):
+    """列名由后端解析：XLSX 是 zip+xml，浏览器拆不动，前端自己读只会拿到乱码。"""
+    u = current_user(request)
+    f = _own_file(fid, u)
+    try:
+        rows, cut = storage.table_rows(str(f["path"]), f["ext"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    except Exception as exc:
+        logger.warning("表格解析失败 %s: %s", f["name"], exc)
+        raise HTTPException(422, f"表格解析失败：{type(exc).__name__}")
+    cols = [c for c in (rows[0].keys() if rows else []) if c]
+    n = max(0, min(int(preview), 20))
+    return {
+        "name": f["name"], "ext": f["ext"], "rows": len(rows), "columns": cols,
+        "truncated": bool(cut), "preview": [{k: r.get(k) for k in cols} for r in rows[:n]],
+    }
+
+
 @router.delete("/api/files/{fid}")
 def delete(fid: str, request: Request):
     u = current_user(request)

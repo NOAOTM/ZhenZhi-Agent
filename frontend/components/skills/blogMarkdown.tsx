@@ -12,6 +12,13 @@ import MermaidBlock from '../MermaidBlock';
 const LOCAL_ASSET = /^\/api\/(images|artifacts)\//;
 const SAFE_HREF = /^(https?:\/\/|\/api\/(images|artifacts)\/)/;
 
+/**
+ * 正文里是否存在 Mermaid 围栏。ChatView 用它决定是否切到 Markdown 渲染：
+ * 判定规则必须和下面的解析器同源，否则会出现「后端发了图、聊天窗当纯文本显示」。
+ */
+export const hasMermaidFence = (t: string) =>
+  /(^|\n)[ \t]*(`{3,}|~{3,})[ \t]*(?:language-)?mermaid\b/i.test(t || '');
+
 function renderInline(text: string, keyBase: string): React.ReactNode[] {
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^[\]]+\]\([^)\s]+\))/g);
   return parts.filter(Boolean).map((part, i) => {
@@ -56,7 +63,11 @@ function FigureImage({ alt, src }: { alt: string; src: string }) {
   );
 }
 
-export default function BlogMarkdown({ text }: { text: string }) {
+/** ```mermaid / ~~~mermaid / ```language-mermaid 都算逻辑图；大小写与前后空格一律容忍 */
+const FENCE = /^(`{3,}|~{3,})[ \t]*([A-Za-z0-9_-]*)[ \t]*$/i;
+const isMermaidLang = (lang: string) => /^(?:language-)?mermaid$/i.test((lang || '').trim());
+
+export default function BlogMarkdown({ text, streaming }: { text: string; streaming?: boolean }) {
   const lines = (text || '').replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let para: string[] = [];
@@ -81,20 +92,26 @@ export default function BlogMarkdown({ text }: { text: string }) {
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i];
     const trimmed = raw.trim();
-    const fence = /^```([A-Za-z0-9_-]*)\s*$/.exec(trimmed);
+    const fence = FENCE.exec(trimmed);
     if (fence) {
       flushPara(); flushList();
-      const lang = (fence[1] || '').toLowerCase();
+      const mark = fence[1];
+      const lang = (fence[2] || '').toLowerCase();
       const body: string[] = [];
+      let closed = false;
       let j = i + 1;
       for (; j < lines.length; j += 1) {
-        if (lines[j].trim() === '```') break;
+        if (lines[j].trim() === mark) { closed = true; break; }
         body.push(lines[j]);
       }
       i = j;                                   // 未闭合时吃到文末，不会把围栏当正文渲染
       const code = body.join('\n');
-      if (lang === 'mermaid') blocks.push(<MermaidBlock key={`b${key++}`} code={code} />);
-      else blocks.push(<pre key={`b${key++}`} className="blog-md-pre">{code}</pre>);
+      if (isMermaidLang(lang)) {
+        // 流式途中围栏还没闭合：半截 Mermaid 一定语法报错，先占位而不是渲染一张错误图闪一下
+        blocks.push(<MermaidBlock key={`b${key++}`} code={code} pending={!closed && !!streaming} />);
+      } else {
+        blocks.push(<pre key={`b${key++}`} className="blog-md-pre">{code}</pre>);
+      }
       continue;
     }
     if (!trimmed) { flushPara(); flushList(); continue; }

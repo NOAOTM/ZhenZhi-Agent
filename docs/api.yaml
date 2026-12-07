@@ -64,6 +64,8 @@ paths:
             text/event-stream，事件 data JSON：
             {type:"meta", conversation_id, model, status}
             {type:"reasoning", delta} {type:"content", delta}
+            delta 按模型分块原样透传，服务端不逐块 trim：块边界的换行一旦吃掉，
+            代码块与 Mermaid 源码会粘成一行，前端必然解析失败。
             {type:"done", model, status, degraded_reason?}
             {type:"error", message}
   /api/structured:
@@ -116,11 +118,16 @@ paths:
   # ===== 任务与附件（ privacy 红线：任何响应都不返回文档正文）=====
   /api/files:
     post:
-      summary: 流式上传登记（multipart，≤5GB；PDF 仅解析前 30 页）
+      summary: 流式上传登记（multipart，单文件上限 MAX_UPLOAD_GB，默认 5GB；PDF 仅解析前 30 页）
+      description: |
+        上传不设扩展名/MIME 白名单：任何文件都能入库、下载、进历史。
+        服务端只做非类型校验（大小上限、空文件、文件名注入防护），
+        能否抽正文由索引层判定：抽不出文本的二进制记 index_status=skipped，
+        并在 notice 里回「✅ 文件 X 已上传，暂不支持预览」，不当成错误标红。
       responses:
         "200": { description: "meta（见下）" }
         "413": { description: 超过大小上限 }
-        "422": { description: 文件类型不支持 }
+        "422": { description: 空文件或文件名非法（不再是「类型不支持」）}
     get:
       summary: 我的文件列表
       responses:
@@ -129,6 +136,21 @@ paths:
             meta = {id,name,size,ext,created_at,pages,pages_parsed,chars,chunks,
                     truncated,index_status(ok|error|skipped),index_error,notice}
             notice 形如「✅ 文件 X 已接收，共 N 页，可正常解析（本次仅解析前 30 页）」
+  /api/files/{id}/table:
+    get:
+      summary: 解析表格文件的列名、行数与前几行预览（供绘图选列）
+      description: |
+        列名必须由后端给：XLSX 是 zip+OOXML，浏览器 readAsText 只会拿到乱码。
+        支持 csv/tsv/txt/md/log/json/xlsx/xlsm（标准库 zipfile+ElementTree 解析，无第三方依赖）；
+        老格式 .xls 是 BIFF 二进制，返回 422 与中文原因「请另存为 .xlsx 或 .csv」，不静默失败。
+        行数上限 TABLE_MAX_ROWS（默认 20000），超出时 truncated=true。
+      responses:
+        "200":
+          description: |
+            {name,ext,rows,columns:[...],truncated,preview:[{列名:值}]}
+        "401": { description: 未登录 }
+        "404": { description: 文件不存在或不属于当前用户 }
+        "422": { description: 该文件无法解析为表格（中文 detail，前端原样展示）}
   /api/files/{id}/extract:
     post:
       summary: 重新解析并返回 meta（前端不得渲染原文，只展示解析信息卡）
@@ -154,9 +176,15 @@ paths:
                     file_ids: { type: array, maxItems: 5, items: { type: string } }
                     # kind=chat 且 module=figure 时走「科研绘图」四步计划：
                     # attach → intent → reason → image。intent 节点让模型只输出
-                    # {"action":"generate_image|plot_data|plot_surface_3d|advise","prompt":"英文描述词","caption":"中文说明"}，
-                    # 由后端解析后决定调本地 sd-cpp 还是 scipy+matplotlib（适配器没有 tools= 通道，
+                    # {"action":"generate_image|diagram|plot_data|plot_surface_3d|advise","prompt":"英文描述词","caption":"中文说明"}，
+                    # 由后端解析后决定调本地 sd-cpp、出 Mermaid，还是 scipy+matplotlib（适配器没有 tools= 通道，
                     # 故用结构化输出 + 关键词兜底，见 routes/prompts.py 与 jobs._figure_intent）。
+                    # 能力路由红线：action=generate_image 但正文命中「流程图/架构图/时序图/技术路线/flowchart…」
+                    # 时，后端强制改判 diagram —— 逻辑图绝不进 sd-cpp（扩散模型画不准连线与文字）；
+                    # diagram 走 jobs._figure_diagram → diagrams.force_mermaid，产出 ```mermaid 正文块
+                    # 外加可下载的 diagram.mmd 产物（kind=mmd），完全不占 CPU 生图队列。
+                    # plot_data / plot_surface_3d 的数据来源不再限定 .csv：凡 storage.TABLE_EXT
+                    # （csv/tsv/txt/md/log/json/xlsx/xlsm/xls）都由 storage.table_rows 解析成行列，.xls 如实报中文错。
                     module: { type: string, enum: [agent, figure, polish, translate] }
                     # kind=image 必填：纯文生图任务，出图实现复用 image_gen.generate()
                     prompt: { type: string, minLength: 2, maxLength: 800 }
@@ -274,9 +302,14 @@ paths:
         前端已改用 POST /api/jobs {kind:"image"} 异步任务：提交即返回 task_id，进度与产物走
         /api/jobs/{id}/events 的 step/artifact 事件与折叠面板，不再占用一条 3 分钟的 HTTP 长连接。
         本接口仍可用于脚本调用，出图实现与异步任务共用 image_gen.generate()（同一把并发锁、同一份落盘逻辑）。
-        后端 HTTP 超时固定 180s（IMAGE_TIMEOUT，不可缩短）；前端 fetch 同样 180s 中止。
+        后端 HTTP 超时固定 300s（IMAGE_TIMEOUT 低于 300 会被 image_gen 抬回 300，不可缩短）；
+        前端熔断按任务返回的 budget_seconds（image 档 = 300+90+60=450s）停表，绝不早于后端判死。
+        请求体的 steps/width/height 只是形参：真正发给 sd-cpp 的载荷一律被强制为 256×256 / 10 步，
+        偏离值会留下一条 WARNING 日志，发送前再有一次 _enforce_cpu 兜底断言。
         出图并发为 1（asyncio.Semaphore），CPU 推理排队，避免把 4C 机器打满。
-        所有失败（未配置/超时/连不上/非 PNG/403）一律 HTTP 200 + {ok:false,message}，不抛 500。
+        超时/断连（ReadTimeout/ConnectTimeout/RemoteProtocolError/ReadError/CancelledError）
+        一律回 {ok:false,state:"排队中",message:"CPU 算力正在排队，请稍后在历史记录中查看"}，
+        任务落 timeout 而不是 error；未配置/连不上/非 PNG/403 回 state:"失败" + 中文原因，均不抛 500。
       requestBody:
         content:
           application/json:
@@ -286,12 +319,12 @@ paths:
               properties:
                 prompt: { type: string, minLength: 2, maxLength: 800 }
                 negative_prompt: { type: string, maxLength: 400, default: "" }
-                steps: { type: integer, nullable: true, minimum: 4, maximum: 60 }
-                width: { type: integer, nullable: true, minimum: 256, maximum: 1024 }
-                height: { type: integer, nullable: true, minimum: 256, maximum: 1024 }
+                steps: { type: integer, nullable: true, minimum: 4, maximum: 60, description: "仅作形参，发送前被强制为 10" }
+                width: { type: integer, nullable: true, minimum: 256, maximum: 1024, description: "仅作形参，发送前被强制为 256" }
+                height: { type: integer, nullable: true, minimum: 256, maximum: 1024, description: "仅作形参，发送前被强制为 256" }
                 seed: { type: integer, nullable: true, description: 留空=-1 随机 }
       responses:
-        "200": { description: "成功 {url:/api/images/x.png,message:生成成功,ok:true,id,elapsed_seconds}；失败 {url:\"\",ok:false,message}" }
+        "200": { description: '成功 {url:/api/images/x.png,message:生成成功,ok:true,state:成功,id,elapsed_seconds}；失败/排队 {url:"",ok:false,state:排队中|超时|连接中断|失败|未配置,message}' }
         "401": { description: 未登录 }
         "422": { description: prompt 长度越界 }
   /api/images:

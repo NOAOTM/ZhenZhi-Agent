@@ -320,7 +320,8 @@ class OllamaAdapter(LLMAdapter):
                 yield {"type": "reasoning", "delta": thinking}
             content = msg.get("content", "")
             if content:
-                cleaned, extra = strip_think_noise(content)
+                # keep_edges：流式里每一块都必须原样透传，块级 trim 会吃掉换行
+                cleaned, extra = strip_think_noise(content, keep_edges=True)
                 if extra:
                     yield {"type": "reasoning", "delta": extra}
                 if cleaned:

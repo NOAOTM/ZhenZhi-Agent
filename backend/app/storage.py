@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import logging
 import math
@@ -5,6 +7,7 @@ import os
 import re
 import time
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from xml.etree.ElementTree import XMLPullParser
@@ -14,13 +17,23 @@ from . import db
 logger = logging.getLogger("keyan.storage")
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
-ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "docx", "png", "jpg", "jpeg", "webp"}
-TEXT_EXT = {"txt", "md", "csv", "json", "tex"}
-IMAGE_EXT = {"png", "jpg", "jpeg", "webp"}
+# 上传不再按扩展名设白名单：类型闸门只会让用户「连选都选不上」。
+# 这里只描述「哪一类能抽出文本」，抽不出文本的文件照样接收、下载、进历史。
+TEXT_EXT = {"txt", "md", "csv", "tsv", "json", "tex", "log", "yaml", "yml", "html", "xml"}
+IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
+SHEET_EXT = {"xlsx", "xlsm"}          # OOXML 是 zip+xml，标准库拆得动
+LEGACY_SHEET_EXT = {"xls"}           # BIFF 二进制，标准库拆不动，只能如实降级
+DOC_EXT = {"pdf", "docx"}
+PARSEABLE_EXT = TEXT_EXT | IMAGE_EXT | SHEET_EXT | DOC_EXT
+TABLE_EXT = {"csv", "tsv", "txt", "md", "log", "json", "xlsx", "xlsm", "xls"}
+EXT_SAFE = re.compile(r"^[a-z0-9]{1,10}$")
+NAME_STRIP = re.compile(r"[\x00-\x1f\x7f]")
 MAX_UPLOAD = 5 * 1024 ** 3
 PDF_MAX_PAGES = 30
 CHUNK_TOKENS = 2000
 CHUNK_OVERLAP = 150
+TABLE_MAX_ROWS = 20000
+SHEET_XML_CAP = 16 * 1024 * 1024
 
 _root: Path | None = None
 _reports_root: Path | None = None
@@ -29,6 +42,14 @@ _images_root: Path | None = None
 
 class TooLarge(Exception):
     pass
+
+
+class BinaryContent(ValueError):
+    """收到的是二进制、又抽不出文本：文件正常入库，只是没法预览/检索。
+
+    单独一个类型是为了让索引层能把它记成 skipped 而不是 error——
+    上传压缩包或 .doc 不是用户的错，不该在界面上标红「解析失败」。
+    """
 
 
 def configure(*, max_upload_bytes: int, report_dir: str = "") -> None:
@@ -195,12 +216,27 @@ def human_size(n: int) -> str:
     return f"{n / 1024:g}KB"
 
 
-def new_spool(filename: str) -> "Spool":
-    name = (filename or "unnamed").rsplit("/", 1)[-1]
+def _safe_name(filename: str) -> str:
+    """消毒用户可控的文件名：去路径、去控制字符，只留显示用的名字。"""
+    name = (filename or "unnamed").replace("\\", "/").rsplit("/", 1)[-1]
+    name = NAME_STRIP.sub("", name).strip()
+    return name or "unnamed"
+
+
+def _safe_ext(name: str) -> str:
+    """扩展名只用于落盘文件名，必须白字符化——这里不做类型白名单，只做注入防护。
+
+    浏览器传来的文件名是不可信的：`报告.xlsx/../../etc/passwd` 之类
+    会让 ext 变成带路径的字符串，所以非 [a-z0-9] 一律当 `bin` 存。
+    """
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    if ext not in ALLOWED_EXT:
-        raise ValueError(f"不支持的文件类型 .{ext}；支持：{'/'.join(sorted(ALLOWED_EXT))}")
-    return Spool(uuid.uuid4().hex, ext, name[:120])
+    return ext if EXT_SAFE.match(ext) else "bin"
+
+
+def new_spool(filename: str) -> "Spool":
+    """任意类型都接收；能不能解析由索引层判定，不在这道门口拦人。"""
+    name = _safe_name(filename)
+    return Spool(uuid.uuid4().hex, _safe_ext(name), name[:120])
 
 
 class Spool:
@@ -271,6 +307,156 @@ def _docx_text(path: str) -> str:
     return "\n".join(p for p in parts if p.strip())
 
 
+# ---------------------------------------------------------------- 表格（CSV / XLSX）
+
+_SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def _col_index(ref: str) -> int:
+    """`B7` -> 1：XLSX 允许跳格写单元格，缺了列号就会把数据整体左移。"""
+    n = 0
+    for ch in ref:
+        if not ch.isalpha():
+            break
+        n = n * 26 + (ord(ch.upper()) - 64)
+    return max(0, n - 1)
+
+
+def _shared_strings(z: zipfile.ZipFile) -> list[str]:
+    """sharedStrings.xml -> 文本池；XLSX 单元格里的 t="s" 存的是这里的下标。"""
+    try:
+        xml = z.read("xl/sharedStrings.xml")
+    except KeyError:
+        return []
+    pool: list[str] = []
+    for si in ET.fromstring(xml).iter(_SHEET_NS + "si"):
+        pool.append("".join(t.text or "" for t in si.iter(_SHEET_NS + "t")))
+    return pool
+
+
+def _cell_text(cell: ET.Element, pool: list[str]) -> str:
+    kind = cell.get("t") or ""
+    if kind == "inlineStr":
+        return "".join(t.text or "" for t in cell.iter(_SHEET_NS + "t"))
+    node = cell.find(_SHEET_NS + "v")
+    raw = (node.text or "") if node is not None else ""
+    if kind == "s":
+        try:
+            return pool[int(raw)]
+        except (IndexError, ValueError):
+            return raw
+    if kind == "b":
+        return "TRUE" if raw == "1" else "FALSE"
+    if kind == "e":
+        return ""                       # 公式错误值（#N/A 之类）当空，别把乱码画进图
+    return raw
+
+
+def _sheet_names(z: zipfile.ZipFile) -> list[str]:
+    return sorted((n for n in z.namelist()
+                   if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)),
+                  key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[-1]).group(1)))
+
+
+def sheet_rows(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS
+               ) -> tuple[list[list[str]], bool]:
+    """读 XLSX 的第一个工作表，返回 (含表头的二维文本, 是否被截断)。只用标准库。
+
+    只取第一张表是刻意的：多表工作簿的「该用哪张表」得由用户指定，
+    后端悄悄合并只会画出对不上账的图。
+    """
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = _sheet_names(z)
+            if not names:
+                raise ValueError("XLSX 里没有工作表，文件可能已损坏或不是 Excel 导出的表格")
+            pool = _shared_strings(z)
+            info = z.getinfo(names[0])
+            raw = z.read(names[0])
+            cut = info.file_size > SHEET_XML_CAP or len(raw) > SHEET_XML_CAP
+            xml = raw[:SHEET_XML_CAP]
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"XLSX 打不开（不是有效的 zip 容器）：{exc}") from exc
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"XLSX 工作表 XML 解析失败（文件被截断或加密？）：{exc}") from exc
+    rows: list[list[str]] = []
+    truncated = cut
+    for row_el in root.iter(_SHEET_NS + "row"):
+        cells: dict[int, str] = {}
+        for i, cell in enumerate(row_el.iter(_SHEET_NS + "c")):
+            ref = cell.get("r") or ""
+            idx = _col_index(ref) if ref else i
+            cells[idx] = _cell_text(cell, pool)
+        if not cells:
+            continue
+        rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+        if len(rows) > max_rows:
+            rows.pop()
+            truncated = True
+            break
+    # Excel 会省略行尾空单元格，行宽天然不齐。不补齐到最宽行的话，
+    # 「最后一列没有值的行」会让下游 zip 直接把那一列整个丢掉（选列下拉里就看不见它）。
+    width = max((len(r) for r in rows), default=0)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    return rows, truncated
+
+
+def _rows_to_csv(rows: list[list[str]]) -> str:
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(rows)
+    return buf.getvalue()
+
+
+def _delim_of(text: str) -> str:
+    """嗅探分隔符：先看首行谁的次数多，制表符优先于逗号（Excel 复制出来常是 TSV）。"""
+    head = next((ln for ln in text.splitlines() if ln.strip()), "")
+    best, cnt = ",", head.count(",")
+    for cand in ("\t", ";", "|"):
+        if head.count(cand) > cnt:
+            best, cnt = cand, head.count(cand)
+    return best
+
+
+def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
+               ) -> tuple[list[dict], bool]:
+    """把表格类文件统一读成 [{列名: 值}]，供数据折线图与 3D 曲面共用同一条口径。
+
+    返回 (数据行, 是否被截断)。不支持的类型抛 ValueError，中文原因直接给用户看。
+    """
+    ext = (ext or "").lower()
+    if ext in LEGACY_SHEET_EXT:
+        raise ValueError("旧版 .xls 是二进制表格，当前解析器不支持；"
+                         "请在 Excel 里另存为 .xlsx 或 .csv 后重新上传")
+    if ext in SHEET_EXT:
+        rows, cut = sheet_rows(path)
+        rows = [r for r in rows if any(str(c).strip() for c in r)]
+        if len(rows) < 2:
+            raise ValueError("XLSX 里只有表头或全空，没有可绘图的数据行")
+        head = [(c or f"列{i + 1}").strip() for i, c in enumerate(rows[0])]
+        out = [dict(zip(head, r)) for r in rows[1:]]
+        return out, cut
+    if ext == "json":
+        data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            data = next((v for v in data.values() if isinstance(v, list)), None)
+        rows = [{k: ("" if v is None else v) for k, v in r.items()}
+                for r in (data or []) if isinstance(r, dict)]
+        if len(rows) < 2:
+            raise ValueError("JSON 里找不到「对象数组」，无法当表格解析"
+                             "（需要 [{列: 值}, …] 这种结构）")
+        return rows[:TABLE_MAX_ROWS], len(rows) > TABLE_MAX_ROWS
+    if ext in TABLE_EXT:
+        text, cut = read_head(str(path), limit_bytes)
+        reader = csv.DictReader(io.StringIO(text), delimiter=_delim_of(text))
+        rows = [dict(r) for r in reader]
+        if not rows:
+            raise ValueError("文件里没有可解析的数据行（首行按表头处理）")
+        return rows[:TABLE_MAX_ROWS], cut or len(rows) > TABLE_MAX_ROWS
+    raise ValueError(f"「.{ext}」不是可解析的表格；请另存为 CSV 或 XLSX 后再绘图")
+
+
 def read_document(path: str, ext: str) -> tuple[list[str], bool]:
     """返回 (每页/每段文本列表, 是否被截断)。PDF 取前 PDF_MAX_PAGES 页。"""
     if ext == "pdf":
@@ -281,16 +467,33 @@ def read_document(path: str, ext: str) -> tuple[list[str], bool]:
         pages = [(reader.pages[i].extract_text() or "").strip() for i in range(cap)]
         return [p for p in pages], total > cap
     if ext == "docx":
-        text = _docx_text(path)
+        try:
+            text = _docx_text(path)
+        except (zipfile.BadZipFile, KeyError) as exc:
+            raise ValueError(f"DOCX 打不开（缺少 word/document.xml 或不是有效的 Office 文件）："
+                             f"{type(exc).__name__}") from exc
         if len(text.strip()) < 40:
             raise ValueError("DOCX 解析结果为空：文档可能是纯图片或受保护内容，请另存为文字版")
         return _split_plain(text), False
+    if ext in SHEET_EXT:
+        rows, cut = sheet_rows(path)
+        text = _rows_to_csv([r for r in rows if any(str(c).strip() for c in r)])
+        if len(text.strip()) < 40:
+            raise ValueError("XLSX 解析结果为空：表里没有可读的单元格内容")
+        return _split_plain(text), cut
     if ext in IMAGE_EXT:
         return [], False
-    raw = Path(path).read_text(encoding="utf-8", errors="replace")
-    if not raw.strip():
+    raw = Path(path).read_bytes()
+    if b"\x00" in raw[:8192]:
+        raise BinaryContent("文件是二进制内容，没有可检索的文本（原文件已保存，可随时下载）")
+    text = raw.decode("utf-8", errors="replace")
+    probe = text[:200000]
+    junk = sum(1 for ch in probe if ch == "\ufffd" or (ch < "\x20" and ch not in "\t\n\r"))
+    if probe and junk * 10 > len(probe):
+        raise BinaryContent("文件内容不是可识别的文本编码（原文件已保存，可随时下载）")
+    if not text.strip():
         raise ValueError("文件内容为空，无法解析")
-    return _split_plain(raw), False
+    return _split_plain(text), False
 
 
 def _split_plain(text: str) -> list[str]:
@@ -358,6 +561,13 @@ def index_file(rec: dict, force: bool = False) -> dict:
         return meta_from_record({**rec, "pages": 1, "chars": 0, "chunks": 0,
                                  "truncated": False, "index_status": "skipped",
                                  "index_error": ""})
+    if ext not in PARSEABLE_EXT:
+        # 压缩包、老版 .doc、音视频……接收但不解析：这不是错误，界面不该标红
+        db.update_file_index(fid, pages=0, chars=0, chunks=0, truncated=0,
+                             index_status="skipped", index_error="")
+        return meta_from_record({**rec, "pages": 0, "chars": 0, "chunks": 0,
+                                 "truncated": False, "index_status": "skipped",
+                                 "index_error": ""})
     if not force:
         if index_path(rec).is_file() and (rec.get("chunks") or 0) > 0:
             return meta_from_record(rec)
@@ -378,6 +588,10 @@ def index_file(rec: dict, force: bool = False) -> dict:
         tmp.replace(index_path(rec))
         total_pages = _total_pages(rec, ext, len(pages))
         status, err = "ok", ""
+    except BinaryContent as exc:
+        text, chunks, total_pages, truncated = "", [], 0, False
+        status, err = "skipped", ""
+        logger.info("文件 %s（.%s）无可抽取文本：%s", rec["name"], ext, exc)
     except Exception as exc:
         text, chunks, total_pages, truncated = "", [], 0, False
         status, err = "error", str(exc)
@@ -415,7 +629,8 @@ def meta_from_record(rec: dict) -> dict:
     err = rec.get("index_error") or ""
     parsed = min(PDF_MAX_PAGES, pages) if ext == "pdf" else chunks
     if status == "skipped":
-        notice = f"✅ 文件 {rec['name']} 已接收，图片文件无需解析"
+        notice = (f"✅ 文件 {rec['name']} 已接收，图片文件无需解析" if ext in IMAGE_EXT
+                  else f"✅ 文件 {rec['name']} 已上传，暂不支持预览")
     elif status == "error":
         notice = f"⚠️ 文件 {rec['name']} 已接收，但解析失败：{err}"
     elif ext == "pdf":

@@ -40,7 +40,6 @@ const MODEL_OPTS: { id: 'auto' | 'fast' | 'big'; label: string; desc: string }[]
 const MAX_ATTACH = 5;
 /** 一次点 10 个文件也要能并行推进，但不如全部并发：索引在服务端是 CPU 活 */
 const CONCURRENCY = 2;
-const ACCEPT = '.txt,.md,.csv,.json,.tex,.pdf,.docx';
 
 interface UpTask {
   key: string;
@@ -124,10 +123,13 @@ export default function Composer({
     const picked: UpTask[] = [];
     let skipped = 0;
     for (const file of files.slice(0, room)) {
-      const ext = `.${(file.name.split('.').pop() || '').toLowerCase()}`;
-      if (!ACCEPT.split(',').includes(ext)) { skipped += 1; continue; }
       if (file.size > maxBytes) {
         onNotice(`「${file.name}」${fmtSize(file.size)} 超过上限 ${fmtSize(maxBytes)}，已跳过。`);
+        skipped += 1;
+        continue;
+      }
+      if (file.size === 0) {
+        onNotice(`「${file.name}」是空文件，已跳过。`);
         skipped += 1;
         continue;
       }
@@ -138,10 +140,10 @@ export default function Composer({
       });
     }
     if (!picked.length) {
-      onNotice(skipped ? '没有可上传的新文件（类型不支持、超限或已添加）。' : '没有选择文件。');
+      onNotice(skipped ? '没有可上传的新文件（超过大小上限、空文件或已添加）。' : '没有选择文件。');
       return;
     }
-    if (skipped) onNotice(`已跳过 ${skipped} 个文件（类型不支持、超过 ${fmtSize(maxBytes)} 或已在附件中）。`);
+    if (skipped) onNotice(`已跳过 ${skipped} 个文件（超过 ${fmtSize(maxBytes)}、空文件或已在附件中）。`);
     setUploads(prev => [...prev, ...picked]);
   };
 
@@ -282,6 +284,8 @@ export default function Composer({
             );
           })}
           {lastNotice && <div className="attach-notice">{lastNotice}</div>}
+          {/* 能不能解析由后端判定，这里不预告类型限制，只说明判定口径 */}
+          <div className="attach-notice">支持选择任意文件，服务端处理能力以实际上传结果为准。</div>
         </div>
         <textarea
           className="composer-input"
@@ -293,11 +297,11 @@ export default function Composer({
         />
         {dragging && <div className="drop-hint">松开即添加为附件（仅上传，不写入正文）</div>}
         <div className="composer-toolbar">
-          <button className="tool-btn" type="button" title="上传文本 / PDF 文件作为附件（可多选）"
+          <button className="tool-btn" type="button" title="选择任意文件作为附件（可多选）"
                   onClick={() => fileRef.current?.click()}>
             <Icon name="clip" size={16} />
           </button>
-          <input ref={fileRef} type="file" accept={ACCEPT} multiple hidden onChange={onFiles} />
+          <input ref={fileRef} type="file" multiple hidden onChange={onFiles} />
           <button className="tool-btn" type="button" title="从文献库选择文件作为附件"
                   onClick={() => setPickerOpen(true)}>
             <Icon name="folder" size={16} />

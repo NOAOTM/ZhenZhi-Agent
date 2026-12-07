@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileMeta, JobKind, artifactUrl, listFiles, uploadFile } from '@/lib/api';
+import { FileMeta, JobKind, artifactUrl, isReadableDoc, listFiles, uploadFile } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
@@ -36,8 +36,6 @@ const CFG: Record<SkillKind, {
   },
 };
 
-const DOC_EXTS = ['pdf', 'txt', 'md'];
-
 export default function SkillRunner({ kind }: { kind: SkillKind }) {
   const cfg = CFG[kind];
   const { jobs, start, cancel, restoreLatest } = useJobs();
@@ -55,7 +53,8 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
 
   useEffect(() => {
     if (cfg.mode !== 'doc') return;
-    listFiles().then(fs => setFiles(fs.filter(f => DOC_EXTS.includes(f.ext)))).catch(() => {});
+    // 候选列表按「正文抽得出来」筛，不再只看 pdf/txt/md；上传本身不设类型门槛
+    listFiles().then(fs => setFiles(fs.filter(f => isReadableDoc(f.ext)))).catch(() => {});
   }, [cfg.mode]);
 
   useEffect(() => {
@@ -146,12 +145,13 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
               <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传新文献'}
               <input
                 type="file"
-                accept=".pdf,.txt,.md"
                 style={{ display: 'none' }}
                 disabled={uploading}
                 onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }}
               />
             </label>
+            {/* 类型能不能解析由后端判定，前端不预告支持范围 */}
+            <div className="chat-notice">支持选择任意文件，服务端处理能力以实际上传结果为准。</div>
             {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
             <div className="skill-field-label">或粘贴全文{fileId ? '（已选择文件时以文件为准）' : ''}</div>
             <textarea

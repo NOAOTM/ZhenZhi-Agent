@@ -55,7 +55,13 @@ export interface Health {
       job_timeout_seconds?: number; node_timeouts?: Record<string, number>;
       job_budget?: Record<string, number>;
     };
-    image?: { backend: string; configured: boolean; timeout_seconds: number; size: string; steps: number };
+    image?: {
+      backend: string; configured: boolean; timeout_seconds: number; size: string; steps: number;
+      /** true = 尺寸/步数被 CPU 红线强制收口，上层传什么都没用 */
+      cpu_capped?: boolean;
+      /** sd-cpp 单队列的实时计数，用于说明「排队」而不是「失败」 */
+      queued_now?: number; done?: number; timeout?: number; error?: number;
+    };
     /** 模块十二：3D 曲面渲染引擎状态（available=false 时接口只回中文错误，不 500） */
     surface3d?: {
       engine: string; backend: string; available: boolean; error: string;
@@ -220,6 +226,21 @@ export const jobStatusLabel = (s: JobStatus): string =>
     : s === 'timeout' ? '超时' : s === 'cancelled' ? '已取消' : '失败';
 
 export interface JobArtifact { kind: string; name: string; url: string }
+
+/** 后端 storage.IMAGE_EXT 的镜像：图片走缩略图/预览，不走文本抽取 */
+export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
+/** 后端 storage.TABLE_EXT 的前端镜像：只有这些扩展名能被解析出行列。
+ * 上传本身不受此限制（任意文件都能传），这里只决定「数据图表/3D 曲面」的候选列表。
+ */
+export const TABLE_EXT = ['csv', 'tsv', 'txt', 'md', 'log', 'json', 'xlsx', 'xlsm', 'xls'];
+/** 后端 PARSEABLE_EXT 去掉图片：正文能被检索引用，才配当「文献」候选 */
+export const DOC_READ_EXT = ['pdf', 'docx', 'txt', 'md', 'csv', 'tsv', 'json', 'tex', 'log',
+  'yaml', 'yml', 'html', 'xml', 'xlsx', 'xlsm'];
+
+export const hasExt = (list: string[], ext: string) =>
+  list.includes((ext || '').toLowerCase().replace(/^\./, ''));
+export const isTableFile = (ext: string) => hasExt(TABLE_EXT, ext);
+export const isReadableDoc = (ext: string) => hasExt(DOC_READ_EXT, ext);
 
 export interface FileMeta {
   id: string; name: string; size: number; ext: string; created_at: number;
@@ -386,6 +407,21 @@ export async function extractFile(id: string): Promise<FileMeta> {
 }
 
 export const fileDownloadUrl = (id: string) => `${API_BASE}/api/files/${id}/download`;
+
+/** 后端解析出的表格结构：列名必须由后端给，XLSX 是 zip+xml，浏览器自己读只会拿到乱码 */
+export interface FileTableMeta {
+  name: string;
+  ext: string;
+  rows: number;
+  columns: string[];
+  truncated: boolean;
+  preview: Record<string, string | number | boolean | null>[];
+}
+
+/** 415/400/422 的 detail 是后端写好的中文原因，直接展示，不静默失败 */
+export async function tableInfo(id: string): Promise<FileTableMeta> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/files/${id}/table`, { cache: 'no-store' }));
+}
 
 /** 附件正文红线：带附件的消息正常只有用户自己敲的字，异常超长即视为正文误入。 */
 const FILE_MSG_LIMIT = 8000;

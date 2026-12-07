@@ -156,15 +156,19 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     breakerRef.current[id] = setTimeout(() => {
       delete breakerRef.current[id];
       if (!aliveRef.current[id]) return;
-      // 话术按 kind 分岔：生图超时要让用户去历史记录/简化描述词，
-      // 「缩短文献篇幅」那套只对长文本任务成立，用在生图上属于误导。
-      const advice = kind === 'image'
-        ? '生成超时，请稍后在历史记录中查看或简化描述词。'
-        : '请缩短文献篇幅或减少联网分析范围后重试。';
-      patch(id, j => (TERMINAL.includes(j.status) ? j : {
-        ...j, status: 'timeout', endedAt: Date.now(),
-        error: j.error || `任务已超过 ${Math.round(limit / 1000)} 秒仍未完成，前端已停止等待。${advice}`,
-      }));
+      patch(id, j => {
+        if (TERMINAL.includes(j.status)) return j;
+        // 话术按任务分岔：生图（含科研绘图）卡在纯 CPU 队列上，
+        // 「缩短文献篇幅」那套只对长文本任务成立，用在生图上属于误导。
+        const imageLike = j.kind === 'image' || j.payload?.module === 'figure';
+        const advice = imageLike
+          ? 'CPU 算力正在排队，请稍后在历史记录中查看'
+          : '请缩短文献篇幅或减少联网分析范围后重试。';
+        return {
+          ...j, status: 'timeout', endedAt: Date.now(),
+          error: j.error || `任务已超过 ${Math.round(limit / 1000)} 秒仍未完成，前端已停止等待。${advice}`,
+        };
+      });
       void cancelJob(id).catch(() => { /* 后端可能已经下线，取消失败不影响停表 */ });
       stop(id);
     }, left);

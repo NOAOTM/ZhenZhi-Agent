@@ -38,7 +38,18 @@ RUN fc-cache -f \
 COPY requirements.txt .
 RUN pip install --no-cache-dir --retries 5 -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
 
+# matplotlib 的字体清单是**带缓存**的：只要 fontList 缓存早于 apt 装字体生成（本机装过新字体、
+# 或镜像分层顺序变动），matplotlib 就永远扫不到 Noto CJK——fc-list 有输出、构建闸门也过了，
+# 图里的中文照样整片口口口，日志零异常。所以 pip 之后必须清缓存。
+RUN rm -rf /root/.cache/matplotlib \
+    && python -c "import matplotlib as m; import shutil; shutil.rmtree(m.get_cachedir(), ignore_errors=True)"
+
 COPY app ./app
+
+# 构建期用 matplotlib 自己的字形表实测一次（get_char_index 回 0 就是没字形），
+# 比 fc-list 更接近真相：族名解析落到 DejaVu 时 fc-list 一样有输出，但图里全是方块。
+# 这一步炸掉镜像就建不出来，用户不会在页面上收到一张豆腐块图。
+RUN python -m app.font_gate
 
 # 容器默认是 POSIX locale：VTK 与 matplotlib 拿到的族名会被截成 ASCII，中文族名匹配不上。
 # PYVISTA_OFF_SCREEN 是全局离屏开关（代码里也显式设了一次，双保险，绝不弹窗）。

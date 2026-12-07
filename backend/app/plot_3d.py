@@ -31,7 +31,12 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import db, storage
+from . import font_gate as _font_gate
 from .auth import current_user
+
+# 字体候选表与字形探针只有一个来源（app.font_gate），docker build 闸门与本模块共用
+_CJK_CANDIDATES = _font_gate.CJK_CANDIDATES
+_GLYPH_SAMPLE = _font_gate.GLYPH_SAMPLE
 
 logger = logging.getLogger("keyan.plot_3d")
 router = APIRouter()
@@ -210,7 +215,13 @@ def status() -> dict:
             "cjk_font": _apply_fonts() if _HAVE_STACK else "",
             # 字体**文件**路径：VTK 只认 add_text(font_file=…)，光有族名不够，
             # 运维拿它一眼判断「镜像里的字体到底被 matplotlib 扫到了没有」（四连验证第 ① 条）
-            "cjk_font_file": _pv_text_font() if (_HAVE_STACK and _HAVE_PV) else "",
+            "cjk_font_file": _pv_text_font() if (_HAVE_STACK and _HAVE_PV) else _cjk_font_file,
+            # 族名对上但 cmap 里没汉字 = 照样口口口，所以必须单列一个「字形表实测」字段；
+            # cache_rebuilt 说明本次是靠丢弃 fontList 缓存才救回来的。
+            "cjk_glyph_ok": _cjk_glyph_ok if _HAVE_STACK else False,
+            "cjk_glyph_sample": _GLYPH_SAMPLE,
+            "font_cache_rebuilt": _font_cache_rebuilt,
+            "font_candidates": list(_CJK_CANDIDATES),
             "views": list(_VIEWS), "exports": list(_EXPORT_FMT),
             "contour_levels": _CONTOUR_LEVELS, "n_colors": _N_COLORS,
             # 插值链的口径也要能在 /health 上核实：改了 .env 却没生效，看这几个字段就知道
@@ -931,6 +942,9 @@ def _pv_text_font() -> str:
     name = _apply_fonts()                       # matplotlib 侧已经扫过一遍，别重复扫
     if not name:
         return ""
+    if _cjk_font_file and Path(_cjk_font_file).is_file():
+        # 扫描阶段已经按字形表验过这个文件真含汉字，VTK 直接复用，不再二次 findfont
+        return _cjk_font_file
     try:
         from matplotlib import font_manager
 
@@ -1436,10 +1450,11 @@ _gate = _Gate()
 
 # 图里的标题/轴标签大概率是中文，容器装了 fonts-noto-cjk 才有字形；
 # 本机或精简镜像里没有时 matplotlib 只会悄悄画豆腐块，所以必须探测并如实告诉用户。
-_CJK_CANDIDATES = ("Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
-                   "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Microsoft YaHei",
-                   "SimHei", "PingFang SC")
+# 候选表与字形探针在 app.font_gate：docker build 的闸门和这里必须问同一个问题。
 _cjk_font: str | None = None
+_cjk_font_file: str = ""
+_cjk_glyph_ok: bool = False
+_font_cache_rebuilt: bool = False
 
 
 _WEIGHT_ALIAS = {"hairline": 0, "thin": 100, "extralight": 200, "ultralight": 200,
@@ -1456,8 +1471,27 @@ def _weight_num(w: Any) -> int:
         return _WEIGHT_ALIAS.get(str(w).strip().lower(), 0)
 
 
-def _pick_cjk() -> str:
-    """挑一个能按 normal 字重解析出来的中文字体，返回名字（空串=没有）。
+def _rebuild_font_list() -> bool:
+    """让 matplotlib 丢掉 fontList 缓存重扫系统字体，返回是否真的重扫过。
+
+    字体装在 pip 之后、或本机在装字体前就渲染过一次，缓存里的 ttflist 就是没有中文；
+    这种失败 fc-list 完全看不出来，只能重扫。_load_fontmanager 是 matplotlib 的私有接口，
+    整段包在 try 里：改名或改签名的最坏结果是维持原状，而不是把渲染搞崩。
+    """
+    global _font_cache_rebuilt
+    try:
+        from matplotlib import font_manager
+        font_manager._load_fontmanager(try_read_cache=False)
+        _font_cache_rebuilt = True
+        logger.warning("matplotlib 字体缓存里没有中文字体，已丢弃 fontList 缓存重扫系统字体")
+        return True
+    except Exception as exc:
+        logger.warning("重扫系统字体失败：%s: %s", type(exc).__name__, exc)
+        return False
+
+
+def _scan_cjk(rebuild: bool = True) -> tuple[str, str]:
+    """扫一个能按 normal 字重解析、且字形表真含汉字的中文字体，返回 (族名, 字体文件)。
 
     只有瘦身字重（如 Noto Sans SC 可变字体的 Thin 实例）时，matplotlib 会打
     "Failed to find font weight normal" 然后悄悄用细体：字形还在，但字重不对。
@@ -1468,26 +1502,26 @@ def _pick_cjk() -> str:
     except Exception as exc:
         logger.warning("扫描系统中文字体失败，按无 CJK 字体处理：%s: %s",
                        type(exc).__name__, exc)
-        return ""
+        return "", ""
 
     def key(p: Any) -> str:
         # findfont 回的是 FontPath（str 子类），和 ttflist 里的 fname 未必同一实例；
         # 统一成小写正斜杠字符串再比，否则路径大小写差异会把可用字体误判成没有。
         return str(p or "").replace("\\", "/").lower()
 
-    by_file: dict[str, set[str]] = {}
-    regular: set[str] = set()
-    for f in font_manager.fontManager.ttflist:
-        by_file.setdefault(key(f.fname), set()).add(f.name)
-        if _weight_num(getattr(f, "weight", 0)) == 400:
-            regular.add(f.name)
-    thin_hit = ""
-    # 探测本身会让 matplotlib 为“只有细字重的可变字体”打 WARNING；结论我们已经自己判定，
-    # 这里把 font_manager 的日志临时提到 ERROR，免得每次渲染前都刷无用告警。
     fm_log = logging.getLogger("matplotlib.font_manager")
     prev_level = fm_log.level
+    # 探测本身会让 matplotlib 为“只有细字重的可变字体”打 WARNING；结论我们已经自己判定，
+    # 这里把 font_manager 的日志临时提到 ERROR，免得每次渲染前都刷无用告警。
     fm_log.setLevel(logging.ERROR)
     try:
+        by_file: dict[str, set[str]] = {}
+        regular: set[str] = set()
+        for f in font_manager.fontManager.ttflist:
+            by_file.setdefault(key(f.fname), set()).add(f.name)
+            if _weight_num(getattr(f, "weight", 0)) == 400:
+                regular.add(f.name)
+        thin_hit: tuple[str, str] = ("", "")
         for name in _CJK_CANDIDATES:
             try:
                 path = font_manager.findfont(
@@ -1497,23 +1531,39 @@ def _pick_cjk() -> str:
                 continue
             if name not in by_file.get(key(path), ()):
                 continue                        # 解析到了别的字体文件，等于没装
+            if not _font_gate.glyph_covers(path):
+                continue                        # 族名对上了但 cmap 里没汉字，照样是方块
             if name in regular:
-                return name
-            thin_hit = thin_hit or name
+                return name, str(path)
+            thin_hit = (name, str(path))
+        if thin_hit[0]:
+            return thin_hit
     finally:
         fm_log.setLevel(prev_level)
-    return thin_hit
+    if rebuild:
+        # 一个都没扫到最常见的成因就是缓存陈旧，重扫一次再试（只试一次，不递归）
+        if _rebuild_font_list():
+            return _scan_cjk(rebuild=False)
+    return "", ""
 
 
 def _apply_fonts() -> str:
-    """把系统里真实存在的中文字体排到 sans-serif 队首，返回用到的字体名（空串=没有）。"""
-    global _cjk_font
+    """把系统里真实存在、且字形表含汉字的中文字体排到 sans-serif 队首，返回用到的字体名。"""
+    global _cjk_font, _cjk_font_file, _cjk_glyph_ok
     if _cjk_font is None:
-        _cjk_font = _pick_cjk()
+        _cjk_font, _cjk_font_file = _scan_cjk()
+        _cjk_glyph_ok = bool(_cjk_font)
         if not _cjk_font:
-            logger.error("未找到中文字体（容器需安装 fonts-noto-cjk），"
+            logger.error("未找到中文字体（容器需安装 fonts-noto-cjk 并重建镜像，"
+                         "matplotlib 的 fontList 缓存也要清），"
                          "3D 曲面图的中文标题与轴标签会显示为方框")
-    plt.rcParams["font.sans-serif"] = ([_cjk_font] if _cjk_font else []) + ["DejaVu Sans"]
+    # 队首放探测到的族，后面仍补齐整张候选表：matplotlib 自己会按序回退，
+    # 万一某个进程里 rcParams 被别的库改过，候选链还在而不是只剩一个 DejaVu。
+    chain: list[str] = []
+    for cand in ((_cjk_font,) if _cjk_font else ()) + _CJK_CANDIDATES + ("DejaVu Sans",):
+        if cand and cand not in chain:
+            chain.append(cand)
+    plt.rcParams["font.sans-serif"] = chain
     plt.rcParams["axes.unicode_minus"] = False
     # 负号必须关 unicode：默认用 U+2212 渲染，中文字体族里常常没有这个字形，
     # 表现是「-0.968」显示成方块，而且日志一条都不报。

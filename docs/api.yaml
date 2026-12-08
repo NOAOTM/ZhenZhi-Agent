@@ -123,7 +123,7 @@ paths:
                           watchdog_period_seconds: { type: integer }
                           job_idle_seconds: { type: integer, description: 连续无进度事件多久判僵尸 }
                           node_timeouts: { type: object, description: search/retrieve/reason/diagram/export 各自的秒数上限 }
-                          job_budget: { type: object, description: 每个 kind 的整任务熔断预算（秒） }
+                          job_budget: { type: object, description: 每个 kind 的整任务熔断预算（秒）。键 = jobs.KINDS ∪ jobs.SUB_BUCKETS，含 figure / inspiration-drill 这两个由 budget_kind 换出来的子桶，不是手抄名单 }
                       image:
                         type: object
                         description: |

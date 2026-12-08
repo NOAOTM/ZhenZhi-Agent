@@ -110,3 +110,6 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
    `Settings.job_budget()`（[backend/app/config.py](file:///D:/Backup/Python/Competition/backend/app/config.py)）。
    这是三张各写各的表，漂一个名字看门狗就按缺省算预算，会把正常在跑的任务当僵尸回收；
    `test_every_step_id_has_a_node_timeout` 就是拦这个的。
+   新增预算子桶（如 `inspiration-drill`）时要一并加进 `jobs.SUB_BUCKETS`——
+   `/health` 的 `limits.job_budget` 现在从 `KINDS ∪ SUB_BUCKETS` 生成，不再手抄名单，
+   漏抄会让排障的人对着 /health 以为深挖档走的是整档预算。

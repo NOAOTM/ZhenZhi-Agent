@@ -192,11 +192,10 @@ async def health():
                               "job_idle_seconds": settings.job_idle_seconds,
                               "job_timeout_seconds": settings.job_timeout_seconds,
                               "node_timeouts": settings.node_timeouts(),
+                              # 直接从 KINDS + SUB_BUCKETS 取，不再手抄一遍名单：
+                              # 上一版抄漏过 inspiration-drill，排障时对着 /health 以为深挖档走整档预算
                               "job_budget": {k: round(settings.job_budget(k)) for k in
-                                             ("chat", "figure", "image", "surface3d",
-                                              "research", "lit-guide",
-                                              "knowledge-front", "food", "inspiration",
-                                              "chart", "dataflow")}},
+                                             sorted(jobs.KINDS | set(jobs.SUB_BUCKETS))}},
                    "image": image_gen.status(),
                    "excel": storage.excel_settings(),
                    "research": {"mode": settings.research_mode,

@@ -98,6 +98,28 @@ def test_drill_uses_its_own_budget_but_keeps_its_kind() -> None:
         "整档多一次结构化补全与配图，预算不该比深挖档还小"
 
 
+def test_health_lists_every_budget_bucket(client, monkeypatch) -> None:
+    """/health 的预算表必须等于 KINDS ∪ SUB_BUCKETS。
+
+    它以前是手抄的一份名单，抄漏 inspiration-drill 之后，排障的人只能看见整档 885s，
+    以为深挖档没换预算——而 /status 里明明回的是 555s。两张表得由一张说了算。
+    """
+    from app import main as main_mod
+    from app.jobs import KINDS, SUB_BUCKETS
+
+    class _Llm:
+        async def health(self):
+            return {"ok": True, "llm": {"adapter": "mock", "model": "mock", "ok": True}}
+
+    # 本文件的 client 故意把 state.llm 置空（create_job 只看 request.app.state.llm），
+    # 这里要真走一遍 /health，所以临时挂个哑对象
+    monkeypatch.setattr(main_mod.app.state, "llm", _Llm(), raising=False)
+    r = client.get("/health")
+    assert r.status_code == 200, r.status_code
+    got = set(r.json()["config"]["limits"]["job_budget"])
+    assert got == set(KINDS) | set(SUB_BUCKETS), got ^ (set(KINDS) | set(SUB_BUCKETS))
+
+
 # ---------------------------------------------------------------------- run_doc
 
 def _patch_llm(monkeypatch, content: str) -> list[dict]:

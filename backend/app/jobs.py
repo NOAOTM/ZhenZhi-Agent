@@ -1631,6 +1631,11 @@ def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
     dataflow.configure(settings)
 
 
+# 不是合法 kind、但确实占一档预算的子桶：由 budget_kind 换出来，健康检查要一起列出来，
+# 否则排障时对着 /health 找不到 inspiration-drill，会以为深挖档走的是整档预算。
+SUB_BUCKETS = ("figure", "inspiration-drill")
+
+
 def budget_kind(kind: str, payload: dict | None) -> str:
     """科研绘图复用 kind=chat，但要多等一次意图判定 + 一张纯 CPU 慢图，预算必须换档。
 

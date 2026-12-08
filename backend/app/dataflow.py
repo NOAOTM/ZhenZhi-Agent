@@ -378,7 +378,10 @@ def _dec(raw: Any) -> Decimal | None:
         s = s[:-1].strip()
     m = _DEC_RE.match(s)
     if not m:
-        return None
+        # 摘掉单位尾巴再试一次（"12.5 MPa"）：绘图侧早已认这种写法，
+        # 两边口径不同就会出现「3D 能画、数据编排说没有数值列」。
+        f = excel_tool.to_number(raw)
+        return None if f is None else Decimal(repr(f))
     d = Decimal(s)
     return d / Decimal(100) if pct else d
 
@@ -550,6 +553,16 @@ class FieldStat:
     maximum: Decimal | None = None
     monotonic_up: bool = False
 
+    def filled_numeric_share(self) -> float:
+        """判据用的比例：分母只算**非缺失**格子，与 `excel_tool.numeric_columns` 同一口径。
+
+        `to_dict()` 里的 `numeric_ratio` 是「整列有多少格子是数」，那是给诊断看的；
+        拿它当数值列判据就会出现「稀疏但干净的列在 3D 通道能画、在 IR 里被判 mixed」，
+        用户侧的症状依旧是一边出图一边报「没有可用的数值列」。
+        """
+        filled = self.count - self.missing
+        return (self.numeric / filled) if filled > 0 else 0.0
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name, "index": self.index, "count": self.count,
@@ -613,7 +626,7 @@ def _role_of(st: FieldStat, row_count: int) -> tuple[str, str]:
         if st.distinct <= max(8, int(row_count * 0.2)):
             return "category", "文本列且基数低，适合当分类轴"
         return "text", "文本列基数高，直接作图读不出东西"
-    if st.numeric < st.count * 0.6:
+    if st.filled_numeric_share() < excel_tool.MIN_NUMERIC_SHARE:
         return "mixed", "数值与文本混杂，按文本处理更安全"
     if st.monotonic_up and st.distinct == st.count and st.max_decimals == 0 \
             and st.minimum is not None and st.minimum >= 0:
@@ -660,7 +673,7 @@ def rows_to_ir(*, rows: list[dict[str, Any]], head: list[str], source: dict[str,
             "axis_label": axis_label,
             "role": role,
             "role_reason": why,
-            "dtype": ("number" if st.numeric and st.numeric >= st.count * 0.6
+            "dtype": ("number" if st.numeric and st.filled_numeric_share() >= excel_tool.MIN_NUMERIC_SHARE
                       else "empty" if st.missing == st.count else "string"),
             "precision": {"max_decimals": st.max_decimals, "max_sig_digits": st.max_sig,
                           "kept": "raw_text"},

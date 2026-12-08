@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import dataflow, db, diagrams, formula_executor, image_gen, local_plot, plot_3d, storage
+from . import dataflow, db, diagrams, excel_tool, formula_executor, image_gen, local_plot, plot_3d, storage
 from . import ppt_generator
 from .agent.prompts import formula_code_messages
 from .agent.research_graph import RunCtx, run_research
@@ -723,16 +723,27 @@ async def _figure_intent(jid: str, service, message: str, has_csv: bool,
 
 
 def _auto_cols(rows: list[dict]) -> tuple[str, str] | None:
-    """给「把这份数据画成折线图」自动选列：优先文本列当 X，第一个全数值列当 Y。"""
+    """给「把这份数据画成折线图」自动选列：优先文本列当 X，第一个数值列当 Y。
+
+    数值列的判据是「过半格子能转成数字」（`excel_tool.MIN_NUMERIC_SHARE`），不是整列干净：
+    真实表格里的脚注行、零星空缺、`290 K` 这类带单位写法太常见，逐格全过会把明明有数据的
+    列判成文本，用户侧的症状就是「大模型提取到了数值，底层说没找到可用的数值列」。
+    """
     cols = [c for c in (rows[0].keys() if rows else []) if c]
     if not cols:
         return None
 
-    def is_num(c: str) -> bool:
-        vals = [_num(r.get(c)) for r in rows]
-        return any(v is not None for v in vals) and all(v is not None for v in vals)
-
-    num = [c for c in cols if is_num(c)]
+    num = excel_tool.numeric_columns(rows, cols)
+    # 判定过程必须能从日志复原：列名与比例是结构信息，原值只在 debug 级给（用户数据默认不落日志）
+    report = excel_tool.column_report(rows, cols)
+    logger.info("[TABLE] 解析出的真实数值列: %s ｜ 各列可转数比例: %s",
+                num or "无",
+                "；".join(f"{r['column']}={r['numeric']}/{r['probed']}"
+                          f"（首个文本格 {r['first_text_cell'] or '无'}）" for r in report))
+    if logger.isEnabledFor(logging.DEBUG):
+        for i, r in enumerate(rows[:3]):
+            logger.debug("[TABLE] DataFrame 前 %d 行原值: %s", i + 1,
+                         {c: str(r.get(c))[:24] for c in cols})
     if not num:
         return None
     txt = [c for c in cols if c not in num]
@@ -1473,10 +1484,11 @@ async def run_ppt(jid: str, p: dict, service) -> None:
 
 
 def _num(v: str) -> float | None:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
+    """单元格 → float，收不了返回 None。判据与 3D 曲面、数据编排共用 `excel_tool.to_number`：
+    千分位、全角数字、`290 K` 这类单位尾巴都算数——各处各写一套 float() 迟早漂，
+    漂出来的症状是「同一个文件折线图能画、3D 说没有数值列」。
+    """
+    return excel_tool.to_number(v)
 
 
 _FONT_STACK: list[str] | None = None
@@ -1689,11 +1701,9 @@ def _surface_rows(text: str) -> list[dict]:
     cells = split(head)
 
     def is_num(s: str) -> bool:
-        try:
-            float(s)
-            return True
-        except (TypeError, ValueError):
-            return False
+        # 用同一个宽松口径：首行写成 1,200 这类千分位时，严格 float() 会把数据当成表头，
+        # 列名就成了「1,200」，整张表还少一行数据。
+        return _num(s) is not None
 
     if len(cells) >= 3 and all(is_num(c) for c in cells):
         header = [f"列{i + 1}" for i in range(len(cells))]
@@ -2238,16 +2248,25 @@ async def run_chart(jid: str, p: dict, service) -> None:
     kind = p.get("chart_type", "line")
     if kind not in {"line", "bar", "scatter", "pie"}:
         raise ValueError(f"未知图表类型：{kind}")
-    ys = [_num(r[y_col]) for r in rows]
-    if any(v is None for v in ys):
-        raise ValueError(f"列「{y_col}」含非数值，无法绘图")
-    xs_raw = [r[x_col] for r in rows]
+    ys_all = [_num(r[y_col]) for r in rows]
+    # 逐行配对再筛：含单位、脚注、空缺的行整行不参与，而不是让「跳过空值」把 X/Y 拉错位
+    pairs = [(r[x_col], v) for r, v in zip(rows, ys_all) if v is not None]
+    skipped = len(rows) - len(pairs)
+    if len(pairs) < 2:
+        raise ValueError(f"列「{y_col}」{len(rows)} 行里只有 {len(pairs)} 行是数字，"
+                         f"至少需要 2 行才能成图；请确认该列没有整列混入单位或文字，"
+                         f"或改选其它 Y 列（可用列：{', '.join(cols)}）")
+    xs_raw = [a for a, _ in pairs]
     xs_num = [_num(v) for v in xs_raw]
+    if skipped:
+        emit(jid, {"type": "notice",
+                   "message": f"「{y_col}」有 {skipped} 行不是数字（单位、脚注或空缺），"
+                              f"这些行未参与绘图，实际用了 {len(pairs)} 行。"})
     tr.start("plot")
     png = await run_in_threadpool(
         _chart_png, kind, p.get("title") or f["name"], x_col, y_col, xs_raw, xs_num,
-        [float(v) for v in ys])
-    tr.finish("plot", f"{len(rows)} 个点")
+        [float(v) for _, v in pairs])
+    tr.finish("plot", f"{len(pairs)} 个点" + (f"（跳过 {skipped} 行）" if skipped else ""))
     tr.start("export")
     url = storage.write_artifact(jid, "chart.png", png)
     emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url})
@@ -2255,7 +2274,7 @@ async def run_chart(jid: str, p: dict, service) -> None:
     note = _emit_local_script(jid, lambda: local_plot.chart_script(
         file_name=str(f["name"]), ext=str(f["ext"]), x_field=x_col, y_field=y_col,
         x_label=x_col, y_label=y_col, chart_type=kind,
-        title=str(p.get("title") or f["name"]), rows_total=len(rows), rows_used=len(rows)))
+        title=str(p.get("title") or f["name"]), rows_total=len(rows), rows_used=len(pairs)))
     tr.finish("export", "chart.png" + (" + local_plot_script.py" if note else ""))
     tr.close(terminal=True)
     emit(jid, {"type": "done", "model": "matplotlib", "status": "ok"})

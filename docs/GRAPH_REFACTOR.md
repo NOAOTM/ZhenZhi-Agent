@@ -95,7 +95,7 @@ plan ──子问题──▶ search（主问题 + 每个子问题各一次，�
 |---|---|---|
 | 拆题/补写让任务变慢或变贵 | `RESEARCH_MODE=fast` | 升级前五节点链路 |
 | Tavily 额度或网络出问题 | `TAVILY_API_KEY=`（留空） | 只分析上传文献，不联网 |
-| 表格出图与升级前不一致 | `EXCEL_PARSER=stdlib` | 内置解析器 |
+| 表格出图与升级前不一致 | `EXCEL_PARSER=stdlib` | 内置解析器（只回滚「格子里放什么」；表头行与数值列判据两档共用，见 EXCEL_MIGRATION §4.1） |
 | PDF 目录页码看着错位 | `REPORT_PREFACE=false` | 升级前首页版式（连附录一起关） |
 | WeasyPrint 排版异常 | `PDF_ENGINE=matplotlib` | 纯 matplotlib 文本排版 |
 

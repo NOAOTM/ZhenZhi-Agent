@@ -71,6 +71,15 @@
   不做数字格式近似（`display_value.checked=false` + 原因）——显示值≠真实值，含糊不得。
 - **合并单元格 / 多级表头**显式落在 `quality`，查过才写 `checked: true`；`.xls` 是 BIFF 二进制就写「未解析」。
   未检查 ≠ 没有问题，这个区别在 `quality_extra` 的默认值里体现。
+- **`_dec` 与绘图层共用 `excel_tool.to_number`**：`_DEC_RE` 认不得的写法（`12.5 MPa`、`290 K`、
+  全角 `４２`、`1 204`）先按数值部分收下，避免「3D 曲面能画、数据编排说 IR 里没有可用的数值列」这种
+  两层判据漂移。代价要说清：**带单位尾巴的格子走 float**（`Decimal(repr(f))`），不像纯数字那条路
+  保精确；`%` / `‰` 与纯数字同一折算。单元格原文照旧存在 `rows` 与 `series.raw` 里，
+  要逐位核对永远看得到。
+- **数值列的门槛与非缺失分母**（`FieldStat.filled_numeric_share()`）：`dtype=="number"` 与
+  `role!="mixed"` 都按「**非缺失格子里 ≥50% 能转成数**」判，和 `excel_tool.MIN_NUMERIC_SHARE` 同一个常数。
+  以前是「全部行数的 60%」，于是 30 行缺 16 行的稀疏列在 IR 里是 `mixed`（画不了）、在 3D 通道里是数值列（能画）。
+  `profile.numeric_ratio` 仍然除以**全部行数**——那是给人看的诊断数，不是判据，两者故意不一样，别把它当阈值读。
 
 ## 4 spec：聚合、排序、轴、缺失、可复现
 

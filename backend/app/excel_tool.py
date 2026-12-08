@@ -14,6 +14,8 @@
    所以策略必须可配：`formula_policy="value"|"formula"`，两种不许静默混用。
 2. 列名规则刻意复刻标准库那一份（先删空行再定表头、空表头补 `列N`、重名后者覆盖前者），
    而不是采用 pandas 的 `A / A.1` 去重。改了去重方式就等于改了用户看到的列名。
+   「哪一行是表头」两边共用 `pick_header_row`——合并标题行占掉第一行时，
+   真实列名会掉进数据行，两条路径必须一起认，否则换一档解析列名就变了。
 3. 返回的每个值都必须是 JSON 可序列化的 Python 原生标量（`str/int/float/bool/None`），
    绝不把 `DataFrame`、`Series`、`numpy` 标量或 `Workbook` 交给调用方或图状态。
 """
@@ -23,6 +25,8 @@ import csv
 import io
 import logging
 import math
+import re
+import unicodedata
 import zipfile
 from datetime import date, datetime, time
 from pathlib import Path
@@ -178,6 +182,175 @@ def _blank_row(row: Any) -> bool:
     return True
 
 
+# ------------------------------------------------------- 数值列判定（绘图侧唯一口径）
+
+# 一列里能被收成数字的格子占多少，这列就算数值列。**定在 0.5 而不是逐格全过**：
+# 真实表格的数值列里混脚注行、带单位单元格、空值是常态，逐格判定的症状是
+# 「大模型明明认出了这列，底层回答没有可用的数值列」——数据在，渲染却被拒了。
+MIN_NUMERIC_SHARE = 0.5
+
+# 表头最多往前找几行：合并标题 + 说明 + 空行，正经导出很少超过 4 行，留点余量。
+HEADER_SCAN_ROWS = 10
+
+# 与 dataflow._MISSING_TOKENS 同一批空值写法（那边为 IR 保留，这里为画图判定）。
+_MISSING_TEXT = {"", "-", "--", "—", "n/a", "na", "null", "none", "nan", "#n/a", "#value!",
+                 "#div/0!", "#ref!", "#name?", "无", "空", "缺失", "待定"}
+# 允许挂在数字后面的单位尾巴：只认拉丁单位、度数、括号与比号。**故意不含中日韩字**，
+# 否则「第3组」「5折」会被当成数值列，把分类变量画成连续量比不画更糟。
+_UNIT_TAIL_RE = re.compile(r"^[A-Za-z°℃%‰/·*\-–—\s()（）\[\]]{1,14}$")
+_LEAD_NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_APPROX_RE = re.compile(r"^[≈~～><≥≤约]+")
+
+
+def to_number(raw: Any) -> float | None:
+    """单元格 → float，收不了返回 None（绝不折算成 0）。
+
+    与 `dataflow._dec` 的分工要说清：那边为 IR 保留小数位与有效数字（Decimal），
+    这边只服务画图，因此允许两件 `_dec` 不做的事——摘掉「290 K」这类已知单位尾巴
+    （单位由轴标签单独承载）、把全角数字与千分位先归一化。两边都判不出来的格子，
+    才是真的文本。
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        f = float(raw)
+        return f if math.isfinite(f) else None
+    s = unicodedata.normalize("NFKC", str(raw)).strip()
+    if not s or s.lower() in _MISSING_TEXT:
+        return None
+    s = _APPROX_RE.sub("", s)
+    # 千分位与手写空格分组：1,204.5 / 1 204 → 1204.5 / 1204
+    s = s.replace(",", "").replace(" ", "")
+    try:
+        f = float(s)
+    except ValueError:
+        m = _LEAD_NUM_RE.match(s)
+        if not m:
+            return None
+        tail = s[m.end():]
+        if not tail or not _UNIT_TAIL_RE.match(tail):
+            return None
+        try:
+            f = float(m.group(0))
+        except ValueError:
+            return None
+        if "%" in tail:
+            f /= 100.0
+        elif "‰" in tail:
+            f /= 1000.0
+    return f if math.isfinite(f) else None
+
+
+def numeric_share(values: Any) -> float:
+    """一批单元格里能被 `to_number` 收下的比例；空集合返回 0，别让除零冒充「全是数值」。"""
+    vals = list(values)
+    if not vals:
+        return 0.0
+    return sum(1 for v in vals if to_number(v) is not None) / len(vals)
+
+
+def column_series(rows: list[dict], name: str) -> list[float | None]:
+    """整列按 `to_number` 收成 float，收不下的位置留 None（下标仍与行对齐）。"""
+    return [to_number(r.get(name)) for r in rows]
+
+
+def numeric_columns(rows: list[dict], names: list[str] | None = None, *,
+                    min_share: float = MIN_NUMERIC_SHARE) -> list[str]:
+    """按「可转数比例」挑数值列，保住用户原始的列名。
+
+    分母只算**有内容**的格子：一列里零星空缺是常态，把空格也计进分母，
+    一张 30 行、缺 16 行的稀疏列就会被判成文本列，而它恰恰是用户想画的那根。
+    """
+    cols = [c for c in (names or (list(rows[0].keys()) if rows else [])) if c]
+    out: list[str] = []
+    for c in cols:
+        filled = [r.get(c) for r in rows if not is_blank_cell(r.get(c))]
+        if filled and numeric_share(filled) >= min_share:
+            out.append(c)
+    return out
+
+
+def _fingerprint(raw: Any) -> str:
+    """单元格的**形状**指纹：数字位/字母/汉字/符号，绝不落原值。
+
+    日志里要的是「为什么这列没被判成数值」，不是用户的数据——`290 K` 与
+    `1,204.5` 的指纹就足够定位问题，而原值进日志属于越界。
+    """
+    s = "" if raw is None else str(raw)
+    if not s.strip():
+        return "空"
+    cls = "".join("9" if ch.isdigit() else "." if ch in ".,-" else
+                  "A" if ch.isascii() and ch.isalpha() else
+                  "_" if ch.isspace() else "C" if ord(ch) > 0x2E80 else "?"
+                  for ch in s[:16])
+    return f"{len(s)}字[{cls}]"
+
+
+def column_report(rows: list[dict], names: list[str] | None = None, *,
+                  probe: int = 25) -> list[dict]:
+    """每列的判定依据（供 logger.info）：比例、取样的第一个收不进来的格子长什么样。
+
+    `probe` 限制每列实际检查多少格——20k 行的表不必每格都试，前 probe 行的构成
+    足以决定 0.5 这条线，而且这才是渲染真正会用到的那批行。
+    """
+    cols = [c for c in (names or (list(rows[0].keys()) if rows else [])) if c]
+    out: list[dict] = []
+    for c in cols:
+        vals = [r.get(c) for r in rows[:probe]]
+        filled = [v for v in vals if not is_blank_cell(v)]
+        bad = next((v for v in filled if to_number(v) is None), None)
+        out.append({"column": c, "probed": len(filled),
+                    "numeric": sum(1 for v in filled if to_number(v) is not None),
+                    # 分母与 numeric_columns 必须是同一件事，否则日志里的比例和实际判定对不上
+                    "share": round(numeric_share(filled), 3),
+                    "blank": len(vals) - len(filled),
+                    "first_text_cell": _fingerprint(bad) if bad is not None else ""})
+    return out
+
+
+def pick_header_row(rows: list[list[Any]]) -> int:
+    """找真正的表头行下标，找不到回 0（= 升级前的行为，绝不猜出新表头）。
+
+    合并标题行是最常见的一类误判：`A1:C1` 合并写「表1 …」，pandas 只给 A 列值，
+    于是列名变成「表1 …」+「列2」「列3」，而 `温度 T (K)` 掉进了数据行——
+    模型报出的轴名在列里根本不存在，数值列也一列都凑不齐。判据取三条同时成立：
+
+    1. 这一行有足够多非空格子（标题行通常只有 1 格）；
+    2. 它自己不像数据行（可转数比例低于 `MIN_NUMERIC_SHARE`）；
+    3. 它下面几行里至少有一行是数值主导的——证明「这行之后才是数据」。
+    """
+    width = max((len(r) for r in rows), default=0)
+    if width < 2 or len(rows) < 3:
+        return 0
+
+    def filled(row: list[Any]) -> list[str]:
+        return [t for t in (_scalar_to_text(c) for c in row) if t.strip()]
+
+    for i in range(min(len(rows) - 1, HEADER_SCAN_ROWS)):
+        cells = filled(rows[i])
+        if len(cells) < max(2, math.ceil(width * 0.6)):
+            continue
+        if numeric_share(cells) >= MIN_NUMERIC_SHARE:
+            continue
+        if any(numeric_share(filled(r)) >= MIN_NUMERIC_SHARE for r in rows[i + 1:i + 4]):
+            return i
+    return 0
+
+
+def is_blank_cell(raw: Any) -> bool:
+    """这一格是不是「没有数据」：空白，或 `-` / `N/A` / `无` 这类占位写法。
+
+    只给**数值列比例**当分母用，不参与删行——`_blank_row` 刻意不把 "-" 当空行，
+    那是用户真写了内容。两者口径不同是故意的，别合并。
+    """
+    if raw is None:
+        return True
+    if isinstance(raw, float) and math.isnan(raw):
+        return True
+    s = str(raw).strip().lower().replace("﻿", "")
+    return not s or s in _MISSING_TEXT
+
+
 def _normalize(grid: list[list[Any]], *, native: bool, max_cell: int,
                max_rows: int) -> tuple[list[list[Any]], bool]:
     """删空行 → 限行数 → 补齐行宽 → 逐格收型。
@@ -284,9 +457,14 @@ def sheet_rows(path: str | Path, *, sheet: str | int | None = None, ext: str = "
 
 
 def _header_and_rows(rows: list[list[Any]]) -> tuple[list[str], list[list[Any]]]:
-    """表头与列名规则完全照抄 storage.table_rows：空表头补 `列N`、重名后者覆盖前者。"""
-    head = [(str(c) or f"列{i + 1}").strip() for i, c in enumerate(rows[0])]
-    return head, rows[1:]
+    """表头与列名规则与 `storage._sheet_to_dicts` 逐字一致。
+
+    两条解析路径共用 `pick_header_row`，列名规则也一样（空表头补 `列N`、重名后者覆盖前者）。
+    判据只能改那一处：各写各的，同一张表在 stdlib / pandas 两档就会拿到不同列名。
+    """
+    i = pick_header_row(rows)
+    head = [(str(c) or f"列{j + 1}").strip() for j, c in enumerate(rows[i])]
+    return head, rows[i + 1:]
 
 
 def table_rows(path: str | Path, ext: str, *, sheet: str | int | None = None,

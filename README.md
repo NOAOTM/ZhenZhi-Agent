@@ -306,7 +306,7 @@ scripts\doctor.bat
 
 ```bat
 pip install -r requirements-dev.txt
-python -m pytest                                  :: 409 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
+python -m pytest                                  :: 467 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
 cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模型收敛" --mock --no-web --out ..\cli-out
 :: 期望：退出码 0，..\cli-out 下有 report.md 与 report.pdf（封面→目录→正文→参考文献→两个附录）
 ```

@@ -130,6 +130,10 @@ curl -s localhost:8100/health | python -m json.tool
 | `docker build` 挂在 `BUILD FAILED: 镜像里没有任何中文字体` | 构建日志里 `fc-list :lang=zh` 的输出 | 这是刻意留的构建期闸门：字体没装成功就**不许**出镜像，否则用户只会收到一张豆腐块图且日志零异常。检查 `fonts-noto-cjk` 是否被镜像源/代理挡下，或换字体族后重新 `fc-cache -f` |
 | DataFlow 报「改后缀伪装」 | `chart.json` 的 `ir.security.detected_mime` 与 `mime_evidence` | 真是用户改错了后缀（常见：把 xlsx 改名成 csv）→ 让他改回来；真是我们判错 → 只有在这种情况下才动 `_SIGNATURES`/`expected_mime`，别放宽校验 |
 | DataFlow 出图点数比行数少 | `spec.aggregate.grouped` 与 `spec.missing` | `aggregate=none` 才逐行出点；饼图按定义强制按类别合并求和（note 里写明了）。缺失点以 null 存在 option 里、PNG 中被跳过并公告数量 |
+| 模型报出了轴名，前端却说「没找到可用的数值列」 | 后端日志 `[TABLE] 解析出的真实数值列:` 那一行（含每列 `能转数/非空格子` 比例与首个文本格的指纹） | 判据是**非空格子里过半能转成数字**（`excel_tool.MIN_NUMERIC_SHARE=0.5`），不是整列干净。列被拒只有三种真原因：① 能转数的行数 <4（`plot_3d.MIN_POINTS`）② 过半是文本（`第3组`、`2025-03-04` 这种）③ 列名压根对不上，即下一条的表头问题。千分位 `1,204.5`、全角 `４２`、单位尾巴 `290 K`、`≈290`、`35%` 现在都收；**别为了一张图把 `float()` 改回逐格全过**——那正是这次的症状 |
+| xlsx 有数据但列名是「表1 …」+「列2」「列3」 | 后端日志 `[SURFACE] N 行 · 数值列 …`；`storage.table_rows` 返回的 keys | 合并标题行占了第一行，真表头掉进了数据行。表头由 `excel_tool.pick_header_row` 嗅探（三条件同时成立才换行），xlsx 两档与 CSV 共用同一个函数。若仍是旧症状，说明跑的是修复前的镜像；空行已由 `dropna(how='all')` 同义的过滤剔掉 |
+| 3D 曲面画出来了但 `note` 写「N 行因三轴未同时取到数字未参与绘图」 | 该 job 的 `dropped_rows` 与 `rows` | 如实降级：任一轴在该行缺数就**整行丢弃**，绝不跳过空值——后者会把 X/Y 拉错位、画出数据里不存在的趋势。行数掉到 4 以下会直接报错而不是硬凑 |
+| 想看日志里到底读到了什么值 | 启动加 `--log-level debug` | INFO 级只有列名、比例和形状指纹（`290 K` → `5字[999_A]`），原值一律不落日志——用户上传的是文献数据。DEBUG 才打印前 3 行原值，只在排查当场用，不要把后端常驻跑在 debug |
 | DataFlow 五项校验有 ✗ | 悬浮窗「五项校验」逐项 detail + `spec.repair_log` | `unit`/`precision`/`axis`/`missing_zero`/`reproducible` 都是机械可修的，两轮内没修好才降级为 notice + 「结论待完善」节点。 ✗ 的产物仍可下载，但结论要人工复核 |
 | 悬浮窗停在「等待 X 返回…」不动 | 该事件的 `phase.awaiting_tool` 之后有没有 `tool.result` | 占位事件是刻意设计（工具参数阶段非流式）。真悬着就是该工具超时/异常：`tool.result` 的 `status=error` 里带中文原因，按对应 `NODE_TIMEOUT_*` 处置 |
 | PNG 每次渲染刷几十行 `findfont` 警告 | 是否有人往 `plt.rcParams["font.family"]` 塞了未安装字体名 | `jobs._png_font_stack()` 只写 matplotlib 真能解析到的名字（探测结果进程内缓存）；字体没装是 `fonts-noto-cjk` 的事，不是渲染代码的事 |
@@ -184,6 +188,21 @@ cd backend
 python -m app.agent.cli --query "你的研究问题" --mode deep --out ../cli-out
 python -m app.agent.cli --query "..." --mock --no-web --pdf-engine matplotlib   # 只验链路与排版
 python -m app.agent.cli --query "..." --file "D:/data/文献.pdf" -v              # 真模型 + 真文献 + INFO 日志
+
+# 只验一份表格到底被读成了什么（不起服务、不碰模型）：列名、每列可转数比例、三条轴能不能配上
+python - <<'PY'
+from app import excel_tool, jobs, plot_3d, storage
+rows, cut = storage.table_rows("D:/data/cv.xlsx", "xlsx")
+print("列名 =", list(rows[0]), "| 行数 =", len(rows), "| 截断 =", cut)
+for r in excel_tool.column_report(rows, list(rows[0])):
+    print(f"  {r['column']!r:24} 可转数 {r['numeric']}/{r['probed']} 空格 {r['blank']} 首个文本格 {r['first_text_cell']}")
+print("自动选轴 =", jobs._auto_cols(rows))
+try:
+    got = plot_3d.xyz_from_rows(rows)
+    print("三条轴 =", got["columns"], "| 入图", got["rows"], "行 | 丢弃", got["dropped_rows"], "行")
+except plot_3d.SurfaceError as exc:
+    print("3D 拒绝原因 =", exc)
+PY
 
 # 只验公式沙箱（不起服务、不碰模型）：拿一段代码看它能不能算出系列
 python - <<'PY'

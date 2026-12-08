@@ -482,12 +482,17 @@ def _delim_of(text: str) -> str:
 
 
 def _sheet_to_dicts(rows: list[list[Any]], cut: bool = False) -> tuple[list[dict[str, Any]], bool]:
-    """二维表 → [{列名: 值}]：空表头补「列N」、重名后者覆盖，xlsx 与 xls 共用同一套规则。"""
+    """二维表 → [{列名: 值}]：空表头补「列N」、重名后者覆盖，xlsx 与 xls 共用同一套规则。
+
+    表头是哪一行由 `excel_tool.pick_header_row` 说——两条解析档必须同一个判据，
+    否则合并标题行的文件换个 `EXCEL_PARSER` 就得到两套列名。
+    """
     rows = [r for r in rows if any(str(c).strip() for c in r)]
     if len(rows) < 2:
         raise ValueError("XLSX 里只有表头或全空，没有可绘图的数据行")
-    head = [(str(c) or f"列{i + 1}").strip() for i, c in enumerate(rows[0])]
-    return [dict(zip(head, r)) for r in rows[1:]], cut
+    i = excel_tool.pick_header_row(rows)
+    head = [(str(c) or f"列{j + 1}").strip() for j, c in enumerate(rows[i])]
+    return [dict(zip(head, r)) for r in rows[i + 1:]], cut
 
 
 def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
@@ -519,10 +524,13 @@ def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
         return rows[:TABLE_MAX_ROWS], len(rows) > TABLE_MAX_ROWS
     if ext in TABLE_EXT:
         text, cut = read_head(str(path), limit_bytes)
-        reader = csv.DictReader(io.StringIO(text), delimiter=_delim_of(text))
-        rows = [dict(r) for r in reader]
-        if not rows:
-            raise ValueError("文件里没有可解析的数据行（首行按表头处理）")
+        # 走和 xlsx 同一个 _sheet_to_dicts：CSV 里也常有「表1 XXX」这种纯文字首行，
+        # 用 DictReader 死认第一行会让真表头掉进数据里，列名变成一个长标题加两列空名。
+        grid = [r for r in csv.reader(io.StringIO(text), delimiter=_delim_of(text))
+                if any(str(c).strip() for c in r)]
+        if len(grid) < 2:
+            raise ValueError("文件里没有可解析的数据行（表头之外的空行已跳过）")
+        rows, _ = _sheet_to_dicts(grid, cut)
         return rows[:TABLE_MAX_ROWS], cut or len(rows) > TABLE_MAX_ROWS
     raise ValueError(f"「.{ext}」不是可解析的表格；请另存为 CSV 或 XLSX 后再绘图")
 

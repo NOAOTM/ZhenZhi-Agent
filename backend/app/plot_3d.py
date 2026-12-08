@@ -36,7 +36,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from . import db, storage
+from . import db, excel_tool, storage
 from . import font_gate as _font_gate
 from .auth import current_user
 
@@ -1466,12 +1466,22 @@ def generate_smooth_3d_surface_pyvista(x, y, z, output_path,
 
 # --------------------------------------------------------------------- 数据入口
 
+def _short(v: object, limit: int = 24) -> str:
+    """给 DEBUG 日志用的原值短形：只截断，不改写，且只在 log level=debug 时才会被调用。"""
+    s = "" if v is None else str(v)
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
 def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
                   z_col: str = "", max_points: int | None = None) -> dict:
-    """从 CSV 行里取三条数值列，供 /api/jobs(kind=surface3d) 与科研绘图共用。
+    """从表格行里取三条数值列，供 /api/jobs(kind=surface3d) 与科研绘图共用。
 
-    指定了列名就严格按列名取；没指定时自动挑三个「整列都是数值」的列，只有两个数值列
+    指定了列名就严格按列名取；没指定时自动挑三个数值列，只有两个数值列
     就把首个文本列按出现顺序编码成 X（分类变量的常规画法），并在 note 里说清是编码值。
+
+    「数值列」的判据在 `excel_tool`：整列里**能转成数字的格子占过半**就算数值列，
+    转不下的行（脚注、空缺、`290 K` 这类带单位写法）单独丢掉并在 note 里报数——
+    早先这里要求逐格全过，真实表格几乎必挂，症状正是「模型认出了列，后端说没有数值列」。
     """
     cap = int(max_points or _cfg.get("max_points") or MAX_POINTS)
     if not rows:
@@ -1480,30 +1490,33 @@ def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
     if len(cols) < 3:
         raise SurfaceError(f"3D 曲面需要 X/Y/Z 三列，当前只有 {len(cols)} 列：{', '.join(cols)}")
 
-    def numeric(name: str) -> list[float] | None:
-        vals: list[float] = []
-        for r in rows:
-            try:
-                f = float(str(r.get(name)).strip())
-            except (TypeError, ValueError):
-                return None
-            if not math.isfinite(f):
-                return None
-            vals.append(f)
-        return vals
+    def probe(name: str) -> list:
+        """该列实际有内容的格子（空串/NaN 不进分母，否则每列零星空缺会拖垮判定）。"""
+        return [r.get(name) for r in rows if not excel_tool.is_blank_cell(r.get(name))]
+
+    series = {c: excel_tool.column_series(rows, c) for c in cols}
+    stat = {c: (sum(1 for v in series[c] if v is not None), len(probe(c))) for c in cols}
+
+    def is_numeric(name: str) -> bool:
+        got, total = stat.get(name, (0, 0))
+        return got >= MIN_POINTS and (not total or got / total >= excel_tool.MIN_NUMERIC_SHARE)
 
     asked = {"x": (x_col or "").strip(), "y": (y_col or "").strip(), "z": (z_col or "").strip()}
     for axis, col in asked.items():
         if col and col not in cols:
             raise SurfaceError(f"列不存在：{col}（{axis.upper()} 轴）；可用列：{', '.join(cols)}")
 
-    nums = [c for c in cols if numeric(c) is not None]
+    nums = [c for c in cols if is_numeric(c)]
     txts = [c for c in cols if c not in nums]
-
-    def encode(name: str) -> list[float]:
-        """分类列按首次出现顺序编码为 0,1,2…（样本名/组别当 X 轴时的常规做法）。"""
-        seen: dict[str, int] = {}
-        return [float(seen.setdefault(str(r.get(name)), len(seen))) for r in rows]
+    # 判定过程要能在日志里复原：哪个用户文件被读成了什么样，只看返回值是猜不出来的。
+    # 这里只报列名与比例，原值不进日志（形状指纹见 excel_tool._fingerprint）。
+    logger.info("[SURFACE] %d 行 · 数值列 %s · 非数值列 %s", len(rows),
+                ", ".join(f"{c}({stat[c][0]}/{stat[c][1]})" for c in nums) or "无",
+                ", ".join(f"{c}({stat[c][0]}/{stat[c][1]})" for c in txts) or "无")
+    if logger.isEnabledFor(logging.DEBUG):
+        for i, r in enumerate(rows[:3]):
+            logger.debug("[SURFACE] 第 %d 行原值：%s", i + 1,
+                         {c: _short(r.get(c)) for c in cols})
 
     auto = list(asked.values())
     taken = {v for v in auto if v}
@@ -1522,31 +1535,67 @@ def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
             coded.append(txts[0])
         else:
             raise SurfaceError(
-                f"没有合适的列可作为 {axis.upper()} 轴：完整数值列只有 {len(nums)} 个"
-                f"（{', '.join(nums) or '无'}），请显式指定 x_col/y_col/z_col")
+                f"没有合适的列可作为 {axis.upper()} 轴：可用数值列只有 {len(nums)} 个"
+                f"（{', '.join(nums) or '无'}；各列可转数比例见后端日志 [SURFACE]），"
+                f"请显式指定 x_col/y_col/z_col")
 
-    data: dict[str, list[float]] = {}
+    # 三轴逐行配对，任何一轴在这一行缺数就整行不画——跳过空值会把 X/Y 拉错位，
+    # 画出一条数据里根本不存在的趋势。
+    plan = []
     for axis, col in zip(("x", "y", "z"), auto):
-        vals = numeric(col)
-        if vals is None:
+        if not is_numeric(col):
             if axis == "z":
-                raise SurfaceError(f"Z 轴必须是完整数值列，「{col}」含空值或非数值")
-            data[axis] = encode(col)
+                got, total = stat.get(col, (0, 0))
+                raise SurfaceError(f"Z 轴「{col}」不是数值列：{total} 个非空格子里只有 {got} 个"
+                                   "能转成数字，请改选一列真实测量值")
+            plan.append((axis, col, True))
             if col not in coded:
                 coded.append(col)
         else:
-            data[axis] = vals
+            plan.append((axis, col, False))
+
+    data: dict[str, list[float]] = {"x": [], "y": [], "z": []}
+    seen: dict[str, dict[str, int]] = {}
+    dropped = 0
+    for i in range(len(rows)):
+        vals: list[float] = []
+        broken = False
+        for axis, col, is_coded in plan:
+            if is_coded:
+                key = str(rows[i].get(col) or "").strip() or "空"
+                bucket = seen.setdefault(col, {})
+                vals.append(float(bucket.setdefault(key, len(bucket))))
+            else:
+                v = series[col][i]
+                if v is None:
+                    broken = True
+                    break
+                vals.append(v)
+        if broken:
+            dropped += 1
+            continue
+        for (axis, _, _), v in zip(plan, vals):
+            data[axis].append(v)
 
     n = len(data["x"])
     if n > cap:
         raise SurfaceError(f"数据点过多（{n} > {cap}），请先抽样后再画 3D 曲面")
+    if n < MIN_POINTS:
+        detail = "、".join(f"{col} 有效 {stat.get(col, (0, 0))[0]} 行" for _, col, _ in plan)
+        raise SurfaceError(f"三条轴能同时配上数字的行只有 {n} 行（{detail}），"
+                           f"3D 曲面至少需要 {MIN_POINTS} 个点；"
+                           "缺值的行已按整行丢弃，不参与插值")
     labels = (auto[0], auto[1], auto[2])
     note = f"轴映射：{labels[0]}(X) / {labels[1]}(Y) / {labels[2]}(Z)"
     if coded:
         note += f"；其中「{'、'.join(coded)}」按出现顺序编码为 0,1,2…，不是真实物理量"
+    if dropped:
+        note += f"；{dropped} 行因三轴未同时取到数字未参与绘图"
+    logger.info("[SURFACE] 选定 %s(X)/%s(Y)/%s(Z)：%d 行入图，%d 行缺值丢弃",
+                labels[0], labels[1], labels[2], n, dropped)
     return {"x": data["x"], "y": data["y"], "z": data["z"],
             "columns": {"x": labels[0], "y": labels[1], "z": labels[2]},
-            "rows": n, "note": note}
+            "rows": n, "note": note, "dropped_rows": dropped}
 
 
 # --------------------------------------------------------------------- 路由（同步）

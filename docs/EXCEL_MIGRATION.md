@@ -26,7 +26,7 @@
 | `auto`（默认） | 是 | `pandas` | 用新引擎 |
 | `auto` | 否 | `stdlib` | 静默走老路径，`/health` 里能看到 `effective: stdlib` |
 | `pandas` | 否 | **启动即失败** | 不偷偷回退——「以为在用 pandas 其实在用 stdlib」是最难查的一类差异 |
-| `stdlib` | 任意 | `stdlib` | 回滚档，逐字等于升级前 |
+| `stdlib` | 任意 | `stdlib` | 回滚档，格子里放什么逐字等于升级前；**表头是哪一行、哪些列算数值两档共用**（§4.1），否则换档就等于换文件 |
 
 ---
 
@@ -76,6 +76,27 @@
 `EXCEL_NATIVE_TYPES=true` 时才返回 `int/float/bool`。默认关闭的理由：图状态、SSE 事件、历史 JSON
 都要 `json.dumps`，`numpy.int64` 会当场炸；宁可全部收成字符串，也不让一次出图失败换一点类型优雅。
 
+### 4.1 表头是哪一行、哪些列算数值（三档共用一个判据）
+
+引擎选择只影响**格子里放什么**，不允许影响**读成几列**，所以下面两个判据都住在 `excel_tool`，
+被 `storage._sheet_to_dicts`（xlsx 两档 + CSV）、`jobs._auto_cols`、`plot_3d.xyz_from_rows`、
+`dataflow._dec` 共同调用：
+
+| 判据 | 函数 | 规则 | 为什么这么定 |
+|---|---|---|---|
+| 表头行 | `pick_header_row(rows)` | 前 10 行里找「非空格子 ≥ 60% 列宽 + 自己不像数据行 + 下面 1~3 行有数值主导行」的第一行；不满足回 0 | 合并标题（`A1:C1` 写「表1 …」）会让真表头掉进数据行，模型报出的 `温度 T (K)` 在列名里根本不存在 |
+| 数值列 | `numeric_columns(rows)` | **非空格子**里 ≥50% 能被 `to_number` 转成数字（`MIN_NUMERIC_SHARE`）。进图另有一道：能配上数的行至少 4 个（`plot_3d.MIN_POINTS`） | 脚注行、`290 K` 这种带单位的格子、`1,204.5` 千分位以前会一票否决整列——数据在，渲染却拒了 |
+| 单格转数 | `to_number(raw)` | NFKC 归一（全角→半角）、去千分位与空格、剥 `≈~><≥≤约` 前缀、尾巴只允许拉丁字母与 °℃%/· 等符号（不含中日韩字）、`%`/`‰` 折算成小数 | 与 `dataflow._dec` 同口径，否则出现「3D 能画、数据编排说 IR 里没有可用的数值列」 |
+| IR 侧同一件事 | `dataflow.FieldStat.filled_numeric_share()` | 分母只算**非缺失**格子、阈值同一个常数（原来除以全部行数、门槛 60%） | `profile.numeric_ratio` 仍除以全部行数，那是诊断数字不是判据——两者故意不同，别拿它当阈值读 |
+| 空值 | `is_blank_cell(raw)` | 空白与 `-` `—` `N/A` `无` `#DIV/0!` 等占位符 | 只用于比例的分母，**不参与删行**；删行只删整行皆空的 |
+
+列名一律保留用户原文（空表头补 `列N`），判定过程不许改名——改了轴名就等于换了数据。
+成对的行按「三条轴同时取到数字」筛，缺任一格就整行丢弃并计入 `dropped_rows`；
+宁可少画一点也不跳过空值，后者会把 X/Y 拉错位、画出数据里不存在的趋势。
+
+测试：`tests/unit/test_table_numeric.py`（含「同一份 xlsx 在 `stdlib` 与 `pandas` 两档得到完全
+相同的 rows」这条同形断言，以及 CSV 与 xlsx 共用表头判定的用例）。
+
 ---
 
 ## 5 JSON 可序列化红线（§3.4）
@@ -95,6 +116,9 @@
 ```bash
 # 差异是否被钉住（24 项，含两条路径逐格对比）
 python -m pytest tests/unit/test_excel_tool.py -v
+
+# 表头行 + 数值列判据是否还在（§4.1，含 xlsx 两档与 CSV 的三方同形断言）
+python -m pytest tests/unit/test_table_numeric.py -v
 
 # 线上出问题时回滚（不改代码，重启容器即可）
 echo 'EXCEL_PARSER=stdlib' >> .env && docker compose up -d backend

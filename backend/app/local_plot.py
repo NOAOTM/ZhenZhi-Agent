@@ -255,7 +255,9 @@ def draw_matplotlib(frame) -> Path:
                wedgeprops={"linewidth": 1, "edgecolor": "white"})
         ax.set_title(TITLE)
     else:
-        numeric_x = bool(pd.to_numeric(x, errors="coerce").notna().all())
+        # 过半格子是数字就算数值轴：与服务端 numeric_columns 同口径（MIN_NUMERIC_SHARE=0.5），
+        # 否则一列里夹一个空格子就把温度轴退化成序号轴。
+        numeric_x = bool(pd.to_numeric(x, errors="coerce").notna().mean() >= 0.5)
         if PLOT_KIND == "line":
             ax.plot(x if numeric_x else range(len(y)), y, marker="o", ms=4, lw=1.6,
                     color=PALETTE[0])

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -157,8 +158,18 @@ async def rate_limit(request: Request, call_next):
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception("未处理异常: %s %s", request.method, request.url.path)
-    return JSONResponse(status_code=500, content={"detail": "服务内部错误，请稍后重试"})
+    """未捕获异常也要说清是「什么错了」，绝不回一条没有原因的 500。
+
+    原来只回「服务内部错误，请稍后重试」：用户看不到名堂，我们也只能靠猜——
+    公式/绘图这类链路一旦冒出一个漏网异常，前端就只剩一条红色空错误。
+    这里带上异常类型与首 200 字文本，再加一个能对上服务端日志的追踪号。
+    """
+    trace = uuid.uuid4().hex[:8]
+    logger.exception("[TRACE %s] 未处理异常: %s %s", trace, request.method, request.url.path)
+    detail = str(exc).strip().replace("\n", " ")[:200] or "未给出原因"
+    return JSONResponse(status_code=500, content={
+        "detail": f"服务内部错误：{type(exc).__name__}: {detail}（追踪号 {trace}，请把这句发给开发者）",
+        "trace": trace})
 
 
 @app.get("/ready")

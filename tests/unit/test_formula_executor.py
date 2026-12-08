@@ -170,6 +170,50 @@ def test_sandbox_reports_broken_code_in_chinese_without_crashing() -> None:
     assert any("\u4e00" <= c <= "\u9fff" for c in res["error"])
 
 
+def test_printing_an_array_does_not_break_the_sandbox() -> None:
+    """numpy 2.x 首次格式化 ndarray 才懒加载排版模块，这一步会走沙箱的受限 `__import__`。
+
+    旧版把带点号的名字一律拒了，于是模型「照提示 print 一下结果」就得到
+    `RuntimeError: Unable to configure default ndarray.__str__`——同一句需求时而成功
+    时而失败的现场就在这里。这条钉住：打印数组是安全动作，不许把它算成用户代码的错。
+    """
+    res = fx.run_sandbox("import numpy as np\nT = np.linspace(80.0, 400.0, 12)\n"
+                         "Cv = 3 * 8.314 * np.exp(-T / 300.0)\nprint(T, Cv)\n")
+    assert res["ok"], res.get("error")
+    assert "ndarray" not in str(res.get("error") or "")
+    assert [v["name"] for v in res["vars"]] == ["Cv", "T"]
+    assert "80." in res["stdout"]
+
+
+def test_numpy_internals_may_import_themselves_but_os_may_not() -> None:
+    """白名单按**顶层包**收口：`numpy.*` 子模块是 numpy 自用，`os`/`scipy` 才是越界。
+
+    此前 worker 还额外禁一切点号名，于是 numpy 自己的懒加载也被打断（见上一条测试）。
+    父进程 `guard` 与子进程 `_safe_import` 现在口径一致：只认顶层包。
+    """
+    res = fx.run_sandbox("import numpy as np\nfrom numpy._core import arrayprint\n"
+                         "x = np.arange(4)\nprint(arrayprint.array2string(x))\n")
+    assert res["ok"], res.get("error")
+    assert "[0 1 2 3]" in res["stdout"], res["stdout"][:120]
+    with pytest.raises(fx.FormulaError):
+        fx.guard("import numpy.linalg\n")     # 用户代码只能 import 顶层，numpy 自用不受此限
+    for bad in ("import os\nprint(os.getcwd())\n",
+                "from scipy import linalg\nprint(linalg)\n"):
+        with pytest.raises(fx.FormulaError) as got:
+            fx.run_sandbox(bad)
+        assert "numpy / math" in str(got.value)
+
+
+def test_runtime_error_points_at_the_users_line_not_the_workers() -> None:
+    """行号取**栈里最深的 formula.py 帧**：最外层那帧是 worker 自己的 exec（第 176 行），
+    拿它报给用户等于让模型去改一段并不存在的代码。"""
+    res = fx.run_sandbox("import numpy as np\nT = np.linspace(20.0, 1200.0, 20)\n"
+                         "theta = 300.0\nx = theta / T\ny = 1.0 / (theta - theta)\n")
+    assert not res["ok"] and res["reason"] == "runtime"
+    assert "第 5 行" in res["error"], res["error"]
+    assert "ZeroDivisionError" in res["error"]
+
+
 def test_disabled_sandbox_tells_the_user_to_upload_a_table(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fx, "_cfg", {**fx._cfg, "enabled": False})
     res = fx.run_sandbox(EINSTEIN)

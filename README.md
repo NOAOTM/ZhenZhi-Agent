@@ -239,6 +239,19 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   模型只被要求「理论 + 3% 高斯噪声」，噪声种子固定（`FORMULA_NOISE_SEED`），所以服务端画的散点与
   用户本机脚本重跑的是同一条；自变量认的是代码里 `np.linspace` 扫出来的那个变量（AST 读出来的，
   不是「哪个数组单调猜哪个」），`np.meshgrid` 的产物只当网格、不当数据。
+  **import 白名单是两层、口径故意不同**：父进程 `guard()` 只允许用户代码写顶层 `import numpy` /
+  `import math`（`import numpy.linalg` 也拒），子进程的受限 `__import__` 则放行整棵 numpy/math 树——
+  numpy 2.x 首次格式化数组时才懒加载 `numpy._core.arrayprint`，这一步走的是子进程那道闸。
+  早先按「一切点号名都拒」写它，症状是模型写得没错的代码在 `print(T, Cv)` 上得到
+  `RuntimeError: Unable to configure default ndarray.__str__`，同一句需求时成时败。
+  沙箱失败按 `reason` 分类说人话：`runtime` 带**用户代码的行号**（不是 worker 自己的行号）、
+  `syntax` / `no_arrays` 给改法，`worker_error` 明说这是服务端沙箱自身的问题、不叫用户去改公式。
+- **科研绘图对话也能「只有公式就出图」**（模块十四的第二个入口，不新增接口）：`/figure` 里发
+  「用 numpy 的 linspace 生成 20-1200K 的温度，按爱因斯坦公式算 Cv，再画折线图」时，
+  后端把意图判定的数据源分成 `source=csv|formula`（**由后端判，不靠模型自觉**），没附件但认得出可计算模型
+  就直接走上面同一条沙箱链路，产物三件套贴在正文里；`source=formula` 时**不再出现「请先上传 CSV」**，
+  只有既没表格、描述里也认不出模型的请求才会收到那句话，并同时给出两条补救方式。
+  单自变量的模型算不出曲面，就如实降级成二维曲线并说明原因。
   信息不全时模型只回 `# UNKNOWN: 缺什么`，后端把这句话原样转成中文提示要用户补条件——**绝不代拟参数凑一张图**。
   模型不可用（`LLM_MODE=mock`）或代码两次都过不了闸门时，回落到内置教科书模型库（爱因斯坦固体内能/热容、
   德拜 T³ 律热容、玻尔兹曼分布、单摆周期、普朗克黑体辐射、牛顿冷却、放射性衰变、能斯特方程、阿伦尼乌斯速率、
@@ -283,7 +296,7 @@ scripts\doctor.bat
 
 ```bat
 pip install -r requirements-dev.txt
-python -m pytest                                  :: 364 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
+python -m pytest                                  :: 391 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
 cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模型收敛" --mock --no-web --out ..\cli-out
 :: 期望：退出码 0，..\cli-out 下有 report.md 与 report.pdf（封面→目录→正文→参考文献→两个附录）
 ```
@@ -292,9 +305,11 @@ cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模
 
 ```bat
 cd backend
-python -m pytest tests\unit\test_formula_executor.py -q
-:: 期望：60 passed —— 闸门拒绝清单、真跑拿数组、同种子可复现、死循环被墙钟杀、
-::        内置库每个模型都真算出曲线、三件套产物、本机脚本能 compile()
+python -m pytest tests\unit\test_formula_executor.py tests\unit\test_figure_formula.py -q
+:: 期望：87 passed —— 闸门拒绝清单、真跑拿数组、print(数组) 不再被沙箱打断、同种子可复现、
+::        死循环被墙钟杀、内置库每个模型都真算出曲线、三件套产物、本机脚本能 compile()；
+::        以及无附件的绘图对话通道：路由放行 → 沙箱 → 摊成 Surface3DRequest → 真渲染出 PNG，
+::        失败分类（runtime 带用户行号 / worker_error 不甩锅给用户）逐条钉住
 ```
 
 `/health` 的 `config` 里新增了三块，用来确认联网分析与文生图是否真的接上了（只显示状态，不含 key）：
@@ -342,6 +357,12 @@ scripts/    start/stop/logs/reset/doctor
 
 ### 本次升级新增的如实说明
 
+- **真模型那一段本机没验过**：开发机上 `OLLAMA_BASE_URL=host.docker.internal:11434` 解析不到，
+  冒烟全部跑在 `LLM_MODE=mock` 下。因此「模型把公式写成代码」这一步在本地是被内置模型库兜底替代的，
+  验证到的是路由放行、沙箱执行、数据摊平、出图与失败措辞；线上要补一次真 Ollama 的对照。
+- **500 不再是空错误**：全局异常处理器返回 `{detail: "服务内部错误：<异常类型>: <原文前 200 字>（追踪号 xxxxxxxx）", trace}`，
+  服务端日志里同一追踪号打整段 traceback。这只兜「漏网」的异常——沙箱与绘图链路的失败仍然不打 500，
+  它们落在任务事件里说中文。
 - **WeasyPrint 链路本机未做端到端验证**：开发机缺 `libpango-2.0-0`，`import weasyprint` 即 OSError，
   所以只验到 HTML 结构与 CSS 声明（`target-counter` / `bookmark-level`），真机排版需要在装了 pango 的
   服务器上补跑一次（`docs/PDF_REPORT.md` §7 给了命令）。本机跑通的是 matplotlib 链路：目录页码、

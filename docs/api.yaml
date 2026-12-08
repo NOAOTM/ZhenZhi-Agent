@@ -363,10 +363,12 @@ paths:
                     # 留空 = 后端挂 IMAGE_NEGATIVE_PRESET 档预设；填写时先按整词清洗，
                     # 再与正面冲突的词删除，少于 3 个词时用 minimal 档补齐基础项
                     negative_prompt: { type: string, maxLength: 600, default: "" }
-                    # kind=surface3d（模块十二链路 B）：数据三选一 + 可选渲染参数
+                    # kind=surface3d（模块十二链路 B）：数据四选一 + 可选渲染参数
                     #   text: 粘贴的 CSV/TSV 表格文本（首行表头或纯数值行）
                     #   file_id: 已上传的 CSV 文件 id（配合 x_col/y_col/z_col 选列）
                     #   x/y/z: 三个等长数值数组；或 points: [[x,y,z],...] / [{x,y,z},...]
+                    #   formula: 只有模型没有数据时填（见下方 kind=chart 的说明）——后端用同一个
+                    #     沙箱算出 Z=f(X,Y) 网格，再走完全相同的渲染/组图/矢量导出路径
                     #   method/grid_resolution/title/xlabel/ylabel/zlabel/cmap/view_elev/view_azim 同上
                     text: { type: string }
                     file_id: { type: string }
@@ -406,12 +408,36 @@ paths:
                     #   Maxwell、Boltzmann），命不中就直接要用户补公式，绝不编一组数（红线 R1）。
                     #   随机种子固定（FORMULA_NOISE_SEED），同一次运行可复现同一条「模拟实验数据」。
                     #   预算档换成 chart-formula，进度表是 公式转代码 → 沙箱求解与绘图 → 导出产物。
+                    #   两道闸口径不同且各有道理：父进程 guard() 只允许用户写 `import numpy` /
+                    #   `import math`（点号子模块一律拒），子进程的受限 __import__ 则放行整棵
+                    #   numpy/math 树——numpy 2.x 首次格式化数组时要懒加载 numpy._core.arrayprint，
+                    #   早先把点号全禁会让 `print(T, Cv)` 变成
+                    #   `RuntimeError: Unable to configure default ndarray.__str__`。
+                    #   沙箱失败按 reason 分四类，前端按类给不同建议：runtime（第 N 行算错了，改公式）、
+                    #   syntax（语法不通）、no_arrays（跑完但没留下数值序列）、
+                    #   worker_error（沙箱自身出错，与用户公式无关，别让用户改代码）。
                     formula: { type: string, maxLength: 2000 }
                     # 可选：给模型的补充口径（常数取值、自变量范围），只截前 400 字
                     formula_hint: { type: string, maxLength: 400, default: "" }
+                    # kind=chat 且 module=figure（科研绘图对话）：无附件也允许出图。
+                    #   后端把意图判定的动作分成两个数据源（事件里体现为 notice 与步骤摘要）：
+                    #   source=csv     —— 有可解析的表格附件，读真实数值绘图；
+                    #   source=formula —— 没有附件但描述里有可计算的公式/模型，改走上面同一条
+                    #     沙箱链路：模型写码 → guard() → 子进程算出数组 → 摊成
+                    #     X/Y/Z（或 T/Cv）→ 交给 plot_3d / _formula_png 渲染。
+                    #   「请先上传 CSV」这句话只在**既没有表格、描述里也认不出可计算模型**时出现，
+                    #   且同时给出两条补救方式；绝不再拿它挡住一条本来能算出来的图。
+                    #   只有 np.meshgrid / 二维结果才算得出曲面；单自变量模型会如实降级成
+                    #   二维曲线并说明原因，不硬凑一张假的 3D 图。
       responses:
         "200": { description: "{id, budget_seconds}：budget_seconds = 该任务 kinds/module 对应的整任务熔断预算，前端据此设超时" }
         "422": { description: module/level/model_override/file_ids 非法，kind=image 时 prompt 少于 2 字，kind=inspiration 时 drill 不是对象，kind=dataflow 时缺 file_id / chart_type 不在 line|bar|scatter|pie，或 kind=chart 时 formula 不是字符串/超过 2000 字 }
+        "500":
+          description: |
+            未捕获异常。响应体是 {detail: "服务内部错误：<异常类型>: <首 200 字>（追踪号 xxxxxxxx…）", trace}，
+            不再是只有一句「请稍后重试」的空错误——追踪号与服务端日志里的 [TRACE xxxxxxxx] 一一对应。
+            沙箱与绘图链路的失败**不走这里**：它们在任务里落成中文 error/notice，把 Python 原生报错
+            （如 ZeroDivisionError: division by zero、第 3 行）原样带到正文，任务本身仍正常收口。
   /api/jobs/{id}/events:
     get:
       summary: SSE 事件流（?from_seq=N 续传，支持断线重连）
@@ -427,10 +453,13 @@ paths:
             （name 固定 local_plot_script.py）：由同一次解析的列名/口径拼成，服务端只 compile
             不执行，用户在本地 pip 后即可运行，可选驱动本机 Origin。生成失败只发一条 notice，
             图片与任务状态不受影响。
-            公式链路（kind=chart 且带 formula）给三件：chart.png、formula_data.csv（沙箱算出来的
-            那张数据表，kind=csv）、local_plot_script.py（内联同一段公式与同一个随机种子，
+            公式链路（kind=chart 且带 formula，以及 kind=chat/module=figure 的无附件出图）给三件：
+            chart.png、formula_data.csv（沙箱算出来的那张数据表，kind=csv）、
+            local_plot_script.py（内联同一段公式与同一个随机种子，
             本机不需要任何数据文件就能重画）。检测到 np.meshgrid 这类二维结果时再多一张
             surface3d.png；3D 渲染失败只发 notice，二维图与 CSV 照常交付。
+            聊天通道（module=figure、source=formula）同样给这三件，正文里直接贴出图片与下载链接，
+            notice 会写明「数据由代码计算得到，不是来自上传的表格」。
             {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
              stepIndex, stepTotal, elapsed, message}
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}

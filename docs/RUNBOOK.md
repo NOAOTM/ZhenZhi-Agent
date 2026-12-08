@@ -153,11 +153,16 @@ curl -s localhost:8100/health | python -m json.tool
 | 勾了附件但回答里毫无文档痕迹 | 事件流里有没有 `attach` 步骤与那条 notice | 两条诚实路径：抽到正文 → 系统提示词尾部追加「一律以摘录为准 / 摘录未提供的写『附件未提供』」；抽不出 → 只发 notice「本次回答不含文档依据」且**不加**那句话。两者都没有才是附件没传上来（检查 `file_ids` 是否 ≤5 且属于当前用户） |
 | 附件选择器里某一行是灰的 | `GET /api/files` 的 `index_status` 与扩展名 | 不可检索的文件（图片/扫描件/不支持格式）如实标「不可检索」，不让用户勾了才发现没内容。任意类型都能上传，能否抽正文以后端解析结果为准 |
 | 灵感卡片「复制」按钮点了没反应 | 是不是用 `http://局域网IP` 打开的 | 非安全上下文里 `navigator.clipboard` 会被浏览器拒绝，这时前端明说「浏览器拒绝了剪贴板写入，请改用『下载这条』」，不假装复制成功。要剪贴板就走 `localhost` 或 HTTPS |
-| 公式模式报「沙箱只允许 import numpy / math，收到的是 'numpy._core._methods'」 | 该次事件的 `code` 与后端日志 | 内置模型库里的写法撞上了 numpy 2.x 的私有子模块（如 `p.sum()` 会走到 `numpy._core`）。判据没错——是**内置代码**该改成 `np.sum(...)`；照错误提示改用户公式没用，这条要么修 `_MODEL_LIB`，要么让用户换个说法命中别的模型 |
+| 公式模式报「沙箱只允许 import numpy / math，收到的是 'numpy._core._methods'」 | 该次事件的 `code` 与后端日志 | 这条**已经不会因点号子模块触发**：`_safe_import` 现在按顶层包放行，`numpy._core.*` 这类 numpy 自用懒加载走得通（此前它会把 `print(数组)` 打成 `RuntimeError: Unable to configure default ndarray.__str__`）。今天再看到这条，报的必须是 `os`/`pandas`/`scipy` 这类真不该出现的顶层包——那是模型越界，照提示改公式即可 |
+| `print(数组)` 报 `Unable to configure default ndarray.__str__` | 跑的是不是修复前的镜像 | numpy 2.x 首次格式化 ndarray 时才懒加载排版模块，这道加载经过沙箱的受限 `__import__`。旧版把带点号的名字一律拒绝 → 加载失败。**判据是沙箱太严，不是用户代码写错**；升级到放行 `numpy.*` 子模块的版本即可，别让用户去掉 print |
 | 用户说「我给了 90℃/k=0.15，图上却是 95℃ 起温」 | notice 里有没有「已改用内置模型库」 | 那是库兜底：`_MODEL_LIB` 每条目带的是**教科书常数**，不解析用户写在自然语言里的数字（只有真模型走代码那条路才会照抄用户参数）。notice 已明说「内置库用的是教科书常数」并给了写法示例；用户侧的解法是把公式本身写进描述（`T = 20 + 70·exp(-0.15 t)`）。别去给库加数值解析——那是拿正则猜物理量 |
 | 公式任务卡在 load 节点直到被判超时 | `config.formula.last` 的 `ok=false` + `reason=timeout` | 模型写出了 `while True` 或自变量点数爆到几十万。墙钟到点 kill 是**预期行为**，事件里是中文原因不是 500；先看 `code` 是哪一行，再决定是收紧提示词口径还是调 `FORMULA_SANDBOX_TIMEOUT` |
 | 公式模式在 Windows 上跑飞了内存 | `config.formula.last` 的 `rlimit` 是不是空列表 | 空列表 = 资源上限一个都没挂上（没有 `resource` 模块）。这台机器只有墙钟在兜底，别按 Linux 容器的防护力度评估它；要真上限制就跑在 Linux/Docker 里 |
 | 用户说「图只有理论线，没有模拟实验点」 | 该系列的变量名（产物 `formula_data.csv` 的表头） | 散点判据是名字里带 `exp/sim/meas/实验/测量/模拟` 这类词。模型给结果起了个不带这些词的名字就会连成线——这是命名口径问题，让需求里写明「输出 U_theory 与 U_exp」即可，别改绘图逻辑 |
+| 科研绘图里发了公式却仍弹「请先上传含 X/Y/Z 三列的 CSV」 | 该任务事件流里 `intent` 步的 `source` 字段 | 只有 `source="none"` 才会出这句话，条件是**既没附件、描述里也认不出可计算模型**（`_wants_formula` 那批关键词）。带 linspace/公式/模型/爱因斯坦…这类词 + `plot_data`/`plot_surface_3d` 必定走 `source="formula"` 进沙箱。看到「请先上传」但用户确实写了公式 → 是关键词表漏了那个说法，往 `_FORMULA_WORDS` 补词，不要去恢复旧的那道 `has_csv` 硬闸 |
+| 同一句公式需求时而成功时而 500 | 后端日志的 `[TRACE xxxxxxxx]` 与 `/api/jobs` 响应的 `detail` | 现在任何漏网 500 都带异常类型 + 原始报错前 200 字 + 8 位追踪号，不再是空错误，拿追踪号去日志里定位那一条即可。沙箱本身失败**不打 500**：错误以中文 notice/error 事件落在任务里（`代码运行出错（第 N 行）：ZeroDivisionError…`），正文照常流完 |
+| 事件里出现「沙箱自身出错：…（worker_error）」 | 该次 `code` 与该机器上的临时目录 | `reason=worker_error` 表示子进程在**取结果之前**就崩了（临时目录被杀软占、磁盘满、解释器被拦），不是用户公式写错。和 `runtime`（第 N 行报错）严格区分，别把这条让用户去改公式 |
+| 只给公式不给数据，3D 通道也出了图 | `kind=surface3d` 的 `payload.formula` | 沙箱算出的网格经 `surface_points` 摊平成 `x/y/z` 一维列表，再喂 `plot_3d.Surface3DRequest`——和上传 CSV 同一个参数入口、同一套渲染/组图/矢量导出。只认出一个自变量时如实 notice「这是曲线不是曲面」并降级画二维图，不会硬凑网格 |
 | 3D 通道把坐标网格当成数据画了 | `pick_series` 结果里的 `surface` 与代码里的 `np.meshgrid` | meshgrid 的直接产物会进 `surface_avoid` 排到最后再选，Z 优先。若还是认错，说明模型把结果写成了二维数组，那是代码问题：如实回 notice，不硬画 |
 | 同一句需求重跑，模拟实验散点变了 | `FORMULA_NOISE_SEED` 是否被改过；本机脚本头注释里的种子 | 服务端与生成的 `.py` 用的是**同一个种子**，两边复现的应是同一条曲线。种子改了，历史任务的噪声就不再可复现——这是留痕口径，不是 bug |
 | 本机脚本报 `ModuleNotFoundError: pandas` | 脚本头注释里的 `pip install pandas matplotlib` | 脚本只在**用户自己电脑**上跑，服务端从不执行它（`test_module_never_executes_or_shells_out` 钉住）。少装依赖是环境问题，按脚本开头那行装即可 |
@@ -191,6 +196,28 @@ PY
 
 期望（本机实测）：`True 0.27 ['T'] []` → `T 120 ['U_exp', 'U_theory']`，常数 `N / k_B / theta` 被单独认出来。
 `axis_pref=['T']` 说明自变量是从代码里读出来的，不是靠「哪个数组单调」猜的。
+
+```bash
+# 两个自变量 → 网格 → 3D 参数入口（无需附件，验证 surface_points 的摊平口径）
+cd backend && python - <<'PY'
+import asyncio
+from app import formula_executor as fx
+code = ("import numpy as np\n"
+        "T = np.linspace(80.0, 400.0, 12)\n"
+        "th = np.linspace(150.0, 450.0, 4)\n"
+        "Tg, thg = np.meshgrid(T, th, indexing='ij')\n"
+        "Cv = 3*8.314*(thg/Tg)**2*np.exp(thg/Tg)/(np.exp(thg/Tg)-1.0)**2\n"
+        "print(T, th, Cv)\n")
+res = asyncio.run(fx.execute_formula_code(code))
+surf = fx.pick_series(res)["surface"]
+pts = fx.surface_points(surf)
+print(len(pts["x"]), len(pts["y"]), len(pts["z"]), pts["grid"], pts["labels"])
+print(pts["non_finite"], pts["truncated"], pts["note"])
+PY
+```
+
+期望（本机实测）：`ok=True`、`axis_pref=['T', 'th']`、`surface_avoid=['Tg', 'thg']`（meshgrid 的直接产物被认成网格，不会被当成要展示的曲线）→ 摊平后 `48 48 48 [12, 4] {'x': 'T', 'y': 'th', 'z': 'Cv'}`、`non_finite=0`、`truncated=False`、`note=""`；头三个点是 `(80.0, 150.0, 18.7598…) / (80.0, 250.0, 11.7081…) / (80.0, 350.0, 6.1638…)`。
+摊平是**行优先**（`indexing='ij'` 的第 0 轴先走），与 `plot_3d.Surface3DRequest(x, y, z)` 的散点网格约定一致；出现 inf/nan 时只剔除坏点并在 `note` 里报数，绝不补值。
 
 产物：`../cli-out/report.md`、`report.pdf`；`cli.db` 里能看到该任务的完整事件流。
 `--out` 目录自建 sqlite，**绝不碰 `SQLITE_PATH` 指向的生产库**；`--mock` 用一次性随机值占住配置校验，

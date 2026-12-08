@@ -27,6 +27,7 @@ import ast
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -39,7 +40,8 @@ from typing import Any
 logger = logging.getLogger("keyan.formula")
 
 __all__ = ["FormulaError", "extract_code", "guard", "run_sandbox",
-           "execute_formula_code", "fallback_code", "pick_series", "configure", "status"]
+           "execute_formula_code", "fallback_code", "pick_series", "surface_points",
+           "series_rows", "configure", "status"]
 
 # 只放行这两个顶层模块；`import numpy.ctypeslib` 这种取子模块的写法一并拒掉
 # （ctypeslib 能把内存当指针玩，不是公式推导需要的东西）
@@ -235,6 +237,25 @@ def _child_env() -> dict[str, str]:
 
 def run_sandbox(code: str, *, timeout: float | None = None, seed: int | None = None,
                 max_points: int | None = None) -> dict[str, Any]:
+    """安全执行公式代码的总入口：只抛 FormulaError，绝不往外冒原始异常。
+
+    这一层存在的理由很实际：临时目录建不出来、结果文件读不动、numpy 抽样抽到一半炸了——
+    这些都不是「用户的公式写错了」，但如果不包一层，它们会变成裸 traceback 冒到调用方，
+    用户看到的就是一条没有原因的失败。这里统一收口成中文 + 原始异常名与文本。
+    """
+    try:
+        return _run_sandbox(code, timeout=timeout, seed=seed, max_points=max_points)
+    except FormulaError:
+        raise                                # 已经是对用户说人话的那批错误，原样传
+    except Exception as exc:                 # noqa: BLE001 - 沙箱自身故障也不能打成空错误
+        _remember(False, f"executor_error:{type(exc).__name__}", 0.0, [])
+        logger.exception("公式沙箱调度失败")
+        raise FormulaError(
+            f"公式执行失败: {type(exc).__name__}: {str(exc).strip() or '沙箱未给出原因'}") from exc
+
+
+def _run_sandbox(code: str, *, timeout: float | None = None, seed: int | None = None,
+                 max_points: int | None = None) -> dict[str, Any]:
     """在独立子进程里执行公式代码，返回 {ok, vars, constants, stdout, error, elapsed}。
 
     同步函数：调用方用 asyncio.to_thread / run_in_threadpool 包一层，别在事件循环里直接跑。
@@ -330,8 +351,20 @@ def _read_result(tmp: Path, proc: "subprocess.CompletedProcess[str]") -> dict[st
 
 
 async def execute_formula_code(code: str, **kw: Any) -> dict[str, Any]:
-    """任务书里点名的入口：安全执行模型生成的公式代码并拿回数据（线程池里跑，不卡事件循环）。"""
-    return await asyncio.to_thread(run_sandbox, code, **kw)
+    """任务书里点名的入口：安全执行模型生成的公式代码并拿回数据（线程池里跑，不卡事件循环）。
+
+    线程池本身也会出错（无法起线程、协程被取消后的收尾），这里再兜一层：
+    任何非 FormulaError 的异常都改写成带原文的中文错误，让上层只面对一种失败。
+    """
+    try:
+        return await asyncio.to_thread(run_sandbox, code, **kw)
+    except FormulaError:
+        raise
+    except asyncio.CancelledError:
+        raise                                # 取消是控制流，不是失败，别吞
+    except Exception as exc:                 # noqa: BLE001
+        raise FormulaError(
+            f"公式执行失败: {type(exc).__name__}: {str(exc).strip() or '沙箱未给出原因'}") from exc
 
 
 # ---------------------------------------------------------------- 变量 → 系列
@@ -497,6 +530,65 @@ def _resample(values: list[Any], want: int) -> list[Any] | None:
     step = -(-n // want)                      # ceil(n / want)
     out = values[::step]
     return out if len(out) == want else None
+
+
+def surface_points(surf: dict[str, Any], *, limit: int = 20000) -> dict[str, Any]:
+    """曲面结果 → 渲染入口能直接吃的三列等长列表。
+
+    沙箱交回来的是「两条自变量 + 一张二维矩阵」，而 `plot_3d.Surface3DRequest` 要的是
+    三个一维数组（x[i], y[i], z[i] 成对）。这一步只做摊平、轴名与坏点剔除：
+    不插值、不补数，非有限的点直接丢掉并在 note 里说明丢了多少。
+    """
+    x = surf.get("x") or {}
+    y = surf.get("y") or {}
+    z = surf.get("z") or {}
+    xs = [v for v in (x.get("values") or []) if isinstance(v, (int, float))]
+    ys = [v for v in (y.get("values") or []) if isinstance(v, (int, float))]
+    rows = list(z.get("matrix") or [])
+    shape = z.get("shape") or [len(rows), 0]
+    nx = min(len(xs), int(shape[0] or 0), len(rows))
+    ny = min(len(ys), int(shape[1] or 0), (min(len(r) for r in rows[:nx]) if nx else 0))
+    pts: list[tuple[float, float, float]] = []
+    bad = 0
+    for i in range(nx):
+        row = rows[i] or []
+        for j in range(min(ny, len(row))):
+            v = row[j]
+            if v is None or not isinstance(v, (int, float)) or not math.isfinite(v):
+                bad += 1
+                continue
+            pts.append((float(xs[i]), float(ys[j]), float(v)))
+    truncated = len(pts) > limit
+    if truncated:
+        pts = pts[:limit]
+    bits = []
+    if bad:
+        bits.append(f"剔除 inf/nan 点 {bad} 个")
+    if truncated:
+        bits.append(f"网格超出 {limit} 点上限，只取前 {limit} 个")
+    return {"x": [a for a, _, _ in pts], "y": [b for _, b, _ in pts],
+            "z": [c for _, _, c in pts],
+            "labels": {"x": str(x.get("name") or "X"), "y": str(y.get("name") or "Y"),
+                       "z": str(z.get("name") or "Z")},
+            "count": len(pts), "grid": [nx, ny], "non_finite": bad,
+            "truncated": truncated, "limit": limit, "note": "；".join(bits)}
+
+
+def series_rows(sel: dict[str, Any]) -> tuple[str, list[float | None], list[dict[str, Any]]]:
+    """二维结果 → (横轴名, 横轴取值, [{name, values}])：dict/list 形态，绘图侧直接可用。
+
+    存在这里而不是散在各调用点，是因为「横轴认不出来就用序号」这条口径必须
+    与公式通道、聊天通道完全一致，否则同一个模型在两个入口画出的图会对不上。
+    """
+    series = [s for s in (sel.get("series") or []) if s.get("values")]
+    x = sel.get("x") or None
+    if x:
+        xs = list(x["values"])
+        x_name = str(x.get("name") or "X")
+    else:
+        xs = list(range(max((len(s["values"]) for s in series), default=0)))
+        x_name = "序号"
+    return x_name, xs, series
 
 
 # ---------------------------------------------------------------- 内置模型库（降级路径）
@@ -680,6 +772,7 @@ _WORKER = r'''"""公式沙箱的 worker：受限 builtins + rlimit + exec + 变�
 """
 import json
 import math
+import sys
 import time
 
 # 数学、比较、容器构造够用了；open / eval / exec / getattr / type / object 一个都不给——
@@ -740,10 +833,19 @@ def _limits(cpu_seconds, memory_mb, file_mb):
 
 
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    top = str(name).split(".")[0]
-    if level or top not in _IMPORT_ALLOWED or "." in str(name):
+    """只放行 numpy / math 这棵树，其余一律拒绝——**包括点号子模块**。
+
+    早期版本连 `numpy._core.arrayprint` 都拒（见 git 历史），结果 numpy 2.x 的
+    「首次 str(ndarray) 时才懒加载排版模块」直接被这里打断，用户侧看到的是
+    `RuntimeError: Unable to configure default ndarray.__str__`：代码没问题、
+    只是 print 了一个数组。判据按顶层包收，攻击面没有变大——能拼出「读文件」的
+    模块名根本不在白名单树里，而 numpy 内部的懒加载属于必须放行的自用导入。
+    """
+    mod = str(name)
+    top = mod.split(".")[0]
+    if level or top not in _IMPORT_ALLOWED:
         raise ImportError(f"沙箱只允许 import numpy / math，收到的是 {name!r}")
-    return __import__(name, globals, locals, fromlist, 0)
+    return __import__(mod, globals, locals, fromlist, 0)
 
 
 def _safe_builtins():
@@ -857,7 +959,16 @@ def main():
         return _fail(f"代码语法不通（第 {exc.lineno} 行）：{exc.msg}", reason="syntax",
                      limits=limits)
     except Exception as exc:
-        return _fail(f"代码运行出错：{type(exc).__name__}: {exc}", reason="runtime",
+        # 带上出错行号：模型写的代码常常只差一个变量名，只回「NameError」用户无从下手。
+        # 必须往栈里找**用户那一段**的行：最外层 tb 指向的是这里的 exec 本身（worker 自己的
+        # 第 176 行），拿它报「第 176 行」等于把沙箱的行号冒充成用户的行号。
+        where = ""
+        tb = exc.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename == "formula.py":
+                where = f"（第 {tb.tb_lineno} 行）"
+            tb = tb.tb_next
+        return _fail(f"代码运行出错{where}：{type(exc).__name__}: {exc}", reason="runtime",
                      limits=limits)
     arrays, scalars, skipped = _extract(g, np, int(cfg["max_points"]))
     if not arrays:
@@ -870,5 +981,16 @@ def main():
     return None
 
 
-main()
+# 兜住 main() 之外的失败：抽变量抽到一半 MemoryError、result.json 撞上 RLIMIT_FSIZE 写不下去……
+# 没有这一层，子进程只是「悄悄崩了」，主进程只能按退出码猜，用户看到的原因永远不准。
+try:
+    main()
+except SystemExit:
+    raise
+except BaseException as exc:                  # noqa: BLE001 - 含 MemoryError，必须接住
+    try:
+        _fail(f"沙箱自身出错：{type(exc).__name__}: {exc}", reason="worker_error")
+    except Exception:
+        sys.stderr.write(f"worker_error: {type(exc).__name__}: {exc}\n")
+        raise
 '''

@@ -547,6 +547,13 @@ _PLOT_WORDS = ("折线图", "柱状图", "条形图", "散点图", "饼图", "�
 # 模块十二链路 B 的触发词：只要出现这些词且有数值表，就绝不能再交给 sd-cpp 画示意图
 _SURFACE_WORDS = ("3d", "三维", "曲面", "网格面", "mesh", "surface", "热力面", "立体图",
                   "响应面", "平滑曲面", "3D")
+# 无附件时判断「这句话能不能算出数据」的依据：命中任意一条就允许走公式沙箱。
+# 名单宁宽勿窄——误判的代价是多跑一次沙箱（失败会如实说明），漏判的代价是把能算的图挡回去。
+_FORMULA_WORDS = ("公式", "方程", "模型", "函数", "表达式", "算出", "计算", "生成数据",
+                  "模拟", "理论值", "拟合", "用代码", "执行 python", "python 代码", "numpy",
+                  "scipy", "linspace", "arange", "爱因斯坦", "德拜", "玻尔兹曼", "普朗克",
+                  "牛顿冷却", "阿伦尼乌斯", "能斯特", "衰变", "单摆", "热容", "内能",
+                  "随温度", "随时间", "随浓度", "变化趋势", "分布", "代入")
 
 _INTENT_EXTRACT = (
     "你是「科研绘图」模块的动作判定器，只做选择，不写正文，不写代码。\n"
@@ -559,8 +566,11 @@ _INTENT_EXTRACT = (
     "需要排除的东西一律写进 negative_prompt（如 blurry, watermark, text）。"
     "若某个元素必须突出，最多给 1-2 个 (词:1.2) 权重，别超过 1.3。"
     "描述词里不得出现代码、文件名或用户未提供的实验数值。\n"
-    "2) 用户上传了 CSV 数据表并要求画折线图/柱状图/散点图/饼图 -> action=plot_data。\n"
-    "3) 用户上传了 CSV 且要求「3D/三维/曲面/响应面/mesh/平滑曲面/热力面」-> "
+    "2) 用户要折线图/柱状图/散点图/饼图，且**要么上传了数值表、要么在描述里给了可计算的"
+    "公式/物理模型**（如「用 numpy 生成 20-1200K 温度算爱因斯坦固体 Cv」）-> action=plot_data。"
+    "没有附件绝不构成降级理由：后端会把公式写成代码在沙箱里算出数据再绘图。\n"
+    "3) 用户要求「3D/三维/曲面/响应面/mesh/平滑曲面/热力面」，且**要么有数值表、"
+    "要么描述里是能对两个自变量求值的模型** -> "
     "action=plot_surface_3d（后端用 scipy 插值 + matplotlib 渲染，绝不走文生图）。\n"
     "4) 用户要的是流程图/架构图/时序图/逻辑图/框图/技术路线这类**逻辑结构图** -> "
     "action=diagram（后端输出 Mermaid，由前端渲染成矢量图；绝不发往 sd-cpp）。\n"
@@ -577,6 +587,16 @@ _DIAGRAM_WORDS = ("流程图", "时序图", "架构图", "逻辑图", "框图", 
                   "architecture diagram", "er diagram", "mermaid")
 
 
+def _wants_formula(message: str) -> bool:
+    """用户是不是在描述「一个能算出数据的模型」——有公式/物理量/数值扫描的口气即可。
+
+    这是无附件时放行绘图动作的前提：没有数值表不要紧，只要能确定数据可以现算，
+    就该走沙箱而不是让用户去上传一个他手上根本没有的文件。
+    """
+    low = (message or "").lower()
+    return any(w in low for w in _FORMULA_WORDS)
+
+
 def _keyword_action(message: str, has_csv: bool) -> str:
     """模型不守规矩时的确定性兜底：出图意图由后端判定，不指望 prompt 一定生效。
 
@@ -585,9 +605,11 @@ def _keyword_action(message: str, has_csv: bool) -> str:
     """
     low = (message or "").lower()
     # 模块十二的边界：带数值的 3D/曲面请求必须走 scipy+matplotlib，扩散模型画不出可信坐标
-    if has_csv and any(w in low for w in _SURFACE_WORDS):
+    # 没有附件时不再一律判成「只能给文字建议」：描述里有可计算的模型，就交给公式沙箱现算数据
+    computable = has_csv or _wants_formula(message or "")
+    if computable and any(w in low for w in _SURFACE_WORDS):
         return "plot_surface_3d"
-    if has_csv and any(w in low for w in _PLOT_WORDS):
+    if computable and any(w in low for w in _PLOT_WORDS):
         return "plot_data"
     # 逻辑图优先于示意图：连线与框里的文字必须由 Mermaid 精确渲染，不能交给扩散模型猜
     if any(w in low for w in _DIAGRAM_WORDS):
@@ -653,23 +675,42 @@ async def _figure_intent(jid: str, service, message: str, has_csv: bool,
         logger.info("[JOB %s] 逻辑图被判成 generate_image，按关键词改判 diagram", jid)
         emit(jid, {"type": "notice", "message": "流程图/架构图改用 Mermaid 渲染，不占用 CPU 生图队列"})
         action = "diagram"
+    source = "csv" if has_csv else "none"
     if action in ("plot_data", "plot_surface_3d") and not has_csv:
-        emit(jid, {"type": "notice",
-                   "message": ("真实数据的 3D 曲面需要可读取的数值表：请先上传含 X/Y/Z 三列的 CSV/XLSX"
-                               if action == "plot_surface_3d" else
-                               "真实数据图需要可读取的数值表：请先上传 CSV/XLSX 再要求「画成折线图」")})
-        action = "advise"
+        # 这里曾经是硬闸门：没有附件就一律降级成 advise 并让用户「先上传 CSV」。
+        # 但「用 linspace 生成温度算 Cv 再画折线图」这类需求根本不需要附件——数据是算出来的。
+        # 现在只有两种走向：描述里能认出可计算的模型就走沙箱；确实两样都没有才降级说明。
+        if _wants_formula(message):
+            source = "formula"
+            emit(jid, {"type": "notice",
+                       "message": "本次没有数值表附件，改走公式沙箱：后端把描述里的模型写成 "
+                                  "numpy 代码、在受限子进程里算出数据，再交给绘图引擎渲染。"
+                                  "曲线由计算得到，不是从表里读的。"})
+        else:
+            emit(jid, {"type": "notice",
+                       "message": ("这次既没有可读取的数值表，描述里也没认出可计算的公式或模型，"
+                                   "因此只给文字建议。两种补救方式任选其一："
+                                   "① 上传含数值列的 CSV/XLSX；"
+                                   "② 把模型写清楚，例如「用 np.linspace 生成 20-1200K，"
+                                   "按爱因斯坦固体 Cv = 3R(θ/T)²e^(θ/T)/(e^(θ/T)−1)² 计算，θ=300K」。")})
+            action = "advise"
+    obj["source"] = source
     prompt = str(obj.get("prompt") or "").strip()
     if action == "generate_image" and not prompt:
         # 描述词缺失就用用户原话顶上，宁可画面糙一点，也不能「说生成了却没调引擎」
         prompt = (message or "").strip()[:800]
         obj = {**obj, "prompt": prompt}
     obj["action"] = action
-    tr.finish("intent", {"generate_image": "需要本地生图",
-                         "diagram": "用 Mermaid 画逻辑图",
-                         "plot_data": "用真实数据绘图",
-                         "plot_surface_3d": "用真实数据渲染 3D 曲面",
-                         "advise": "仅文字建议"}[action])
+    label = {"generate_image": "需要本地生图",
+             "diagram": "用 Mermaid 画逻辑图",
+             "plot_data": "用真实数据绘图",
+             "plot_surface_3d": "用真实数据渲染 3D 曲面",
+             "advise": "仅文字建议"}[action]
+    if source == "formula":
+        # 步骤摘要必须写清数据从哪来：说「用真实数据绘图」会让人以为读到了附件
+        label = ("公式沙箱算出数据后绘图" if action == "plot_data"
+                 else "公式沙箱算出网格后渲染 3D")
+    tr.finish("intent", label)
     return obj
 
 
@@ -705,8 +746,150 @@ def _chart_kind_of(message: str) -> str:
     return "line"
 
 
+# 沙箱**自身**没跑起来的那几类原因：临时目录被占、numpy 装坏了、被信号杀掉……
+# 这些和用户/模型写的代码无关，此时叫用户「检查变量名与数组形状」是把锅甩错地方。
+_SANDBOX_SIDE_REASONS = ("worker_error", "no_numpy", "killed", "crash")
+
+
+def _formula_failure_note(res: dict) -> str:
+    """把沙箱的失败分类说人话：代码错→给改法的方向；沙箱错→让用户重试或改走数据表。"""
+    reason = str(res.get("reason") or "")
+    detail = str(res.get("error") or "沙箱没有返回结果")[:400]
+    if reason in _SANDBOX_SIDE_REASONS:
+        return (f"公式没能算出数据：{detail}\n\n"
+                "这条是服务端沙箱自身的问题（不是你的公式写错），换掉沙箱内部也帮不上忙。"
+                "可稍后重试一次，或直接上传数值表改用数据绘图。")
+    return (f"公式没能算出数据：{detail}\n\n"
+            "照上面那句 Python 报错调整描述即可（自变量范围、代入的常数、把结果赋给独立变量），"
+            "或直接上传数值表改用数据绘图。")
+
+
+async def _figure_formula(jid: str, uid: str, intent: dict, message: str,
+                          tr: StepTracker, service, p: dict) -> tuple[str, str]:
+    """无附件的绘图通道：公式/模型 → 沙箱算数据 → 与数据表通道同一套渲染出口。
+
+    与 run_chart_formula 共用 _formula_code / pick_series / _formula_png / surface_points，
+    差别只在产物要贴在对话正文里。这里任何一步失败都只返回中文说明，
+    绝不把异常冒出去——正文已经流式给用户了，出图失败不该把整条回答打死。
+    """
+    action = intent.get("action")
+    want_surface = action == "plot_surface_3d"
+    caption = (str(intent.get("caption") or "").strip()
+               or ("公式计算结果的 3D 曲面" if want_surface else "公式计算结果曲线"))[:40]
+    title = caption
+    tr.start("image", "正在把公式写成 numpy 代码并在沙箱里算数据…" if not want_surface
+             else "正在用沙箱算出二维网格并渲染 3D 曲面…")
+    if service is None:
+        tr.fail("image", "模型服务未就绪")
+        return "", "本轮模型服务未就绪，公式没能算成数据。可稍后重试，或直接上传数值表走数据绘图。"
+    try:
+        code, provenance = await _formula_code(jid, p, service, message, tr)
+        res = await _with_beat(tr, formula_executor.execute_formula_code(code))
+    except (formula_executor.FormulaError, ValueError) as exc:
+        reason = str(exc).strip() or "沙箱未给出原因"
+        tr.fail("image", reason[:180])
+        return "", (f"公式没能算出数据：{reason[:400]}\n\n"
+                    "可以补一句更明确的模型描述（自变量范围、代入的常数），"
+                    "或直接上传数值表改用数据绘图。")
+    except Exception as exc:                    # noqa: BLE001 - CancelledError 不在此列
+        # 沙箱之外的漏网异常（临时目录被占、模型服务内部错）同样要说人话，
+        # 冒出去只会得到一条没有原因的失败
+        reason = f"{type(exc).__name__}: {str(exc).strip() or '未给出原因'}"
+        logger.exception("[JOB %s] 公式沙箱阶段出现未预期异常", jid)
+        tr.fail("image", reason[:180])
+        return "", (f"公式没能算出数据：{reason[:400]}\n\n"
+                    "文字建议不受影响；可换一种描述重试，或上传数值表改用数据绘图。")
+    if not res.get("ok"):
+        tr.fail("image", str(res.get("error") or "沙箱没有返回结果")[:180])
+        return "", _formula_failure_note(res)
+    sel = formula_executor.pick_series(res)
+    x_name, xs, series = formula_executor.series_rows(sel)
+    surf = sel.get("surface")
+    notes = _formula_notices(jid, tr, sel, res)
+    if not series and not surf:
+        tr.fail("image", "沙箱结果里没有可画的数值序列")
+        return "", ("代码跑通了但没有可画的数值序列：请把结果赋给独立变量"
+                    "（例如 T = np.linspace(20, 1200, 100) 与 Cv = ...）。"
+                    f"沙箱原始返回：{str(res.get('error') or res.get('skipped') or '')[:200]}")
+    if want_surface and not surf:
+        # 单自变量算不出曲面：与其报错，不如把能给的二维曲线画出来，并说清为什么没有 3D
+        emit(jid, {"type": "notice",
+                   "message": "描述里只有一个自变量（如温度 T），沙箱算出来的是一维曲线，"
+                              "不构成 X/Y/Z 网格，因此本轮交付二维折线图。"
+                              "要 3D 曲面，请给出含两个自变量的模型（如 Cv(T, θ)）。"})
+        want_surface = False
+    if want_surface:
+        pts = formula_executor.surface_points(surf)
+        if pts["count"] < 4:
+            tr.fail("image", f"曲面只有 {pts['count']} 个有限点")
+            return "", (f"沙箱算出的二维网格可用点太少（{pts['count']} 个"
+                        + (f"，{pts['note']}" if pts["note"] else "") + "），渲染不出可信曲面。")
+        try:
+            req = plot_3d.Surface3DRequest(
+                x=pts["x"], y=pts["y"], z=pts["z"], title=title[:60],
+                xlabel=pts["labels"]["x"][:40] or "X", ylabel=pts["labels"]["y"][:40] or "Y",
+                zlabel=pts["labels"]["z"][:40] or "Z", views="single")
+            info = await _with_beat(tr, plot_3d.render_surface(uid, req))
+        except Exception as exc:                # noqa: BLE001 - 渲染失败只是少一张图
+            reason = str(exc).strip() or f"{type(exc).__name__} 未能给出原因"
+            logger.warning("[JOB %s] 公式曲面渲染失败：%s", jid, reason)
+            tr.fail("image", reason[:180])
+            return "", (f"3D 曲面未能渲染：{reason[:300]}。"
+                        "二维曲线与数据不受影响，可改要求「画成折线图」。")
+        charts = plot_3d.chart_rows(info)
+        for c in charts:
+            emit(jid, {"type": "artifact", "kind": "png", "name": c["file_name"],
+                       "url": c["url"], "title": c["title"] or "3D 曲面"})
+        tr.finish("image", f"沙箱 {provenance} · {pts['count']} 点 · {info['method_used']}"
+                           f" · {len(charts)} 张")
+        note = (f"已用公式沙箱算出的数据渲染 3D 曲面（代码来源：{provenance}）："
+                f"网格 {surf['z']['shape'][0]}×{surf['z']['shape'][1]}，"
+                f"有效点 {pts['count']} 个，插值 {info['method_used']}，"
+                f"引擎 {info.get('engine_used') or 'matplotlib'}，耗时 {info['elapsed_seconds']} 秒。"
+                + (f"补充：{pts['note']}。" if pts["note"] else "")
+                + (f"{info['note']}。" if info.get("note") else "")
+                + "数据由代码计算得到，不是来自上传的表格。")
+        md = "\n\n".join(f"![{caption} · {c['title'] or '3D 曲面'}]({c['url']})" for c in charts)
+        links = "　".join(f"[📥 保存{c['title'] or '原图'}]({c['url']})" for c in charts)
+        return f"\n\n{md}\n\n{links}", note
+    try:
+        png = await run_in_threadpool(
+            _formula_png, title, x_name, xs,
+            [{"name": s["name"], "label": s["name"], "values": s["values"]} for s in series],
+            _chart_kind_of(message))
+    except Exception as exc:                    # noqa: BLE001 - 绘图库翻车也要说清是谁的错
+        reason = f"{type(exc).__name__}: {str(exc).strip() or 'matplotlib 未给出原因'}"
+        logger.exception("[JOB %s] 公式曲线渲染失败", jid)
+        tr.fail("image", reason[:180])
+        return "", f"数据算出来了但曲线没能画出来：{reason[:300]}。可下载数据自行绘图。"
+    url = storage.write_artifact(jid, "chart.png", png)
+    emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url, "title": title})
+    csv_text = _formula_csv(x_name, xs, [{"name": s["name"], "values": s["values"]} for s in series])
+    csv_url = storage.write_artifact(jid, "formula_data.csv", csv_text)
+    emit(jid, {"type": "artifact", "kind": "csv", "name": "formula_data.csv", "url": csv_url,
+               "title": "沙箱生成的数据"})
+    script_url = _emit_local_script(jid, lambda: local_plot.formula_script(
+        code=code, title=title, x_name=x_name,
+        series=[{"name": s["name"], "values": s["values"]} for s in series],
+        constants=sel.get("constants") or [], seed=int(formula_executor.settings_snapshot()["seed"]),
+        chart_type=_chart_kind_of(message), provenance=provenance,
+        note="；".join(notes)[:400],
+        surface=None if not surf else {
+            "x": surf["x"]["name"], "y": surf["y"]["name"], "z": surf["z"]["name"]}))
+    tr.finish("image", f"沙箱 {provenance} · {len(xs)} 点 · {len(series)} 条系列")
+    note = (f"已用公式沙箱算出的数据绘图（代码来源：{provenance}）："
+            f"X={x_name}、系列 {'、'.join(s['name'] for s in series) or '—'}，共 {len(xs)} 个点。"
+            "数据由代码计算得到，不是来自上传的表格。"
+            + ("另检出二维网格，可同时渲染 3D 曲面。" if surf else ""))
+    links = f"[📥 保存曲线图]({url})　[📥 下载 formula_data.csv]({csv_url})"
+    if script_url:
+        links += f"　[📥 本地绘图脚本]({script_url})"
+    return f"\n\n![{caption}]({url})\n\n{links}", note
+
+
 async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
-                        message: str, tr: StepTracker) -> tuple[str, str]:
+                        message: str, tr: StepTracker, service=None,
+                        p: dict | None = None) -> tuple[str, str]:
     """层 3：真正调引擎。返回 (要追加到正文的 Markdown, 给用户的诚实说明)。
 
     三轨：有真实数值表 + 要 3D -> scipy 插值渲染曲面（链路 B）；
@@ -717,6 +900,10 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
     if action not in ("generate_image", "plot_data", "plot_surface_3d"):
         tr.skip("image", "本次不需要产图")
         return "", ""
+    # 意图判定已经把「数据从哪来」定下来了：没附件但描述了可计算模型时走沙箱，
+    # 绝不再让用户为了画一张本来能算出来的图去上传一个不存在的表格
+    if intent.get("source") == "formula":
+        return await _figure_formula(jid, uid, intent, message, tr, service, p or {})
     tr.start("image", {"plot_data": "正在用真实数据绘制坐标图",
                        "plot_surface_3d": "正在插值平滑并渲染 3D 曲面…"}
              .get(action, "AI 正在努力作画中，纯 CPU 运行约需 1~2 分钟，请耐心等待…"))
@@ -891,11 +1078,17 @@ async def run_chat(jid: str, p: dict, service) -> None:
                        "矢量流程图，不会调用文生图引擎。你的正文只写：这张图表达的链路与各节点含义、"
                        "读图要点；不得自己输出 mermaid 或任何绘图代码。")
         elif intent["action"] == "plot_data":
-            system += ("\n\n后端本轮已判定为「用真实数据绘图」，将由系统读取 CSV 用真实数值画坐标图。"
-                       "你的正文只写：坐标轴与图型建议、读图要点；不得输出任何绘图代码。")
+            system += ("\n\n后端本轮已判定为「用真实数据绘图」，将由系统"
+                       + ("按你描述里的公式生成 numpy 代码、在受限沙箱里算出数据再画坐标图"
+                          if intent.get("source") == "formula" else "读取 CSV 用真实数值画坐标图")
+                       + "。你的正文只写：坐标轴与图型建议、读图要点；不得输出任何绘图代码。")
         elif intent["action"] == "plot_surface_3d":
-            system += ("\n\n后端本轮已判定为「用真实数据渲染 3D 曲面」，将由系统用 scipy 插值、"
-                       "matplotlib 渲染出平滑曲面 PNG。你的正文只写：该曲面的坐标轴含义、"
+            system += ("\n\n后端本轮已判定为「渲染 3D 曲面」，将由系统"
+                       + ("按你描述里的模型生成 numpy 代码、在受限沙箱里算出二维网格，"
+                          "再用 scipy 插值 + matplotlib 渲染出平滑曲面 PNG"
+                          if intent.get("source") == "formula"
+                          else "读取数值表用 scipy 插值、matplotlib 渲染出平滑曲面 PNG")
+                       + "。你的正文只写：该曲面的坐标轴含义、"
                        "插值方法选择（cubic/linear/nearest）与读图要点、边界外是外推这一限制；"
                        "不得输出任何 Python/matplotlib 代码，也不要让用户自己去画。")
         else:
@@ -921,7 +1114,16 @@ async def run_chat(jid: str, p: dict, service) -> None:
         if intent.get("action") == "diagram":
             block, note = await _figure_diagram(jid, service, message, content, tr)
         else:
-            block, note = await _figure_image(jid, uid, intent, files, message, tr)
+            # 出图阶段是「回答之外的加分项」：它翻车不能把已经流式完的正文一起拖死。
+            # 兜住之后把原始异常名与文本如实说出去——一条没有原因的失败比报错更难查。
+            try:
+                block, note = await _figure_image(jid, uid, intent, files, message, tr,
+                                                  service=service, p=p)
+            except Exception as exc:            # noqa: BLE001 - 只兜出图，不兜控制流
+                logger.exception("[JOB %s] 绘图阶段异常", jid)
+                tr.fail("image", f"{type(exc).__name__}: {str(exc)[:120]}")
+                block, note = "", (f"绘图阶段出错：{type(exc).__name__}: {str(exc).strip()[:300]}"
+                                   "。文字建议不受影响；可换一种描述或上传数值表后重试。")
         if block:
             content += block
             emit(jid, {"type": "content", "delta": block})
@@ -1371,12 +1573,11 @@ def _surface_rows(text: str) -> list[dict]:
     return rows
 
 
-def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str, dict]:
-    """把三种入参形态（file_id / text / x,y,z 数组）统一成 Surface3DRequest。
+def _surface_common(p: dict) -> dict:
+    """渲染档位（插值方法、网格密度、视图、配色、矢量导出）从 payload 归一化成一组 kwargs。
 
-    渲染层只认一个数据结构，接口、聊天、技能页才能共用同一套护栏与同一张图。
-    第三个返回值是**真实列名**：xlabel 可能是前端缺省出来的 "X"，本地脚本要读用户自己的
-    CSV，就必须知道当初到底是哪三列被挑中（自动选列时用户根本没见过列名）。
+    数据表和公式两条来源共用它：否则「同样是画曲面，读表的能选 cubic、算出来的只能吃默认档」
+    这种差异迟早漂出来。
     """
     method = str(p.get("method") or "cubic").strip().lower()
     if method not in ("cubic", "linear", "nearest"):
@@ -1390,17 +1591,70 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str, dict]:
         azim = float(p.get("view_azim", -60.0))
     except (TypeError, ValueError):
         elev, azim = 28.0, -60.0
-    common = dict(method=method, grid_resolution=grid,
-                  title=str(p.get("title") or "")[:80],
-                  xlabel=str(p.get("xlabel") or "X")[:40],
-                  ylabel=str(p.get("ylabel") or "Y")[:40],
-                  zlabel=str(p.get("zlabel") or "Z")[:40],
-                  cmap=str(p.get("cmap") or "viridis")[:40],
-                  view_elev=max(-90.0, min(90.0, elev)),
-                  view_azim=max(-360.0, min(360.0, azim)),
-                  # 三联图与矢量导出：非法值在归一化时就丢掉，不跟用户计较拼写（主图必须出）
-                  views=plot_3d._norm_views(p.get("views")),
-                  exports=plot_3d._norm_exports(p.get("exports")))
+    return dict(method=method, grid_resolution=grid,
+                title=str(p.get("title") or "")[:80],
+                xlabel=str(p.get("xlabel") or "X")[:40],
+                ylabel=str(p.get("ylabel") or "Y")[:40],
+                zlabel=str(p.get("zlabel") or "Z")[:40],
+                cmap=str(p.get("cmap") or "viridis")[:40],
+                view_elev=max(-90.0, min(90.0, elev)),
+                view_azim=max(-360.0, min(360.0, azim)),
+                # 三联图与矢量导出：非法值在归一化时就丢掉，不跟用户计较拼写（主图必须出）
+                views=plot_3d._norm_views(p.get("views")),
+                exports=plot_3d._norm_exports(p.get("exports")))
+
+
+def _has_surface_input(p: dict) -> bool:
+    """payload 里是否已经带了能直接当成曲面的数据（表 / 粘贴文本 / 点列 / 三列数组）。"""
+    if p.get("file_id") or str(p.get("text") or "").strip():
+        return True
+    if isinstance(p.get("points"), list) and p["points"]:
+        return True
+    return all(isinstance(p.get(k), list) and p.get(k) for k in ("x", "y", "z"))
+
+
+async def _surface_request_from_formula(jid: str, p: dict, service,
+                                        tr: StepTracker) -> tuple[plot_3d.Surface3DRequest, str, dict]:
+    """没有数据时的 3D 通道：模型写码 → 沙箱算出 Z=f(X,Y) → 交给同一个渲染入口。
+
+    返回与 `_surface_request` 完全同形的三元组，所以 run_surface3d 的渲染、组图、矢量导出、
+    本机脚本这段逻辑一行都不用分叉——两条数据来源在真正画图之前就已经合成一条。
+    """
+    text = str(p.get("formula") or p.get("message") or p.get("query") or "").strip()[:2000]
+    code, provenance = await _formula_code(jid, p, service, text, tr)
+    res = await _with_beat(tr, formula_executor.execute_formula_code(code))
+    if not res.get("ok"):
+        # 与另两条通道同一句分类说明：沙箱自身出错时别把责任写成「你的公式不对」
+        raise ValueError(_formula_failure_note(res))
+    sel = formula_executor.pick_series(res)
+    surf = sel.get("surface")
+    if not surf:
+        formula_executor.series_rows(sel)
+        raise ValueError("这个模型只有一个自变量，算出来的是曲线而不是 X/Y/Z 网格，画不成曲面。"
+                         "请给出含两个自变量的模型（如 Cv(T, θ)），或改用折线图。")
+    pts = formula_executor.surface_points(surf)
+    if pts["count"] < 4:
+        raise ValueError(f"沙箱算出的网格只有 {pts['count']} 个有限点"
+                         + (f"（{pts['note']}）" if pts["note"] else "") + "，渲染不出可信曲面。")
+    common = _surface_common(p)
+    # 前端没指定轴名时用模型自己的变量名：标 "X/Y/Z" 的曲面图等于把物理量丢了
+    for axis in ("x", "y", "z"):
+        if not str(p.get(axis + "label") or "").strip():
+            common[axis + "label"] = pts["labels"][axis][:40]
+    cols = {"x": pts["labels"]["x"], "y": pts["labels"]["y"], "z": pts["labels"]["z"]}
+    return (plot_3d.Surface3DRequest(x=pts["x"], y=pts["y"], z=pts["z"], **common),
+            f"数据源：公式沙箱（{provenance}）算出的 "
+            f"{surf['z']['shape'][0]}×{surf['z']['shape'][1]} 网格 · {pts['count']} 个有限点", cols)
+
+
+def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str, dict]:
+    """把三种入参形态（file_id / text / x,y,z 数组）统一成 Surface3DRequest。
+
+    渲染层只认一个数据结构，接口、聊天、技能页才能共用同一套护栏与同一张图。
+    第三个返回值是**真实列名**：xlabel 可能是前端缺省出来的 "X"，本地脚本要读用户自己的
+    CSV，就必须知道当初到底是哪三列被挑中（自动选列时用户根本没见过列名）。
+    """
+    common = _surface_common(p)
 
     def lists_from_rows(rows: list[dict], note_prefix: str) -> tuple[list, str]:
         picked = plot_3d.xyz_from_rows(rows, str(p.get("x_col") or ""),
@@ -1461,7 +1715,8 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str, dict]:
         return plot_3d.Surface3DRequest(x=out["x"], y=out["y"], z=out["z"], **common), \
             f"数据源：前端传入的 {len(out['z'])} 个点", {}
 
-    raise plot_3d.SurfaceError("没有收到数据：请上传 CSV、粘贴表格文本，或直接提供 x/y/z 三列数值")
+    raise plot_3d.SurfaceError("没有收到数据：请上传 CSV、粘贴表格文本、直接提供 x/y/z 三列数值，"
+                               "或者写清 Z=f(X,Y) 的公式/模型交给沙箱计算")
 
 
 async def run_surface3d(jid: str, p: dict, service) -> None:
@@ -1475,8 +1730,18 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "surface3d")
     tr.start("load")
     try:
-        req, src_note, src_cols = _surface_request(p)
-    except plot_3d.SurfaceError as exc:
+        if _has_surface_input(p):
+            req, src_note, src_cols = _surface_request(p)
+        elif str(p.get("formula") or p.get("message") or p.get("query") or "").strip():
+            # 只给了模型没给表：先让沙箱把网格算出来，而不是回一句「请先上传数据文件」
+            req, src_note, src_cols = await _surface_request_from_formula(jid, p, service, tr)
+        else:
+            raise plot_3d.SurfaceError("既没有数据表，也没有可计算的公式/模型："
+                                       "请上传 CSV、粘贴表格文本、给出 x/y/z 三列，"
+                                       "或用一句话写清 Z=f(X,Y)（例如「Cv 随温度 T 与特征温度 θ 变化」）")
+    except (plot_3d.SurfaceError, formula_executor.FormulaError, ValueError) as exc:
+        # 公式那条路还会抛 FormulaError/ValueError：只接 SurfaceError 的话，
+        # 沙箱失败会一路冒到任务调度层，用户拿到的是一条没有原因的失败
         tr.fail("load", str(exc)[:160])
         raise ValueError(str(exc))
     tr.finish("load", src_note)
@@ -1702,7 +1967,8 @@ async def run_chart_formula(jid: str, p: dict, service, formula: str) -> None:
     if not res.get("ok"):
         reason = str(res.get("error") or "沙箱没有返回结果")
         tr.fail("plot", reason[:160])
-        raise ValueError(f"公式没能算出数据：{reason}")
+        # 分类口径与聊天通道一致：沙箱自身出错时不许叫用户去检查变量名
+        raise ValueError(_formula_failure_note(res))
     sel = formula_executor.pick_series(res)
     series, x, surf = sel["series"], sel["x"], sel.get("surface")
     if not series and not surf:
@@ -1756,25 +2022,23 @@ async def run_chart_formula(jid: str, p: dict, service, formula: str) -> None:
 
 async def _formula_surface(jid: str, uid: str, surf: dict, title: str,
                            tr: StepTracker) -> str:
-    """二维结果 -> 3D 曲面：复用 kind=surface3d 的同一份渲染实现，不再攒第二条出图链。"""
-    xv = list(surf["x"]["values"])[:int(surf["z"]["shape"][0])]
-    yv = list(surf["y"]["values"])[:int(surf["z"]["shape"][1])]
-    zx, zy = len(xv), len(yv)
-    pts = [(xv[i], yv[j], row[j])
-           for i, row in enumerate(surf["z"]["matrix"][:zx])
-           for j in range(min(zy, len(row)))
-           if None not in (xv[i], yv[j], row[j])]
-    if not pts or len(pts) > 20000:
+    """二维结果 -> 3D 曲面：复用 kind=surface3d 的同一份渲染实现，不再攒第二条出图链。
+
+    摊平成 X/Y/Z 三列这一步交给 formula_executor.surface_points——聊天通道与图表通道
+    必须走同一个数据接口，否则同一个模型在两个入口会得到两套口径。
+    """
+    pts = formula_executor.surface_points(surf)
+    if pts["count"] < 4 or pts["count"] > pts["limit"]:
         emit(jid, {"type": "notice",
                    "message": f"检测到二维结果 {surf['z']['shape'][0]}×{surf['z']['shape'][1]}，"
-                              f"但有限点有 {len(pts)} 个，超出 3D 渲染上限，本次只交付二维图。"})
+                              f"但可用有限点是 {pts['count']} 个{('（' + pts['note'] + '）') if pts['note'] else ''}，"
+                              "本次只交付二维图。"})
         return ""
     try:
         req = plot_3d.Surface3DRequest(
-            x=[float(a) for a, _, _ in pts], y=[float(b) for _, b, _ in pts],
-            z=[float(c) for _, _, c in pts], title=title[:60],
-            xlabel=surf["x"]["name"][:40] or "X", ylabel=surf["y"]["name"][:40] or "Y",
-            zlabel=surf["z"]["name"][:40] or "Z", views="single")
+            x=pts["x"], y=pts["y"], z=pts["z"], title=title[:60],
+            xlabel=pts["labels"]["x"][:40] or "X", ylabel=pts["labels"]["y"][:40] or "Y",
+            zlabel=pts["labels"]["z"][:40] or "Z", views="single")
         info = await _with_beat(tr, plot_3d.render_surface(uid, req))
     except Exception as exc:                       # noqa: BLE001 - 3D 是附加产物，不打死主链路
         logger.warning("[JOB %s] 公式的 3D 曲面渲染失败：%s", jid, exc)
@@ -1803,7 +2067,8 @@ async def run_chart(jid: str, p: dict, service) -> None:
     f = db.get_file(p.get("file_id", ""))
     if not f:
         tr.fail("load", "未找到数据文件")
-        raise ValueError("请先上传数据文件（CSV/TSV/JSON/XLSX）")
+        raise ValueError("请先上传数据文件（CSV/TSV/JSON/XLSX），"
+                         "或在描述里写清公式/物理模型改走公式模式")
     if str(f["ext"]).lower() not in _TABLE_EXT:
         tr.fail("load", f"「.{f['ext']}」不是表格文件")
         raise ValueError(f"「{f['name']}」不是可绘图的表格；"
@@ -2072,7 +2337,9 @@ async def _run(jid: str, kind: str, payload: dict, service) -> None:
             return
         logger.error("[JOB %s] FAILED kind=%s :: %s: %s",
                      jid, kind, type(exc).__name__, exc, exc_info=True)
-        _fail(jid, "error", f"任务执行失败：{type(exc).__name__}: {exc}")
+        # ValueError 是这条链路「已经说过人话」的约定异常类型（沙箱失败、数据不够、渲染不出），
+        # 再套一层 ValueError: 只是把类名摆在用户面前，一点信息都没多
+        _fail(jid, "error", f"任务没能完成：{exc}")
     except Exception as exc:
         if db.cancel_requested(jid):
             _fail(jid, "cancelled", "任务已取消")

@@ -126,3 +126,15 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
    另外两条口径也是拼出来的：`*_theory` / `*_exp` 后缀决定前端把系列画成曲线还是散点
    （`jobs._EXP_HINTS` 与 `local_plot._EXPERIMENT_HINTS` 两份名单要一起改），
    `FORMULA_POINTS` 必须落在 `FORMULA_MAX_POINTS` 之内，否则抽稀逻辑会白算一遍。
+9. 公式沙箱其实是**三层同一件事的三种说法**：`FORMULA_CODE_SYSTEM`（告诉模型能写什么）→
+   `guard()`（父进程 AST 白名单，用户代码只许顶层 `import numpy` / `import math`）→
+   worker 里的 `_safe_import`（子进程受限 `__import__`）。第三层必须比第二层**宽**：numpy 2.x
+   首次格式化数组时会懒加载 `numpy._core.arrayprint`，那一步走的是子进程的 `__import__` 而不是用户代码。
+   早先按「一切点号名都拒」写第三层，用户侧的症状是 `print(T, Cv)` 报
+   `Unable to configure default ndarray.__str__`、同一句需求时而出图时而失败。
+   判据只有顶层包：改任何一层都要连着 `test_numpy_internals_may_import_themselves_but_os_may_not` 一起想。
+10. 科研绘图「无附件也能出图」这条路**不靠模型自觉**：`_INTENT_EXTRACT` 的措辞只是让模型把
+    `plot_data` / `plot_surface_3d` 判准，真正分派 `source=formula` 的是后端
+    `jobs._wants_formula()` 对 `_FORMULA_WORDS` 的匹配。放开提示词而不补关键词表，用户照样会被
+    挡在「请先上传 CSV」上；只补关键词表而忘了 `_keyword_action` 里的 `computable`，
+    则在模型不可用（mock）时这条路永远走不通。两处与 `docs/api.yaml` 的 `source` 说明同源。

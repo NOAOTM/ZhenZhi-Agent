@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger("keyan.db")
 
@@ -69,6 +70,30 @@ def init_db(path: str) -> None:
             id TEXT PRIMARY KEY, user_id TEXT NOT NULL, prompt TEXT NOT NULL,
             name TEXT NOT NULL, size INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_images_user ON images(user_id, created_at);
+        /* 美食推荐 UGC：只做加法，users/jobs/files/images 的既有列一列不动。
+           外键写成 REFERENCES 是为了让 schema 自己说明关系；是否强制由连接级
+           PRAGMA foreign_keys 决定（本库默认不开，删用户靠 delete_user 里的显式清理，
+           开了反而会让历史孤儿行把删除操作顶死）。 */
+        CREATE TABLE IF NOT EXISTS food_posts(
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+            cover TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'ai', job_id TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_food_posts_user ON food_posts(user_id, created_at);
+        CREATE TABLE IF NOT EXISTS food_reactions(
+            post_id TEXT NOT NULL REFERENCES food_posts(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL, created_at REAL NOT NULL,
+            PRIMARY KEY(post_id, user_id, kind));
+        CREATE INDEX IF NOT EXISTS idx_food_reactions_post ON food_reactions(post_id, kind);
+        CREATE TABLE IF NOT EXISTS food_comments(
+            id TEXT PRIMARY KEY,
+            post_id TEXT NOT NULL REFERENCES food_posts(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            content TEXT NOT NULL, created_at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_food_comments_post ON food_comments(post_id, created_at);
         """)
         for table in ("conversations", "files", "jobs", "schedule"):
             cols = [r["name"] for r in _conn.execute(f"PRAGMA table_info({table})")]
@@ -193,6 +218,17 @@ def delete_user(uid: str) -> bool:
         _conn.execute("DELETE FROM files WHERE user_id=?", (uid,))
         _conn.execute("DELETE FROM user_prefs WHERE user_id=?", (uid,))
         _conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        # 美食 UGC：外键声明了 ON DELETE CASCADE，但本库没开 PRAGMA foreign_keys，
+        # 级联不会自动发生；删号不留别人的帖子/反应/评论，否则排行榜会数到幽灵内容。
+        pids = [r["id"] for r in _conn.execute(
+            "SELECT id FROM food_posts WHERE user_id=?", (uid,)).fetchall()]
+        if pids:
+            q = ",".join("?" * len(pids))
+            _conn.execute(f"DELETE FROM food_reactions WHERE post_id IN ({q})", pids)
+            _conn.execute(f"DELETE FROM food_comments WHERE post_id IN ({q})", pids)
+        _conn.execute("DELETE FROM food_reactions WHERE user_id=?", (uid,))
+        _conn.execute("DELETE FROM food_comments WHERE user_id=?", (uid,))
+        _conn.execute("DELETE FROM food_posts WHERE user_id=?", (uid,))
         _conn.commit()
     return cur.rowcount > 0
 
@@ -689,3 +725,152 @@ def delete_image(iid: str, user_id: str) -> bool:
         cur = _conn.execute("DELETE FROM images WHERE id=? AND user_id=?", (iid, user_id))
         _conn.commit()
         return cur.rowcount > 0
+
+
+# ------------------------------------------------------- 美食推荐 UGC（发布/点赞/收藏/评论）
+#
+# 三张新表只做加法：users/jobs/files/images 一列没动，关系靠外键声明。
+# 内容按账户隔离——A 的推荐与笔记不会出现在 B 的瀑布流里（侧栏承诺的就是「数据按账户隔离」，
+# 要做跨用户分享得先有审核与可见性模型，那不是几张表能顺手带出来的）。
+
+FOOD_REACTION_KINDS = ("like", "fav")
+
+
+def add_food_post(user_id: str, *, title: str, body: str = "", cover: str = "",
+                  tags: str = "", source: str = "ai", job_id: str = "") -> dict:
+    pid, now = uuid.uuid4().hex, time.time()
+    with _lock:
+        _conn.execute(
+            "INSERT INTO food_posts(id, user_id, title, body, cover, tags, source, job_id, created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (pid, user_id, title[:120], body[:8000], cover[:200], tags[:200],
+             source if source in ("ai", "user") else "user", job_id[:64], now))
+        _conn.commit()
+    return {"id": pid, "user_id": user_id, "title": title[:120], "body": body[:8000],
+            "cover": cover[:200], "tags": tags[:200], "source": source, "job_id": job_id,
+            "created_at": now}
+
+
+def get_food_post(pid: str) -> dict | None:
+    with _lock:
+        row = _conn.execute("SELECT * FROM food_posts WHERE id=?", (pid,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_food_post(pid: str, user_id: str) -> bool:
+    """删笔记连带删它的点赞与评论：留下没人认领的反应，排行榜就会数到已经不存在的帖子。"""
+    with _lock:
+        cur = _conn.execute("DELETE FROM food_posts WHERE id=? AND user_id=?", (pid, user_id))
+        if cur.rowcount:
+            _conn.execute("DELETE FROM food_reactions WHERE post_id=?", (pid,))
+            _conn.execute("DELETE FROM food_comments WHERE post_id=?", (pid,))
+        _conn.commit()
+        return cur.rowcount > 0
+
+
+def list_food_posts(user_id: str, *, tag: str = "", q: str = "",
+                    limit: int = 30, offset: int = 0) -> list[dict]:
+    """瀑布流一屏的数据：帖子本体 + 四个计数 + 「我点过没有」。计数用子查询而不是先查 ID 再数，
+    是为了让排序（按点赞数）和分页在同一条 SQL 里成立。"""
+    sql = ["SELECT p.*, "
+           "(SELECT COUNT(*) FROM food_reactions r WHERE r.post_id=p.id AND r.kind='like') AS like_count,",
+           "(SELECT COUNT(*) FROM food_reactions r WHERE r.post_id=p.id AND r.kind='fav') AS fav_count,",
+           "(SELECT COUNT(*) FROM food_comments c WHERE c.post_id=p.id) AS comment_count,",
+           "(SELECT COUNT(*) FROM food_reactions m WHERE m.post_id=p.id AND m.kind='like' AND m.user_id=?) AS i_liked,",
+           "(SELECT COUNT(*) FROM food_reactions m WHERE m.post_id=p.id AND m.kind='fav' AND m.user_id=?) AS i_faved ",
+           "FROM food_posts p WHERE p.user_id=?"]
+    args: list[Any] = [user_id, user_id, user_id]
+    if tag:
+        sql.append("AND p.tags LIKE ?")
+        args.append(f"%{tag}%")
+    if q:
+        sql.append("AND (p.title LIKE ? OR p.body LIKE ?)")
+        args += [f"%{q}%", f"%{q}%"]
+    sql.append("ORDER BY p.created_at DESC LIMIT ? OFFSET ?")
+    args += [max(1, min(int(limit), 100)), max(0, int(offset))]
+    with _lock:
+        rows = _conn.execute(" ".join(sql), args).fetchall()
+    return [_food_row(r) for r in rows]
+
+
+def _food_row(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    for k in ("i_liked", "i_faved"):
+        d[k] = bool(d.get(k))
+    for k in ("like_count", "fav_count", "comment_count"):
+        d[k] = int(d.get(k) or 0)
+    return d
+
+
+def set_food_reaction(post_id: str, user_id: str, kind: str, on: bool) -> dict | None:
+    """点赞/收藏是幂等的开关，不是「点一次加一票」：重复点同一边不会把计数刷上去。
+    返回该帖最新计数；帖子不属于这个用户时返回 None（路由翻 404）。"""
+    if kind not in FOOD_REACTION_KINDS:
+        raise ValueError(f"kind 只能是 {FOOD_REACTION_KINDS} 之一")
+    with _lock:
+        own = _conn.execute("SELECT id FROM food_posts WHERE id=? AND user_id=?",
+                            (post_id, user_id)).fetchone()
+        if not own:
+            return None
+        if on:
+            _conn.execute("INSERT OR IGNORE INTO food_reactions(post_id, user_id, kind, created_at)"
+                          " VALUES(?,?,?,?)", (post_id, user_id, kind, time.time()))
+        else:
+            _conn.execute("DELETE FROM food_reactions WHERE post_id=? AND user_id=? AND kind=?",
+                          (post_id, user_id, kind))
+        _conn.commit()
+        counts = {k: int(_conn.execute(
+            "SELECT COUNT(*) FROM food_reactions WHERE post_id=? AND kind=?", (post_id, k)
+        ).fetchone()[0]) for k in FOOD_REACTION_KINDS}
+    return {"post_id": post_id, "kind": kind, "on": bool(on),
+            "like_count": counts["like"], "fav_count": counts["fav"]}
+
+
+def add_food_comment(post_id: str, user_id: str, content: str) -> dict | None:
+    cid, now = uuid.uuid4().hex, time.time()
+    with _lock:
+        own = _conn.execute("SELECT id FROM food_posts WHERE id=? AND user_id=?",
+                            (post_id, user_id)).fetchone()
+        if not own:
+            return None
+        _conn.execute("INSERT INTO food_comments(id, post_id, user_id, content, created_at)"
+                      " VALUES(?,?,?,?,?)", (cid, post_id, user_id, content[:2000], now))
+        _conn.commit()
+    return {"id": cid, "post_id": post_id, "user_id": user_id, "content": content[:2000],
+            "created_at": now, "author": (get_user(user_id) or {}).get("username", "")}
+
+
+def list_food_comments(post_id: str) -> list[dict]:
+    with _lock:
+        rows = _conn.execute(
+            "SELECT c.*, u.username AS author FROM food_comments c "
+            "LEFT JOIN users u ON u.id=c.user_id WHERE c.post_id=? ORDER BY c.created_at ASC",
+            (post_id,)).fetchall()
+    return [{**dict(r), "content": r["content"][:2000]} for r in rows]
+
+
+def get_food_comment(cid: str) -> dict | None:
+    """路由删评论前要先确认这条评论属于哪篇笔记（笔记得是本人发的）。"""
+    with _lock:
+        row = _conn.execute("SELECT id, post_id, user_id FROM food_comments WHERE id=?",
+                            (cid,)).fetchone()
+    return dict(row) if row else None
+
+
+def delete_food_comment(cid: str, user_id: str) -> bool:
+    with _lock:
+        cur = _conn.execute("DELETE FROM food_comments WHERE id=? AND user_id=?", (cid, user_id))
+        _conn.commit()
+        return cur.rowcount > 0
+
+
+def food_rankings(user_id: str, kind: str = "likes", limit: int = 8) -> list[dict]:
+    """排行榜只有一种算法：数真实反应，不读模型随口报的「人气」。"""
+    order = {"likes": "like_count", "favorites": "fav_count", "comments": "comment_count"}
+    if kind not in order:
+        raise ValueError(f"kind 只能是 {tuple(order)} 之一")
+    rows = list_food_posts(user_id, limit=100)
+    picked = sorted(rows, key=lambda r: (-r[order[kind]], -r["created_at"]))[:max(1, min(int(limit), 50))]
+    return [{"rank": i + 1, "id": r["id"], "title": r["title"],
+             "count": r[order[kind]], "tags": r["tags"]} for i, r in enumerate(picked)]
+

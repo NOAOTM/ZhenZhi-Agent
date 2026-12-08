@@ -15,7 +15,7 @@ from .config import load_settings
 from .llm import make_service
 from . import jobs
 from .auth import admin_router, router as auth_router, hash_password
-from .routes import advanced_research, conversations, files, misc, prefs, structured
+from .routes import advanced_research, conversations, files, food, misc, prefs, structured
 
 logging.basicConfig(
     level=logging.INFO,
@@ -211,5 +211,6 @@ app.include_router(structured.router)
 app.include_router(conversations.router)
 app.include_router(prefs.router)
 app.include_router(advanced_research.router)
+app.include_router(food.router)
 app.include_router(image_gen.router)
 app.include_router(plot_3d.router)

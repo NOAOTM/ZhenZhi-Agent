@@ -184,13 +184,27 @@ def _blank_row(row: Any) -> bool:
 
 # ------------------------------------------------------- 数值列判定（绘图侧唯一口径）
 
-# 一列里能被收成数字的格子占多少，这列就算数值列。**定在 0.5 而不是逐格全过**：
-# 真实表格的数值列里混脚注行、带单位单元格、空值是常态，逐格判定的症状是
+# 列级判据：一列里能被收成数字的格子占多少，这列就算数值列。**按用户要求放宽到 0.3**：
+# 真实表格的数值列里混脚注行、带单位单元格、成段空缺是常态，判得越严越容易出现
 # 「大模型明明认出了这列，底层回答没有可用的数值列」——数据在，渲染却被拒了。
-MIN_NUMERIC_SHARE = 0.5
+# 底线由 `to_number` 守住：转不出数字的写法（`第3组`、`备注`）一个都不算数。
+MIN_NUMERIC_SHARE = 0.3
+
+# 行级判据（表头嗅探用）：一行里过半格子是数字，就算「这行是数据行」。
+# 这里不跟着降到 0.3——否则带长文本列的数据行会反过来把表头抢走。
+ROW_NUMERIC_SHARE = 0.5
 
 # 表头最多往前找几行：合并标题 + 说明 + 空行，正经导出很少超过 4 行，留点余量。
 HEADER_SCAN_ROWS = 10
+# 多表工作簿最多往前扫几张表：只在前几张里挑「真的有数值列」的那张，
+# 绝不合并——合并会把两批不同量纲的点拼成一张不存在的图。
+MAX_SHEET_SCAN = 8
+# 一列要凑得出几个能配上数的点才算「画得出图」。`plot_3d.MIN_POINTS` 就是这个数，
+# 定义放在这里是为了让「选哪张表」和「能不能入图」用同一条线，不再各定各的。
+MIN_PLOT_POINTS = 4
+# 换表兜底的触发线：第一张表凑不出 **两条** 轴（2D 要 X/Y、3D 要 X/Y/Z），就去后面的表里找。
+# 定在 2 而不是 1，是因为「一列数字 + 一列名字」这种参数页太容易冒充成数据表。
+MIN_SHEET_SCORE = 2
 
 # 与 dataflow._MISSING_TOKENS 同一批空值写法（那边为 IR 保留，这里为画图判定）。
 _MISSING_TEXT = {"", "-", "--", "—", "n/a", "na", "null", "none", "nan", "#n/a", "#value!",
@@ -198,8 +212,31 @@ _MISSING_TEXT = {"", "-", "--", "—", "n/a", "na", "null", "none", "nan", "#n/a
 # 允许挂在数字后面的单位尾巴：只认拉丁单位、度数、括号与比号。**故意不含中日韩字**，
 # 否则「第3组」「5折」会被当成数值列，把分类变量画成连续量比不画更糟。
 _UNIT_TAIL_RE = re.compile(r"^[A-Za-z°℃%‰/·*\-–—\s()（）\[\]]{1,14}$")
+# 单位后面还能跟一段不确定度：`2.4±0.1 K`、`290 K ± 3`。取中心值是这类写法的常规读法，
+# 误差棒要不要画是另一件事，绝不能因为带 ± 就把整格当文本丢掉。
+_TOLERANCE_RE = re.compile(r"(?:±|\+/-)\s*\d*\.?\d*")
 _LEAD_NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 _APPROX_RE = re.compile(r"^[≈~～><≥≤约]+")
+# 会计负数：`(1,204.5)` 表示 -1204.5，财务与部分仪器导出常见，括号不是单位尾巴。
+_ACCOUNTING_RE = re.compile(r"^\((.+)\)$")
+# 列名里的换行与连续空白压成一个空格：Excel 里「定容\n热容 Cv」这种写法太常见，
+# 带着换行去和大模型报出来的轴名比对，永远对不上。
+_COL_WS_RE = re.compile(r"\s+")
+# 一眼就是「第几行」的列名。只在自动选轴的兜底路径里用来绕开行号，见 `is_row_index`。
+_INDEX_NAME_RE = re.compile(r"^(序号|编[号码]|行号|项次|点数|序|index|idx|no\.?|num\.?"
+                            r"|number|#|\d+行?)$", re.IGNORECASE)
+
+
+def clean_column(raw: Any) -> str:
+    """列名规范化：去 BOM、换行与连续空白（含全角空格）压成单空格、两端去空白。
+
+    只动空白，**不做 NFKC 全角转半角**：`龄期（d）` 洗成 `龄期(d)` 看着无害，实际是把用户
+    自己写的轴标签换掉了，图上的列名和他 Excel 里看到的不是一套。也绝不翻译、不缩写、
+    不删括号——判定过程不许改名，改了就等于换了数据。
+    """
+    s = str(raw if raw is not None else "").replace("\ufeff", "")
+    return _COL_WS_RE.sub(" ", s).strip()
+
 
 
 def to_number(raw: Any) -> float | None:
@@ -218,7 +255,16 @@ def to_number(raw: Any) -> float | None:
     s = unicodedata.normalize("NFKC", str(raw)).strip()
     if not s or s.lower() in _MISSING_TEXT:
         return None
-    s = _APPROX_RE.sub("", s)
+    s = _APPROX_RE.sub("", s).strip()
+    # 不确定度尾巴：`2.4±0.1 K`、`290 K ± 3`。取中心值是这类写法的常规读法，
+    # 带 ± 就把整列判成文本，等于因为没画误差棒而拒绝画这条曲线。
+    s = _TOLERANCE_RE.sub(" ", s).strip()
+    # 会计负数：`(1,204.5)` = -1204.5。括号在单位白名单里，但那是给 `290 (K)` 用的，
+    # 整串被括号包住且里面是纯数字时按负数读，别让它退化成正的 1204.5。
+    neg = False
+    m_acc = _ACCOUNTING_RE.match(s)
+    if m_acc and _LEAD_NUM_RE.match(m_acc.group(1).replace(",", "").replace(" ", "")):
+        s, neg = m_acc.group(1), True
     # 千分位与手写空格分组：1,204.5 / 1 204 → 1204.5 / 1204
     s = s.replace(",", "").replace(" ", "")
     try:
@@ -238,6 +284,8 @@ def to_number(raw: Any) -> float | None:
             f /= 100.0
         elif "‰" in tail:
             f /= 1000.0
+    if neg:
+        f = -f
     return f if math.isfinite(f) else None
 
 
@@ -268,6 +316,24 @@ def numeric_columns(rows: list[dict], names: list[str] | None = None, *,
         if filled and numeric_share(filled) >= min_share:
             out.append(c)
     return out
+
+
+def is_row_index(name: Any, values: Any) -> bool:
+    """这列是不是「1、2、3…」的行号：**列名像序号** 且 **取值是连续整数**，两个条件缺一不可。
+
+    只给「用户没点名轴」的兜底选列用。仪器导出的表第一列常是 `序号`，它当然是数值列，
+    自动选轴时把它当 X 会画出一条完全等距的直线，3D 里更会把真正的自变量整列丢掉——
+    症状和「没找到可用的数值列」一样让人摸不着头脑。点名指定的列永远照用，不做任何剔除。
+    """
+    if not _INDEX_NAME_RE.match(clean_column(name)):
+        return False
+    nums = [to_number(v) for v in values if not is_blank_cell(v)]
+    if len(nums) < MIN_PLOT_POINTS:
+        return False
+    if any(abs(n - round(n)) > 1e-9 for n in nums):
+        return False
+    ints = [int(round(n)) for n in nums]
+    return all(b - a == 1 for a, b in zip(ints, ints[1:]))
 
 
 def _fingerprint(raw: Any) -> str:
@@ -311,30 +377,69 @@ def column_report(rows: list[dict], names: list[str] | None = None, *,
 def pick_header_row(rows: list[list[Any]]) -> int:
     """找真正的表头行下标，找不到回 0（= 升级前的行为，绝不猜出新表头）。
 
-    合并标题行是最常见的一类误判：`A1:C1` 合并写「表1 …」，pandas 只给 A 列值，
-    于是列名变成「表1 …」+「列2」「列3」，而 `温度 T (K)` 掉进了数据行——
-    模型报出的轴名在列里根本不存在，数值列也一列都凑不齐。判据取三条同时成立：
+    判据按用户指定的算法：**前 `HEADER_SCAN_ROWS` 行里「文本格子最多」的那一行**，
+    并列时保留最早的行。原来的「非空格子 ≥ 60% 列宽」在跨格标题面前会输：`A1:C1` 合并写
+    「表1 …」时，标题行的格子数刚好也过线，真表头就掉进了数据行，模型报出的 `温度 T (K)`
+    在列名里根本不存在。
 
-    1. 这一行有足够多非空格子（标题行通常只有 1 格）；
-    2. 它自己不像数据行（可转数比例低于 `MIN_NUMERIC_SHARE`）；
-    3. 它下面几行里至少有一行是数值主导的——证明「这行之后才是数据」。
+    「长文本」这条与用户给的 `len(cell.strip()) > 2` 有一处必要偏离：**中文表头常常只有两个字**
+    （`温度`、`备注`、`Cv`），按长度 >2 计数会让它们全都不算数，真表头反而输给一行
+    `100 / 24.9` 这种数字串。所以这里数的是**「不是数字的格子」**——数字（含 `24.1`、`290 K`）
+    不配当列名，长度只用来在数量相同时决胜负。
+
+    仍保留两道守卫（用户算法没有，但没有就会把数据行当表头）：
+    抢来的这一行自己不能是数值主导行，且它下面 1~3 行里必须真的有数值主导行。
     """
-    width = max((len(r) for r in rows), default=0)
-    if width < 2 or len(rows) < 3:
+    if len(rows) < 2:
+        return 0
+
+    def score(row: list[Any]) -> tuple[int, int]:
+        """(这行里「不是数字」的格子数, 这些格子的总字数)：数量为主，长度只决胜负。"""
+        labels = chars = 0
+        for cell in row:
+            if not isinstance(cell, str):
+                continue
+            t = cell.strip()
+            if not t or is_blank_cell(t) or to_number(t) is not None:
+                continue
+            labels += 1
+            chars += len(t)
+        return labels, chars
+
+    best, best_i = score(rows[0]), 0
+    for i in range(1, min(len(rows), HEADER_SCAN_ROWS + 1)):
+        cur = score(rows[i])
+        if cur > best:                    # 严格大于：并列时保留最早那行
+            best, best_i = cur, i
+    if best_i == 0 or best[0] < 2:        # 第一行本来就最好，或整页凑不出两个列名
         return 0
 
     def filled(row: list[Any]) -> list[str]:
         return [t for t in (_scalar_to_text(c) for c in row) if t.strip()]
 
-    for i in range(min(len(rows) - 1, HEADER_SCAN_ROWS)):
-        cells = filled(rows[i])
-        if len(cells) < max(2, math.ceil(width * 0.6)):
-            continue
-        if numeric_share(cells) >= MIN_NUMERIC_SHARE:
-            continue
-        if any(numeric_share(filled(r)) >= MIN_NUMERIC_SHARE for r in rows[i + 1:i + 4]):
-            return i
-    return 0
+    if numeric_share(filled(rows[best_i])) >= ROW_NUMERIC_SHARE:
+        return 0
+    if not any(numeric_share(filled(r)) >= ROW_NUMERIC_SHARE for r in rows[best_i + 1:best_i + 4]):
+        return 0
+    return best_i
+
+
+def sheet_score(rows: list[list[Any]]) -> int:
+    """这页「像不像一张画得出图的表」：既要是数值列、又要单独凑得出 `MIN_PLOT_POINTS` 个点。
+
+    用来在多表工作簿里挑数据表。只数「有没有数值列」是不够的：一份「模型说明与参数」页
+    里 `1.380649e-23 J/K`、`300.0 K` 全都能转成数字，于是它抢走了真正存放 40 行测量值的第二张表
+    ——用户侧的症状就是「文件里明明有数据表，后端说没有可用的数值列」。
+    """
+    head, body = header_and_rows(rows)
+    if not body:
+        return 0
+    data = [dict(zip(head, r)) for r in body]
+    hits = 0
+    for c in numeric_columns(data, head):
+        if sum(1 for v in column_series(data, c) if v is not None) >= MIN_PLOT_POINTS:
+            hits += 1
+    return hits
 
 
 def is_blank_cell(raw: Any) -> bool:
@@ -372,7 +477,7 @@ def _read_values(path: Path, engine: str, sheet: str | int | None,
     import pandas as pd
 
     try:
-        # header=None：先拿原始二维网格，列名规则交给 _header_and_rows 统一处理，
+        # header=None：先拿原始二维网格，列名规则交给 header_and_rows 统一处理，
         # 否则 pandas 会自己去重列名（A / A.1），用户看到的列名就变了。
         frames = pd.read_excel(path, sheet_name=0 if sheet is None else sheet,
                                engine=engine, header=None, nrows=max_rows + 1)
@@ -456,14 +561,16 @@ def sheet_rows(path: str | Path, *, sheet: str | int | None = None, ext: str = "
     return rows, truncated or cut
 
 
-def _header_and_rows(rows: list[list[Any]]) -> tuple[list[str], list[list[Any]]]:
-    """表头与列名规则与 `storage._sheet_to_dicts` 逐字一致。
+def header_and_rows(rows: list[list[Any]]) -> tuple[list[str], list[list[Any]]]:
+    """二维表（含表头行）→ `(列名, 数据行)`。**两条解析路径唯一的列名口径在这里**。
 
-    两条解析路径共用 `pick_header_row`，列名规则也一样（空表头补 `列N`、重名后者覆盖前者）。
-    判据只能改那一处：各写各的，同一张表在 stdlib / pandas 两档就会拿到不同列名。
+    表头是哪一行由 `pick_header_row` 说，列名怎么洗由 `clean_column` 说，
+    空表头补 `列N`。`storage._sheet_to_dicts` 也调这个函数——各写各的，
+    同一张表在 stdlib / pandas 两档、在「喂给模型的预览」和「实际绘图」两处就会拿到两套列名，
+    而模型报回来的轴名对不上就是「没有可用的数值列」。
     """
     i = pick_header_row(rows)
-    head = [(str(c) or f"列{j + 1}").strip() for j, c in enumerate(rows[i])]
+    head = [clean_column(c) or f"列{j + 1}" for j, c in enumerate(rows[i])]
     return head, rows[i + 1:]
 
 
@@ -481,8 +588,89 @@ def table_rows(path: str | Path, ext: str, *, sheet: str | int | None = None,
     rows = [r for r in rows if any(str(c).strip() for c in r)]
     if len(rows) < 2:
         raise ValueError(ERR_ONLY_HEADER)
-    head, body = _header_and_rows(rows)
+    head, body = header_and_rows(rows)
     return [dict(zip(head, r)) for r in body], cut
+
+
+def brute_report(rows: list[dict[str, Any]], columns: list[str] | None = None) -> dict[str, Any]:
+    """给定 `[{列名: 值}]`，按同一套判据回「哪些列算数值列」+ 每列的 float 序列。
+
+    日志 `暴力解析成功！提取到数值列: …` 只有这一处会打——两条解析档、三个调用方
+    （绘图选列 / 表格预览接口 / 数据编排）共用同一个判定结果，不然排查时会出现
+    「接口说有数值列、渲染说没有」这种更難解释的分歧。
+    """
+    cols = [c for c in (columns or (list(rows[0].keys()) if rows else [])) if c]
+    numeric = numeric_columns(rows, cols)
+    logger.info("暴力解析成功！提取到数值列: %s", numeric or "无")
+    if not numeric and cols:
+        # 一列都没挑中才是「没找到可用的数值列」的真正出处：把每列的比例与形状指纹打出来
+        logger.info("[TABLE] 没有任何列达到 %.0f%% 可转数：%s", MIN_NUMERIC_SHARE * 100,
+                    "；".join(f"「{r['column']}」{r['numeric']}/{r['probed']} 空{r['blank']}"
+                              f" 首个文本格={r['first_text_cell'] or '无'}"
+                              for r in column_report(rows, cols)))
+    return {"columns": cols, "numeric_cols": numeric, "n_rows": len(rows),
+            "numeric_series": {c: column_series(rows, c) for c in numeric}}
+
+
+def parse_excel_bruteforce(path: str | Path, ext: str = "", *,
+                           sheet: str | int | None = None,
+                           max_rows: int = DEFAULT_MAX_ROWS,
+                           max_cell_chars: int = DEFAULT_MAX_CELL_CHARS,
+                           formula_policy: str = FORMULA_VALUE,
+                           native_types: bool = False) -> dict[str, Any]:
+    """宽容解析入口：整表当纯数据读入 → 文本计数挑表头 → 洗列名 → 30% 判数值列。
+
+    与用户给的算法逐条对应：
+    1. `pd.read_excel(header=None)` 整表当纯数据读入 → `sheet_rows()`（本来就是这个口径）；
+    2. 前 10 行里「长文本格子最多」的行当表头 → `pick_header_row()`；
+    3. 用这一行重设表头 → `header_and_rows()`；
+    4. 列名去前后空格与换行 → `clean_column()`；
+    5. 超过 30% 能转成数字就算数值列 → `numeric_columns(min_share=MIN_NUMERIC_SHARE)`；
+    6. 丢掉整行皆空的行 → `_normalize()` 的 `_blank_row`（两条解析档共用同一道过滤）。
+
+    **返回 rows，不返回 DataFrame**：`EXCEL_PARSER=stdlib` 档根本没有 pandas，而 rows、
+    numeric_cols、numeric_series 都要 `json.dumps` 进图状态和 SSE 事件——DataFrame 一出门
+    就炸（红线见 docs/EXCEL_MIGRATION.md §5）。数值列的 float 版本走 `numeric_series`，
+    下标与 rows 对齐，转不出的位置是 None，等价于用户那句 `df[col] = converted`。
+
+    注意本函数**始终走 pandas 引擎**（它就是 pandas 适配层）。线上代码请用
+    `storage.bruteforce_table()`，那条路才会尊重 `EXCEL_PARSER` 开关。
+    """
+    rows, cut = sheet_rows(path, sheet=sheet, ext=ext, max_rows=max_rows,
+                           max_cell_chars=max_cell_chars, formula_policy=formula_policy,
+                           native_types=native_types)
+    rows = [r for r in rows if any(str(c).strip() for c in r)]
+    if len(rows) < 2:
+        raise ValueError(ERR_ONLY_HEADER)
+    head, body = header_and_rows(rows)
+    data = [dict(zip(head, r)) for r in body]
+    out = brute_report(data, head)
+    out.update({"rows": data, "header_row": pick_header_row(rows), "truncated": cut,
+                "sheet": sheet})
+    return out
+
+
+def match_column(name: Any, columns: list[str]) -> str:
+    """把「别人报回来的列名」对到实际列名，对不上返回空串。
+
+    三级由严到宽：原样命中 → 洗过空白后命中 → 去掉**全部**空白后命中（大小写无关）。
+    第三级是为了模型：它会把 `定容\n热容 Cv` 复述成 `定容热容 Cv`，少一个空格在精确匹配下
+    就是「列不存在」，用户看到的却像后端没读到数据。只归一空白与大小写，**绝不做同义猜测**——
+    把「压力」自动对到「温度」会画出一张完全错误的图，那比直接报错更糟。
+    """
+    cols = [c for c in columns if c]
+    if isinstance(name, str) and name in cols:
+        return name
+    cleaned = clean_column(name)
+    if not cleaned:
+        return ""
+    if cleaned in cols:
+        return cleaned
+    key = re.sub(r"\s+", "", cleaned).casefold()
+    for c in cols:
+        if re.sub(r"\s+", "", clean_column(c)).casefold() == key:
+            return c
+    return ""
 
 
 def to_csv_text(rows: list[list[Any]]) -> str:

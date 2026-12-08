@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
-from .. import db, storage
+from .. import db, excel_tool, storage
 from ..auth import current_user
 
 logger = logging.getLogger("keyan.routes.files")
@@ -116,8 +116,17 @@ def table_columns(fid: str, request: Request, preview: int = 3):
         raise HTTPException(422, f"表格解析失败：{type(exc).__name__}")
     cols = [c for c in (rows[0].keys() if rows else []) if c]
     n = max(0, min(int(preview), 20))
+    # numeric_cols 是绘图真正会用的那几列：把它随预览一起回给前端，用户就能自己看出
+    # 「文件里有这一列」和「后端把这列判成了文本列」的差别，而不是只看到一句报错。
+    # 明细只给比例与**形状指纹**（`5字[999_A]`），不给单元格原值。
+    report = excel_tool.brute_report(rows, cols)
     return {
         "name": f["name"], "ext": f["ext"], "rows": len(rows), "columns": cols,
+        "numeric_cols": report["numeric_cols"],
+        "numeric_detail": [{"column": r["column"], "numeric": r["numeric"],
+                            "probed": r["probed"], "share": r["share"],
+                            "blank": r["blank"]} for r in excel_tool.column_report(rows, cols)],
+        "min_numeric_share": excel_tool.MIN_NUMERIC_SHARE,
         "truncated": bool(cut), "preview": [{k: r.get(k) for k in cols} for r in rows[:n]],
     }
 

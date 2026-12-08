@@ -130,8 +130,12 @@ curl -s localhost:8100/health | python -m json.tool
 | `docker build` 挂在 `BUILD FAILED: 镜像里没有任何中文字体` | 构建日志里 `fc-list :lang=zh` 的输出 | 这是刻意留的构建期闸门：字体没装成功就**不许**出镜像，否则用户只会收到一张豆腐块图且日志零异常。检查 `fonts-noto-cjk` 是否被镜像源/代理挡下，或换字体族后重新 `fc-cache -f` |
 | DataFlow 报「改后缀伪装」 | `chart.json` 的 `ir.security.detected_mime` 与 `mime_evidence` | 真是用户改错了后缀（常见：把 xlsx 改名成 csv）→ 让他改回来；真是我们判错 → 只有在这种情况下才动 `_SIGNATURES`/`expected_mime`，别放宽校验 |
 | DataFlow 出图点数比行数少 | `spec.aggregate.grouped` 与 `spec.missing` | `aggregate=none` 才逐行出点；饼图按定义强制按类别合并求和（note 里写明了）。缺失点以 null 存在 option 里、PNG 中被跳过并公告数量 |
-| 模型报出了轴名，前端却说「没找到可用的数值列」 | 后端日志 `[TABLE] 解析出的真实数值列:` 那一行（含每列 `能转数/非空格子` 比例与首个文本格的指纹） | 判据是**非空格子里过半能转成数字**（`excel_tool.MIN_NUMERIC_SHARE=0.5`），不是整列干净。列被拒只有三种真原因：① 能转数的行数 <4（`plot_3d.MIN_POINTS`）② 过半是文本（`第3组`、`2025-03-04` 这种）③ 列名压根对不上，即下一条的表头问题。千分位 `1,204.5`、全角 `４２`、单位尾巴 `290 K`、`≈290`、`35%` 现在都收；**别为了一张图把 `float()` 改回逐格全过**——那正是这次的症状 |
-| xlsx 有数据但列名是「表1 …」+「列2」「列3」 | 后端日志 `[SURFACE] N 行 · 数值列 …`；`storage.table_rows` 返回的 keys | 合并标题行占了第一行，真表头掉进了数据行。表头由 `excel_tool.pick_header_row` 嗅探（三条件同时成立才换行），xlsx 两档与 CSV 共用同一个函数。若仍是旧症状，说明跑的是修复前的镜像；空行已由 `dropna(how='all')` 同义的过滤剔掉 |
+| 模型报出了轴名，前端却说「没找到可用的数值列」 | 后端日志 `[TABLE] 解析出的真实数值列:` 与 `暴力解析成功！提取到数值列:` 两行（含每列 `能转数/非空格子` 比例与首个文本格的指纹）；`GET /api/files/{fid}/table` 的 `numeric_cols` / `numeric_detail` | 判据是**非空格子里 ≥30% 能转成数字**（`excel_tool.MIN_NUMERIC_SHARE=0.3`），不是整列干净。列被拒只剩四种真原因：① 能转数的行数 <4（`excel_tool.MIN_PLOT_POINTS`，`plot_3d.MIN_POINTS` 就是它）② ≥70% 是文本（`第3组`、`2025-03-04` 这种）③ 列名对不上（见下面两行）④ 数值根本不在被读的那张表里（见「数据在第二张表」行）。千分位 `1,204.5`、全角 `４２`、单位尾巴 `290 K`、`≈290`、`35%`、不确定度 `2.4±0.1 K`、会计负数 `(1,204.5)` 现在都收；**别为了一张图把 `float()` 改回逐格过**——那正是这次的症状 |
+| xlsx 有数据但列名是「表1 …」+「列2」「列3」 | 后端日志 `[SURFACE] N 行 · 数值列 …`；`storage.table_rows` 返回的 keys | 合并标题行占了第一行，真表头掉进了数据行。表头由 `excel_tool.pick_header_row` 嗅探：**数「不是数字的格子」最多的一行**，再叠「自己不像数据行 + 下面有数值主导行」两道守卫，xlsx 两档与 CSV 共用同一个函数（`header_and_rows`）。若仍是旧症状，说明跑的是修复前的镜像 |
+| 列名里有换行，模型报的轴名总是「列不存在」 | 日志 `[SURFACE] x 轴给的列名「…」按空白归一对到实际列「…」` | 列名由 `excel_tool.clean_column` 折叠换行与连续空白（`定容\n热容 Cv` → `定容 热容 Cv`），比对由 `excel_tool.match_column` 三级放宽（原样 → 洗过 → 去全部空白且忽略大小写）。**只做空白与大小写归一，不做同义猜测**：把「压力」自动认成「温度」会画出完全错误的图 |
+| 数据在第二张表，前端说没有数值列 | 日志 `[TABLE] 第一张工作表挑不出成对的数值列（只 k 个），改用第 N 张的 m 个重新解析` 或 `[TABLE] 前 N 张工作表最多只挑出 k 个可绘图数值列，仍用第一张`；`read_document` 预览开头的「（注：数值数据取自第 N 张工作表…）」 | `storage._sheet_grid` 只在前几张（≤8）里换表，触发线是 `excel_tool.sheet_score < MIN_SHEET_SCORE=2`——分数是「全是数值且至少凑得出 4 个点」的列数，凑够 3 条轴就早停，试探只读前 400 行。**判据不是「第一张有没有数值列」**：说明页里的 `8.314463 J/(mol·K)` 一样能转数，只按「有没有」判就永远不会换表。仍然绝不合并多张表：合并会把两批不同量纲的点拼成一张对不上账的图。要精确控制就读 `docs/EXCEL_MIGRATION.md` §4.1 那张表 |
+| 改了文件明明修好了，模型还是引用旧列名 | 该文件的索引状态（`/api/files/{fid}` 的 `chunks`/`index_status`）与 `D:/data/files/<fid>.jsonl` | 正文索引在上传时算一次就落盘（`storage.index_file` 的 `if not force` 分支），**解析判据升级不会自动回头重算旧文件**。绘图与 `GET /table` 是每次现场解析、立刻生效；模型摘录要让老文件也更新，重新上传一份即可。别为这个去放宽 force 逻辑 |
+| 图画出来了，但 X 轴是一条完全等距的直线 | 步骤说明里的「轴映射：…(X)/(Y)/(Z)」；日志 `[TABLE] 自动选列绕开行号列：…` / `[SURFACE] 自动选轴绕开行号列：…` | 自动选轴撞上了 `序号 1,2,3…`。`excel_tool.is_row_index` 要「列名像行号」且「取值连续整数」两个条件同时成立才绕开，且只在用户没点名轴时生效——点名要的列永远照用。想指定就显式填 X/Y/Z 列名，或在需求里写清「用温度当横轴」 |
 | 3D 曲面画出来了但 `note` 写「N 行因三轴未同时取到数字未参与绘图」 | 该 job 的 `dropped_rows` 与 `rows` | 如实降级：任一轴在该行缺数就**整行丢弃**，绝不跳过空值——后者会把 X/Y 拉错位、画出数据里不存在的趋势。行数掉到 4 以下会直接报错而不是硬凑 |
 | 想看日志里到底读到了什么值 | 启动加 `--log-level debug` | INFO 级只有列名、比例和形状指纹（`290 K` → `5字[999_A]`），原值一律不落日志——用户上传的是文献数据。DEBUG 才打印前 3 行原值，只在排查当场用，不要把后端常驻跑在 debug |
 | DataFlow 五项校验有 ✗ | 悬浮窗「五项校验」逐项 detail + `spec.repair_log` | `unit`/`precision`/`axis`/`missing_zero`/`reproducible` 都是机械可修的，两轮内没修好才降级为 notice + 「结论待完善」节点。 ✗ 的产物仍可下载，但结论要人工复核 |
@@ -192,16 +196,23 @@ python -m app.agent.cli --query "..." --file "D:/data/文献.pdf" -v            
 # 只验一份表格到底被读成了什么（不起服务、不碰模型）：列名、每列可转数比例、三条轴能不能配上
 python - <<'PY'
 from app import excel_tool, jobs, plot_3d, storage
-rows, cut = storage.table_rows("D:/data/cv.xlsx", "xlsx")
+path = "D:/data/cv.xlsx"
+rows, cut = storage.table_rows(path, "xlsx")           # 线上绘图与模型预览共用这一条（含换表兜底）
 print("列名 =", list(rows[0]), "| 行数 =", len(rows), "| 截断 =", cut)
 for r in excel_tool.column_report(rows, list(rows[0])):
     print(f"  {r['column']!r:24} 可转数 {r['numeric']}/{r['probed']} 空格 {r['blank']} 首个文本格 {r['first_text_cell']}")
+print("数值列 =", excel_tool.numeric_columns(rows), "| 阈值 =", excel_tool.MIN_NUMERIC_SHARE)
+grid, _cut, used = storage._sheet_grid(path)            # 换表兜底到底用了几张表里的哪一张
+print("实际取数 =", f"第 {used + 1} 张", "| 可绘图列 =", excel_tool.sheet_score(grid),
+      "| 行号列 =", [c for c in rows[0] if excel_tool.is_row_index(c, [r.get(c) for r in rows])])
 print("自动选轴 =", jobs._auto_cols(rows))
 try:
     got = plot_3d.xyz_from_rows(rows)
     print("三条轴 =", got["columns"], "| 入图", got["rows"], "行 | 丢弃", got["dropped_rows"], "行")
 except plot_3d.SurfaceError as exc:
     print("3D 拒绝原因 =", exc)
+# 只按 pandas 引擎再看一遍（parse_excel_bruteforce 不看 EXCEL_PARSER 开关，stdlib 档下这是有意为之的对照）
+print("暴力解析 =", excel_tool.parse_excel_bruteforce(path)["numeric_cols"])
 PY
 
 # 只验公式沙箱（不起服务、不碰模型）：拿一段代码看它能不能算出系列

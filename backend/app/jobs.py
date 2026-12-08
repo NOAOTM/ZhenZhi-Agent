@@ -725,9 +725,9 @@ async def _figure_intent(jid: str, service, message: str, has_csv: bool,
 def _auto_cols(rows: list[dict]) -> tuple[str, str] | None:
     """给「把这份数据画成折线图」自动选列：优先文本列当 X，第一个数值列当 Y。
 
-    数值列的判据是「过半格子能转成数字」（`excel_tool.MIN_NUMERIC_SHARE`），不是整列干净：
-    真实表格里的脚注行、零星空缺、`290 K` 这类带单位写法太常见，逐格全过会把明明有数据的
-    列判成文本，用户侧的症状就是「大模型提取到了数值，底层说没找到可用的数值列」。
+    数值列的判据是「非空格子里 ≥ `excel_tool.MIN_NUMERIC_SHARE`（当前 30%）能转成数字」，
+    不是整列干净：真实表格里的脚注行、零星空缺、`290 K` 这类带单位写法太常见，逐格全过会把
+    明明有数据的列判成文本，用户侧的症状就是「大模型提取到了数值，底层说没找到可用的数值列」。
     """
     cols = [c for c in (rows[0].keys() if rows else []) if c]
     if not cols:
@@ -746,12 +746,22 @@ def _auto_cols(rows: list[dict]) -> tuple[str, str] | None:
                          {c: str(r.get(c))[:24] for c in cols})
     if not num:
         return None
+    # `序号 1,2,3…` 也是数值列，自动选轴时拿它当 Y 会画一条纯等距直线。
+    # 只在没有任何显式指定时绕开，且只在还有别的数值列可选时绕开。
+    pick = [c for c in num if not excel_tool.is_row_index(c, excel_tool.column_series(rows, c))] or num
+    if pick != num:
+        logger.info("[TABLE] 自动选列绕开行号列：%s", "、".join(c for c in num if c not in pick))
     txt = [c for c in cols if c not in num]
     if txt:
-        return txt[0], num[0]
-    x = cols[0]
-    y = next((c for c in num if c != x), None)
+        return txt[0], pick[0]
+    x = pick[0] if len(pick) > 1 else cols[0]
+    y = next((c for c in pick if c != x), None)
     return (x, y) if y else None
+
+
+def _match_col(name: str, cols: list[str]) -> str:
+    """前端/模型给的列名 → 实际列名；判据与 3D 选列共用 `excel_tool.match_column`。"""
+    return excel_tool.match_column(name, cols)
 
 
 def _chart_kind_of(message: str) -> str:
@@ -987,8 +997,12 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
         picked = _auto_cols(rows)
         if not rows or not picked:
             tr.fail("image", "数据表里没有可用的数值列")
+            seen = "、".join(list(rows[0].keys())[:6]) if rows else "无"
             return "", (f"「{table['name']}」里没找到可用的数值列"
-                        + ("（文件过大已截断）" if cut else "") + "，已只给文字建议。")
+                        + ("（文件过大已截断）" if cut else "")
+                        + f"。后端读到的列名是：{seen}；"
+                          f"判定标准是非空格里 ≥{int(excel_tool.MIN_NUMERIC_SHARE * 100)}% 能转成数字。"
+                          "若数据其实在另一张工作表，请把存放数据的那张表另存为一个文件再上传。")
         x_col, y_col = picked
         # 逐行配对再筛，避免「跳过空值」把 X/Y 拉错位画出不存在的趋势
         pairs = [(r.get(x_col), _num(r.get(y_col))) for r in rows]
@@ -2240,11 +2254,14 @@ async def run_chart(jid: str, p: dict, service) -> None:
     tr.finish("load", f"{len(rows)} 行 · {f['ext'].upper()}"
                       + ("（超大文件已截断）" if cut else ""))
     cols = list(rows[0].keys())
-    x_col = p.get("x_col") or cols[0]
-    y_col = p.get("y_col") or (cols[1] if len(cols) > 1 else cols[0])
-    for c in (x_col, y_col):
-        if c not in cols:
-            raise ValueError(f"列不存在：{c}；可用列：{', '.join(cols)}")
+    x_want = p.get("x_col") or cols[0]
+    y_want = p.get("y_col") or (cols[1] if len(cols) > 1 else cols[0])
+    x_col, y_col = _match_col(x_want, cols), _match_col(y_want, cols)
+    for want, got in ((x_want, x_col), (y_want, y_col)):
+        if not got:
+            raise ValueError(f"列不存在：{want}；可用列：{', '.join(cols)}")
+        if got != want:
+            logger.info("[CHART] 传入列名「%s」按空白归一对到实际列「%s」", want, got)
     kind = p.get("chart_type", "line")
     if kind not in {"line", "bar", "scatter", "pie"}:
         raise ValueError(f"未知图表类型：{kind}")

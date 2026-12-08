@@ -35,6 +35,11 @@ CHUNK_TOKENS = 2000
 CHUNK_OVERLAP = 150
 TABLE_MAX_ROWS = 20000
 SHEET_XML_CAP = 16 * 1024 * 1024
+# 换表试探只读前这么几行：判「这页有没有数值列」看的是列的构成，不是全表长度。
+# 没有这道上限，一个 8 张表、每张 2 万行的工作簿会把 16 万行全读一遍。
+_SHEET_PROBE_ROWS = 400
+# 3D 曲面要 X/Y/Z 三列：某张表凑齐三条轴就停止往前扫，不必把剩下的表全读一遍。
+_AXES_NEEDED = 3
 
 _root: Path | None = None
 _reports_root: Path | None = None
@@ -403,27 +408,31 @@ def _sheet_names(z: zipfile.ZipFile) -> list[str]:
                   key=lambda n: int(re.search(r"(\d+)", n.rsplit("/", 1)[-1]).group(1)))
 
 
-def sheet_rows(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS
-               ) -> tuple[list[list[Any]], bool]:
-    """读 XLSX 的第一个工作表，返回 (含表头的二维文本, 是否被截断)。
+def sheet_rows(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS,
+               sheet: int = 0) -> tuple[list[list[Any]], bool]:
+    """读 XLSX 的**第 `sheet` 张**工作表，返回 (含表头的二维文本, 是否被截断)。
 
-    只取第一张表是刻意的：多表工作簿的「该用哪张表」得由用户指定，
-    后端悄悄合并只会画出对不上账的图。
+    默认只读第一张表，且**绝不合并多张表**：多表工作簿的「该用哪张表」得由用户指定，
+    后端悄悄合并只会把两批不同量纲的点拼成一张对不上账的图。
+    换表只发生在 `_sheet_grid()` 里——第一张表凑不出成对的绘图轴（`sheet_score` 低于
+    `excel_tool.MIN_SHEET_SCORE`）时，才在前几张里换一张真有数据的表，并把「用了第几张」如实告诉模型和用户。
 
     这里是两条解析路径的唯一分岔口（任务书 §3.1）：`EXCEL_PARSER` 决定走
     pandas+openpyxl（`excel_tool`）还是走下面这段 zipfile+ElementTree 老代码。
     老代码一行都没删，`stdlib` 档下行为与升级前逐字一致。
     """
     if excel_mode() == "pandas":
-        return _sheet_rows_pandas(path, max_rows=max_rows)
+        return _sheet_rows_pandas(path, max_rows=max_rows, sheet=sheet)
     try:
         with zipfile.ZipFile(path) as z:
             names = _sheet_names(z)
             if not names:
                 raise ValueError("XLSX 里没有工作表，文件可能已损坏或不是 Excel 导出的表格")
+            if sheet >= len(names):
+                raise ValueError(f"表里只有 {len(names)} 张工作表，取不到第 {sheet + 1} 张")
             pool = _shared_strings(z)
-            info = z.getinfo(names[0])
-            raw = z.read(names[0])
+            info = z.getinfo(names[sheet])
+            raw = z.read(names[sheet])
             cut = info.file_size > SHEET_XML_CAP or len(raw) > SHEET_XML_CAP
             xml = raw[:SHEET_XML_CAP]
     except zipfile.BadZipFile as exc:
@@ -454,15 +463,70 @@ def sheet_rows(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS
     return rows, truncated
 
 
-def _sheet_rows_pandas(path: str | Path, *, max_rows: int) -> tuple[list[list[Any]], bool]:
+def _sheet_rows_pandas(path: str | Path, *, max_rows: int,
+                       sheet: int = 0) -> tuple[list[list[Any]], bool]:
     """pandas+openpyxl 路径：上限由 storage 传下去，保证两条路径共用同一套数。
 
     刻意不做「新引擎炸了就退回标准库」：那样用户拿到的是旧口径结果却毫不知情。
     缺依赖或解析失败一律抛中文 ValueError，运维把 `EXCEL_PARSER` 调回 `stdlib` 即可。
     """
     return excel_tool.sheet_rows(
-        path, max_rows=max_rows, ext=Path(str(path)).suffix.lstrip("."),
+        path, sheet=sheet, max_rows=max_rows, ext=Path(str(path)).suffix.lstrip("."),
         formula_policy=_excel_formula_policy, native_types=_excel_native_types)
+
+
+def _sheet_count(path: str | Path) -> int:
+    """工作表张数，只为「要不要往前多试一张表」服务。数不出来就当 1 张，绝不因此报错。"""
+    try:
+        if excel_mode() == "pandas":
+            return len(excel_tool.sheet_names(path))
+        with zipfile.ZipFile(path) as z:
+            return len(_sheet_names(z))
+    except Exception:
+        return 1
+
+
+def _sheet_grid(path: str | Path, *, max_rows: int = TABLE_MAX_ROWS
+                ) -> tuple[list[list[Any]], bool, int]:
+    """读工作表网格，返回 `(网格, 是否截断, 实际用了第几张表)`。
+
+    默认就是第一张表（与升级前逐字一致）。只有一种情况会换表：**第一张表凑不出成对的绘图轴**
+    （`excel_tool.sheet_score` < `MIN_SHEET_SCORE=2`，分数 = 既全是数值、又至少凑得出
+    `MIN_PLOT_POINTS=4` 个点的列数）——典型是「说明页/封面在前、数据在第二张」，此时模型看到的
+    预览里只有标题文字和几行物理常数，用户却确信自己传了数据，症状就是「没找到可用的数值列」。
+    判据不能只是「第一张有没有数值列」：实测的量子热力文件第 1 张是模型说明页，
+    `300.0 K`、`8.314463 J/(mol·K)` 这些参数全都能转成数字，弱判据永远不触发换表，
+    40 行真数据就压在第二张里读不到。这时才在前 `MAX_SHEET_SCAN` 张里挑分数更高的一张，
+    并且用浅读（只读前 `_SHEET_PROBE_ROWS` 行）试探，避免为一张 5 万行的表把每页都读满。
+
+    换表必须留下痕迹：调用方拿到 index>0 时要在给模型的预览和给用户的说明里写明用了第几张表，
+    后端悄悄换表比画错图更难查。
+    """
+    grid, cut = sheet_rows(path, max_rows=max_rows)
+    total = _sheet_count(path)
+    if total < 2:
+        return grid, cut, 0
+    score = excel_tool.sheet_score([r for r in grid if any(str(c).strip() for c in r)])
+    if score >= excel_tool.MIN_SHEET_SCORE:
+        return grid, cut, 0
+    best, best_score = 0, score
+    for i in range(1, min(total, excel_tool.MAX_SHEET_SCAN)):
+        try:
+            probe, _ = sheet_rows(path, max_rows=_SHEET_PROBE_ROWS, sheet=i)
+        except ValueError:
+            continue                      # 空表/损坏的附表直接跳过，别让整份文件读不出来
+        s = excel_tool.sheet_score([r for r in probe if any(str(c).strip() for c in r)])
+        if s > best_score:
+            best, best_score = i, s
+        if best_score >= _AXES_NEEDED:
+            break                         # 已经凑齐三条轴，不必再把剩下的表全读一遍
+    if best == 0:
+        logger.info("[TABLE] 前 %d 张工作表最多只挑出 %d 个可绘图数值列，仍用第一张",
+                    min(total, excel_tool.MAX_SHEET_SCAN), best_score)
+        return grid, cut, 0
+    logger.info("[TABLE] 第一张工作表挑不出成对的数值列（只 %d 个），改用第 %d 张的 %d 个重新解析",
+                score, best + 1, best_score)
+    return sheet_rows(path, max_rows=max_rows, sheet=best) + (best,)
 
 
 def _rows_to_csv(rows: list[list[str]]) -> str:
@@ -482,17 +546,17 @@ def _delim_of(text: str) -> str:
 
 
 def _sheet_to_dicts(rows: list[list[Any]], cut: bool = False) -> tuple[list[dict[str, Any]], bool]:
-    """二维表 → [{列名: 值}]：空表头补「列N」、重名后者覆盖，xlsx 与 xls 共用同一套规则。
+    """二维表 → [{列名: 值}]：xlsx、xls、CSV 共用同一套规则。
 
-    表头是哪一行由 `excel_tool.pick_header_row` 说——两条解析档必须同一个判据，
-    否则合并标题行的文件换个 `EXCEL_PARSER` 就得到两套列名。
+    表头是哪一行、列名怎么洗，全部由 `excel_tool.header_and_rows` 说——两条解析档、
+    三种文件后缀必须同一套判据，否则合并标题行的文件换个 `EXCEL_PARSER`、
+    或者从 CSV 换成 xlsx，就得到两套列名，模型报回来的轴名立刻对不上。
     """
     rows = [r for r in rows if any(str(c).strip() for c in r)]
     if len(rows) < 2:
         raise ValueError("XLSX 里只有表头或全空，没有可绘图的数据行")
-    i = excel_tool.pick_header_row(rows)
-    head = [(str(c) or f"列{j + 1}").strip() for j, c in enumerate(rows[i])]
-    return [dict(zip(head, r)) for r in rows[i + 1:]], cut
+    head, body = excel_tool.header_and_rows(rows)
+    return [dict(zip(head, r)) for r in body], cut
 
 
 def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
@@ -507,11 +571,13 @@ def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
         # 现在只有「pandas 档 + 装了 xlrd」才真读得动；条件不满足时保持原来的逐字文案，
         # 绝不为了少报错而悄悄换个引擎试试。
         if excel_mode() == "pandas" and excel_tool.xlrd_available():
-            return _sheet_to_dicts(*sheet_rows(path))
+            grid, cut, _ = _sheet_grid(path)
+            return _sheet_to_dicts(grid, cut)
         raise ValueError("旧版 .xls 是二进制表格，当前解析器不支持；"
                          "请在 Excel 里另存为 .xlsx 或 .csv 后重新上传")
     if ext in SHEET_EXT:
-        return _sheet_to_dicts(*sheet_rows(path))
+        grid, cut, _ = _sheet_grid(path)
+        return _sheet_to_dicts(grid, cut)
     if ext == "json":
         data = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
         if isinstance(data, dict):
@@ -535,6 +601,19 @@ def table_rows(path: str | Path, ext: str, *, limit_bytes: int = 8 * 1024 * 1024
     raise ValueError(f"「.{ext}」不是可解析的表格；请另存为 CSV 或 XLSX 后再绘图")
 
 
+def bruteforce_table(path: str | Path, ext: str) -> dict:
+    """和 `table_rows` 同一条读表路径，额外回「后端认为哪些列是数值列」。
+
+    存在的意义只有一个：用户看到「没找到可用的数值列」时，需要知道后端到底读出了什么列、
+    其中哪些被判定成数值。走 `table_rows` 而不是 `excel_tool.parse_excel_bruteforce`，
+    是为了让 `EXCEL_PARSER=stdlib` 回滚档依然生效——判据两档共用，读表引擎由开关决定。
+    """
+    rows, cut = table_rows(path, ext)
+    out = excel_tool.brute_report(rows)
+    out["truncated"] = bool(cut)
+    return out
+
+
 def read_document(path: str, ext: str) -> tuple[list[str], bool]:
     """返回 (每页/每段文本列表, 是否被截断)。PDF 取前 PDF_MAX_PAGES 页。"""
     if ext == "pdf":
@@ -554,8 +633,13 @@ def read_document(path: str, ext: str) -> tuple[list[str], bool]:
             raise ValueError("DOCX 解析结果为空：文档可能是纯图片或受保护内容，请另存为文字版")
         return _split_plain(text), False
     if ext in SHEET_EXT:
-        rows, cut = sheet_rows(path)
-        text = _rows_to_csv([r for r in rows if any(str(c).strip() for c in r)])
+        grid, cut, used = _sheet_grid(path)
+        text = _rows_to_csv([r for r in grid if any(str(c).strip() for c in r)])
+        if used:
+            # 喂给模型的预览必须和绘图读同一张表，否则模型报出的列名在数据里根本不存在；
+            # 换了表就在正文里写明白，让报告里的数字能追溯到用户自己的文件。
+            text = (f"（注：本文件的数值数据取自第 {used + 1} 张工作表，"
+                    f"第 1 张表里没有可用的数值列）\n" + text)
         if len(text.strip()) < 40:
             raise ValueError("XLSX 解析结果为空：表里没有可读的单元格内容")
         return _split_plain(text), cut

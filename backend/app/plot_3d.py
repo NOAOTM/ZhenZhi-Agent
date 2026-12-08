@@ -82,7 +82,8 @@ except Exception as exc:                        # 缺包 / 缺 libgl / VTK 自�
     logger.info("pyvista 不可用，3D 曲面只用 matplotlib：%s", _PV_IMPORT_ERROR)
 
 # 输入与资源的硬上限：越界的请求根本进不了 matplotlib
-MIN_POINTS = 4
+# 「至少几个点才算数值列」与选表判据必须是同一个数（定义在 excel_tool，它不依赖本模块）
+MIN_POINTS = excel_tool.MIN_PLOT_POINTS
 MAX_POINTS = 20000
 MAX_GRID = 200
 MIN_GRID = 8
@@ -1472,6 +1473,15 @@ def _short(v: object, limit: int = 24) -> str:
     return s if len(s) <= limit else s[:limit] + "…"
 
 
+def _resolve_axis(name: str, cols: list[str]) -> str:
+    """模型报回来的轴名 → 实际列名，判据在 `excel_tool.match_column`（只归一空白与大小写）。
+
+    模型常把 `定容\n热容 Cv` 写成 `定容热容 Cv`，或自己加/删一个空格。以前这里只做精确匹配，
+    一个字对不上就抛「列不存在」，而用户看到的像是后端读不到数据。
+    """
+    return excel_tool.match_column(name, cols)
+
+
 def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
                   z_col: str = "", max_points: int | None = None) -> dict:
     """从表格行里取三条数值列，供 /api/jobs(kind=surface3d) 与科研绘图共用。
@@ -1479,8 +1489,8 @@ def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
     指定了列名就严格按列名取；没指定时自动挑三个数值列，只有两个数值列
     就把首个文本列按出现顺序编码成 X（分类变量的常规画法），并在 note 里说清是编码值。
 
-    「数值列」的判据在 `excel_tool`：整列里**能转成数字的格子占过半**就算数值列，
-    转不下的行（脚注、空缺、`290 K` 这类带单位写法）单独丢掉并在 note 里报数——
+    「数值列」的判据在 `excel_tool`：整列里**能转成数字的非空格子占 `MIN_NUMERIC_SHARE`（当前 30%）**
+    就算数值列，转不下的行（脚注、空缺、`290 K` 这类带单位写法）单独丢掉并在 note 里报数——
     早先这里要求逐格全过，真实表格几乎必挂，症状正是「模型认出了列，后端说没有数值列」。
     """
     cap = int(max_points or _cfg.get("max_points") or MAX_POINTS)
@@ -1501,13 +1511,34 @@ def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
         got, total = stat.get(name, (0, 0))
         return got >= MIN_POINTS and (not total or got / total >= excel_tool.MIN_NUMERIC_SHARE)
 
-    asked = {"x": (x_col or "").strip(), "y": (y_col or "").strip(), "z": (z_col or "").strip()}
-    for axis, col in asked.items():
-        if col and col not in cols:
-            raise SurfaceError(f"列不存在：{col}（{axis.upper()} 轴）；可用列：{', '.join(cols)}")
+    asked: dict[str, str] = {}
+    for axis, raw in (("x", x_col), ("y", y_col), ("z", z_col)):
+        name = str(raw or "").strip()
+        if not name:
+            asked[axis] = ""
+            continue
+        if name in cols:
+            asked[axis] = name
+            continue
+        hit = _resolve_axis(name, cols)
+        if not hit:
+            raise SurfaceError(f"列不存在：{name}（{axis.upper()} 轴）；可用列：{', '.join(cols)}")
+        logger.info("[SURFACE] %s 轴给的列名「%s」按空白归一对到实际列「%s」",
+                    axis.upper(), name, hit)
+        asked[axis] = hit
 
     nums = [c for c in cols if is_numeric(c)]
     txts = [c for c in cols if c not in nums]
+    # 自动选轴时才用得上：`序号 1,2,3…` 这种行号列当然是数值列，拿它当轴会画出一条
+    # 等距直线，把真正的自变量挤出画面。用户点名的列永远照用，不做任何剔除。
+    row_idx = {c for c in nums if excel_tool.is_row_index(c, series[c])}
+    if row_idx and not any(asked.values()):
+        logger.info("[SURFACE] 自动选轴绕开行号列：%s", ", ".join(sorted(row_idx)))
+    for axis, col in asked.items():
+        if col and col not in nums:
+            logger.warning("[SURFACE] 指定的 %s 轴列「%s」被判为非数值列：可转数 %d/%d，阈值 %.0f%%",
+                           axis.upper(), col, stat[col][0], stat[col][1],
+                           excel_tool.MIN_NUMERIC_SHARE * 100)
     # 判定过程要能在日志里复原：哪个用户文件被读成了什么样，只看返回值是猜不出来的。
     # 这里只报列名与比例，原值不进日志（形状指纹见 excel_tool._fingerprint）。
     logger.info("[SURFACE] %d 行 · 数值列 %s · 非数值列 %s", len(rows),
@@ -1525,6 +1556,8 @@ def xyz_from_rows(rows: list[dict], x_col: str = "", y_col: str = "",
         if auto[i]:
             continue
         pool = [c for c in nums if c not in taken]
+        if len(pool) > 1:
+            pool = [c for c in pool if c not in row_idx] or pool
         if pool:
             auto[i] = pool[0]
             taken.add(pool[0])

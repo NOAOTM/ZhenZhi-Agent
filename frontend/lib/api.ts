@@ -472,11 +472,23 @@ export async function fetchReadingText(id: string): Promise<ReadingPayload> {
 }
 
 /** 后端解析出的表格结构：列名必须由后端给，XLSX 是 zip+xml，浏览器自己读只会拿到乱码 */
+export interface FileTableNumeric {
+  column: string;
+  numeric: number;   // 非空且能转成数字的格子数
+  probed: number;    // 非空格子数（分母刻意不含空值）
+  share: number;
+  blank: number;
+}
+
 export interface FileTableMeta {
   name: string;
   ext: string;
   rows: number;
   columns: string[];
+  /** 绘图真正会用的那几列：与 `columns` 不一致就说明后端把某一列判成了文本列 */
+  numeric_cols: string[];
+  numeric_detail: FileTableNumeric[];
+  min_numeric_share: number;
   truncated: boolean;
   preview: Record<string, string | number | boolean | null>[];
 }

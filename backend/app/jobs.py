@@ -685,16 +685,21 @@ async def _figure_image(jid: str, uid: str, intent: dict, files: list[dict],
             logger.error("[JOB %s] 聊天内 3D 曲面未产出：%s", jid, reason)
             tr.fail("image", reason[:160])
             return "", f"3D 曲面未能生成：{reason}。文字建议仍然有效，可调整数据后重试。"
-        url = str(info["image_url"])
-        emit(jid, {"type": "artifact", "kind": "png", "name": url.rsplit("/", 1)[-1],
-                   "url": url})
-        tr.finish("image", f"{info['method_used']} · {info['points_used']} 点")
+        # 一次渲染到底出了几张，只看 charts：聊天里也并排贴出这三张真实图，
+        # 只贴第一张等于把另外两张的存在藏起来（用户会以为只生成了一张）。
+        charts = plot_3d.chart_rows(info)
+        for c in charts:
+            emit(jid, {"type": "artifact", "kind": "png", "name": c["file_name"],
+                       "url": c["url"], "title": c["title"] or "3D 曲面"})
+        tr.finish("image", f"{info['method_used']} · {info['points_used']} 点 · {len(charts)} 张")
         note = (f"已用真实数值渲染 3D 曲面：{picked['note']}；实际插值方法 "
                 f"{info['method_used']}（渲染引擎 {info.get('engine_used') or 'matplotlib'}），"
                 f"网格 {info['grid_shape'][0]}×{info['grid_shape'][1]}，"
                 f"耗时 {info['elapsed_seconds']} 秒。"
                 + (f"补充说明：{info['note']}。" if info.get("note") else ""))
-        return f"\n\n![{caption}]({url})\n\n[📥 保存到本地]({url})", note
+        md = "\n\n".join(f"![{caption} · {c['title'] or '3D 曲面'}]({c['url']})" for c in charts)
+        links = "　".join(f"[📥 保存{c['title'] or '原图'}]({c['url']})" for c in charts)
+        return f"\n\n{md}\n\n{links}", note
     if action == "plot_data":
         table = _pick_table(files)
         if not table:
@@ -1281,7 +1286,12 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
         tr.close()
         return
     url = str(info["image_url"])
-    emit(jid, {"type": "artifact", "kind": "png", "name": url.rsplit("/", 1)[-1], "url": url})
+    # 组图是三张独立 PNG，每张都要单独 emit：任务面板与历史折叠面板都按 artifact 列表挂下载按钮，
+    # 只发第一张等于把另外两张藏进磁盘，用户根本不知道它们存在。
+    charts = plot_3d.chart_rows(info)
+    for c in charts:
+        emit(jid, {"type": "artifact", "kind": "png", "name": c["file_name"], "url": c["url"],
+                   "title": c["title"] or "3D 曲面"})
     # 矢量件（SVG/PDF）与 PNG 同一次渲染产出：kind 直接用格式名，前端按它渲染下载按钮
     exports = dict(info.get("exports") or {})
     for fmt in plot_3d._EXPORT_FMT:
@@ -1311,6 +1321,8 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
                "method_used": info["method_used"], "grid_shape": list(info["grid_shape"]),
                "points_used": info["points_used"], "extrapolated_cells": filled,
                "views": info.get("views", "single"), "panels": panels,
+               # 组图到底出了几张，以 charts 为准；刷新后 /status 快照还要能恢复出三张缩略图
+               "charts": charts,
                "method_bands": dict(info.get("method_bands") or {}),
                # 诊断/自检/版本快照同样进终态：刷新后 /status 快照还能把这段话原样恢复
                "diagnostics": diag, "holdout": dict(info.get("holdout") or {}),
@@ -1741,7 +1753,10 @@ def job_status(jid: str, request: Request):
             progress = {"currentStep": ev.get("currentStep"), "totalSteps": ev.get("totalSteps"),
                         "percent": ev.get("percent"), "etaSeconds": ev.get("etaSeconds")}
         elif t == "artifact":
-            artifacts.append({"kind": ev.get("kind"), "name": ev.get("name"), "url": ev.get("url")})
+            # 组图一次出三张 png，中文名（平滑曲面/等高线投影/线框）只挂在事件上，
+            # 这里不带过去的话，刷新页面后任务中心就只剩一串 -2-contour.png 这种机器名
+            artifacts.append({"kind": ev.get("kind"), "name": ev.get("name"),
+                              "url": ev.get("url"), "title": ev.get("title")})
         elif t == "content":
             content_chars += len(ev.get("delta") or "")
         elif t == "error":

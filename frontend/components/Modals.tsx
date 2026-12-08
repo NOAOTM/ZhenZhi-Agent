@@ -125,8 +125,9 @@ export function JobsPanel({ onClose }: { onClose: () => void }) {
                 }}>查看</button>
               )}
               {j.artifacts.map(a => (
-                <a key={a.url} className="btn-secondary" href={artifactUrl(a.url)} download={a.name}>
-                  <Icon name="doc" size={14} /> {a.name}
+                <a key={a.url} className="btn-secondary" href={artifactUrl(a.url)} download={a.name}
+                   title={a.name}>
+                  <Icon name="doc" size={14} /> {a.title || a.name}
                 </a>
               ))}
             </span>

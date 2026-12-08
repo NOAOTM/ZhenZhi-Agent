@@ -95,8 +95,10 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         break;
       case 'artifact':
         // 刷新后 SSE 会从 seq=1 重放，同一个产物会再来一次事件，按 url 去重才不会成双
+        // 组图一次 emit 三张 png，中文名（平滑曲面/等高线投影/线框）只有后端知道，原样带过去
         patch(id, j => (j.artifacts.some(a => a.url === ev.url) ? j
-          : { ...j, artifacts: [...j.artifacts, { kind: ev.kind, name: ev.name, url: ev.url }] }));
+          : { ...j, artifacts: [...j.artifacts,
+              { kind: ev.kind, name: ev.name, url: ev.url, title: ev.title }] }));
         break;
       case 'step':
         patch(id, j => {

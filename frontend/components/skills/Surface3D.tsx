@@ -19,11 +19,15 @@ const METHODS = [
   { id: 'nearest', label: 'nearest · 最近邻（保底，绝不出现空洞）' },
 ];
 
-// 三联图 = 平滑曲面 / 等高线投影 / 线框。线框那格是自查工具：插值留没留台阶，看网格就看得出来。
+// 线框那张是自查工具：插值留没留台阶，看网格就看得出来。
+// gallery（默认）= 同一份插值结果一次出三张独立 PNG，可各自下载；triptych = 三格合成一张对照图。
 const VIEW_MODES = [
   { id: 'single', label: '单视图 · 平滑曲面' },
-  { id: 'triptych', label: '三视图 · 曲面+等高线+线框' },
+  { id: 'triptych', label: '三视图 · 合成一张' },
+  { id: 'gallery', label: '组图 · 三张独立图' },
 ] as const;
+
+type ViewMode = typeof VIEW_MODES[number]['id'];
 
 const EXPORT_FMT = [
   { id: 'svg', label: 'SVG' },
@@ -72,7 +76,7 @@ export default function Surface3D() {
   const [title, setTitle] = useState('');
   const [elev, setElev] = useState('28');
   const [azim, setAzim] = useState('-60');
-  const [views, setViews] = useState<'single' | 'triptych'>('single');
+  const [views, setViews] = useState<ViewMode>('gallery');
   const [fmts, setFmts] = useState<Array<'svg' | 'pdf'>>([]);
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -124,7 +128,10 @@ export default function Surface3D() {
 
   const job = jobId ? jobs[jobId] : undefined;
   const running = job?.status === 'running';
-  const png = job?.artifacts.find(a => a.kind === 'png');
+  // 组图模式下后端会 emit 三张 png，画廊按数组渲染；单视图/三联图本来就只有一张，同一段代码够用
+  const pngs = (job?.artifacts || []).filter(a => a.kind === 'png');
+  // 每张图的标题优先用后端 emit 的中文名（平滑曲面/等高线投影/线框），拿不到才退回请求里的视图口径
+  const pngTitle = views === 'triptych' ? '三视图合成' : '平滑曲面';
   const vectors = (job?.artifacts || []).filter(a => a.kind === 'svg' || a.kind === 'pdf');
 
   const submit = useCallback(async () => {
@@ -336,6 +343,13 @@ export default function Surface3D() {
             两个引擎的格子含义一致。CPU 软渲染下耗时约为单视图的 2~3 倍。
           </div>
         )}
+        {views === 'gallery' && (
+          <div className="ims-notice">
+            一次任务、一次插值，输出「平滑曲面 / 等高线投影 / 线框」<b>三张独立 PNG</b>（不是拼在一张图里），
+            每张各有一个下载按钮，也都会进「AI 文生图」板块的历史记录。三张图数值完全同源，差别只在画法。
+            CPU 软渲染下耗时约为单视图的 2~3 倍。
+          </div>
+        )}
         {fmts.length > 0 && (
           <div className="ims-notice">
             矢量件与 PNG 同名同目录，产出后在结果区各给一个下载按钮；单张导出失败只在说明里如实标注，
@@ -385,20 +399,33 @@ export default function Surface3D() {
             />
           )}
           {job.error && <div className="chat-error">{job.error}</div>}
-          {running && !png && <div className="chat-notice">{LOADING_TEXT}</div>}
-          {png && !running && (
+          {running && !pngs.length && <div className="chat-notice">{LOADING_TEXT}</div>}
+          {pngs.length > 0 && !running && (
             <>
-              <img
-                className="chart-img"
-                src={artifactUrl(png.url)}
-                alt="3D 平滑曲面"
-                onError={() => setError('图片加载失败：服务端的 PNG 可能已被清理，请重新生成。')}
-              />
+              <div className="s3d-gallery">
+                {pngs.map(a => (
+                  <figure key={a.url} className="s3d-cell">
+                    <figcaption className="s3d-cell-title">
+                      {a.title || pngTitle}
+                    </figcaption>
+                    <img
+                      className="chart-img"
+                      src={artifactUrl(a.url)}
+                      alt={a.title || '3D 平滑曲面'}
+                      onError={() => setError('图片加载失败：服务端的 PNG 可能已被清理，请重新生成。')}
+                    />
+                    <a className="btn-secondary" href={artifactUrl(a.url)} download={a.name}>
+                      <Icon name="doc" size={14} /> 下载此图
+                    </a>
+                  </figure>
+                ))}
+              </div>
               <div className="ims-result-foot">
-                <span>已用真实数值渲染 · 原图保存在服务端 /data/images（300 DPI）</span>
-                <a className="btn-secondary" href={artifactUrl(png.url)} download={png.name}>
-                  <Icon name="doc" size={14} /> 保存到本地
-                </a>
+                <span>
+                  {pngs.length > 1
+                    ? `${pngs.length} 张图来自同一次插值 · 真实数值渲染，原图保存在服务端 /data/images（300 DPI）`
+                    : '已用真实数值渲染 · 原图保存在服务端 /data/images（300 DPI）'}
+                </span>
                 {vectors.map(a => (
                   <a key={a.url} className="btn-secondary" href={artifactUrl(a.url)} download={a.name}>
                     <Icon name="doc" size={14} /> 下载 {a.kind.toUpperCase()}

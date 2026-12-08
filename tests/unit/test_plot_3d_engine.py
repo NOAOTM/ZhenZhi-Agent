@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -315,8 +316,13 @@ async def test_render_surface_falls_back_with_note(monkeypatch: pytest.MonkeyPat
     assert "matplotlib" in info["note"] and "pyvista" in info["note"]
     assert info["engine_fallback_reason"]
     assert Path(info["image_url"].rsplit("/", 1)[-1]).name.endswith(".png")
+    # 请求没写 views -> 模型默认 gallery（三张独立图），所以「真正产出的那一张」现在是三张。
+    # 断言跟着产物口径走，否则改默认值就等于悄悄放宽了「半成品必须清干净」这条要求。
     produced = list(tmp_path.glob("*.png"))
-    assert len(produced) == 1, "半成品 PNG 必须清掉，只留真正产出的那一张"
+    assert info["views"] == "gallery" and len(info["charts"]) == 3
+    assert len(produced) == 3, "pyvista 的半成品必须清干净，只留 matplotlib 真正产出的那三张"
+    assert {p.name for p in produced} == {c["file_name"] for c in info["charts"]}, \
+        "charts 里的文件名必须与磁盘一一对应，多一张少一张都算说谎"
 
 
 @pytest.mark.asyncio
@@ -691,6 +697,82 @@ def test_pv_single_view_stays_single(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert pl.shape is None and pl.subplots == []
 
 
+# --------------------------------------------------------------- 组图（三张独立图）
+
+def test_gallery_outputs_three_independent_pngs(tmp_path: Path) -> None:
+    """任务书原文：一次渲染、同一份数据、三张能各自下载的真实图片。"""
+    x, y, z = _sample()
+    out = tmp_path / "g.png"
+    info = plot_3d.generate_smooth_3d_surface(x, y, z, out, grid_resolution=32,
+                                              views="gallery", title="响应面")
+
+    assert info["views"] == "gallery" and info["panels"] == 3
+    assert [c["kind"] for c in info["charts"]] == ["smooth", "contour", "wireframe"]
+    assert [c["title"] for c in info["charts"]] == ["平滑曲面", "等高线投影", "线框"]
+    assert info["image_url"] == info["charts"][0]["url"], "主图就是组图第 1 张，不能另起一张"
+    assert len({c["file_name"] for c in info["charts"]}) == 3, "三张图不能指向同一个文件"
+    for c in info["charts"]:
+        p = tmp_path / c["file_name"]
+        assert p.is_file() and p.stat().st_size > 1024, f"{c['title']} 没有真正落盘"
+        assert c["url"] == f"/api/images/{p.name}"
+
+
+@pytest.mark.parametrize("mode", ["single", "triptych"])
+def test_non_gallery_views_still_report_one_chart(tmp_path: Path, mode: str) -> None:
+    """前端只认 charts 数组：单视图/三联图也得给一条，不能用 views 字符串反推张数。"""
+    x, y, z = _sample()
+    info = plot_3d.generate_smooth_3d_surface(x, y, z, tmp_path / f"{mode}.png",
+                                              grid_resolution=28, views=mode)
+    assert len(info["charts"]) == 1
+    assert info["charts"][0]["url"] == info["image_url"]
+    assert info["panels"] == (3 if mode == "triptych" else 1)
+
+
+def test_pv_gallery_three_windows_and_same_numbers(monkeypatch: pytest.MonkeyPatch,
+                                                   tmp_path: Path) -> None:
+    """组图在 pyvista 侧同样是三张：三次全幅独立窗口，且数值段与 matplotlib 一字不差。"""
+    x, y, z = _sample()
+    monkeypatch.setattr(plot_3d, "_HAVE_PV", True)
+    monkeypatch.setattr(plot_3d, "_pv", _fake_pyvista())
+    monkeypatch.setattr(plot_3d, "_pv_probe", None)
+    info = plot_3d.generate_smooth_3d_surface_pyvista(
+        x, y, z, tmp_path / "pg.png", grid_resolution=30, views="gallery")
+
+    assert [c["kind"] for c in info["charts"]] == ["smooth", "contour", "wireframe"]
+    assert all((tmp_path / c["file_name"]).is_file() for c in info["charts"])
+    # 窗口探测也会开一个 Plotter，它不 add_mesh，所以只统计真正画图的那三个
+    plotters = [p for p in plot_3d._pv._plotter_cls.live
+                if any(c[0] == "add_mesh" for c in p.calls)]
+    assert len(plotters) == 3 and all(p.closed for p in plotters), \
+        "三张图三个窗口，画完必须各自关掉，否则连续请求必 OOM"
+    assert all(p.shape is None and p.subplots == [] for p in plotters), \
+        "组图是三次独立全幅渲染，不是把三联图切成三块"
+    meshes = [c[1] for p in plotters for c in p.calls if c[0] == "add_mesh"]
+    assert any(m.get("smooth_shading") is True and m.get("show_edges") is False for m in meshes)
+    assert any(m.get("style") == "wireframe" for m in meshes)
+    assert any(m.get("render_lines_as_tubes") for m in meshes), "等高线那张必须真的画了等值线"
+    bars = [c[1] for p in plotters for c in p.calls if c[0] == "bar"]
+    assert len(bars) == 3 and sum(1 for b in bars if b.get("unique_bar")) == 2, \
+        "每格都得有自己的色条，跨窗口共享等于后两格没有量程参照"
+
+    ref = plot_3d.generate_smooth_3d_surface(x, y, z, tmp_path / "mg.png",
+                                             grid_resolution=30, views="gallery")
+    for key in ("grid_shape", "method_used", "method_bands", "points_used", "dropped_points",
+                "extrapolated_cells", "diagnostics", "holdout", "provenance"):
+        assert info[key] == ref[key], f"换引擎就换数值：{key}"
+    assert [c["kind"] for c in ref["charts"]] == [c["kind"] for c in info["charts"]]
+
+
+def test_drop_outputs_clears_gallery_siblings_only_for_itself(tmp_path: Path) -> None:
+    """清理必须连组图的兄弟文件一起删，但绝不能顺手删掉别人家的图。"""
+    names = ["a.png", "a-2-contour.png", "a-3-wireframe.png", "a.svg",
+             "a-2-contour.svg", "b.png", "b-2-contour.png"]
+    for n in names:
+        (tmp_path / n).write_bytes(b"x" * 4096)
+    plot_3d._drop_outputs(tmp_path / "a.png")
+    assert {p.name for p in tmp_path.iterdir()} == {"b.png", "b-2-contour.png"}
+
+
 def test_pv_vector_exports_report_urls_and_failures(monkeypatch: pytest.MonkeyPatch,
                                                     tmp_path: Path) -> None:
     x, y, z = _sample()
@@ -765,6 +847,31 @@ def test_font_gate_fixes_minus_and_vector_fonttype() -> None:
     assert set(np.atleast_1d(fam)) == {"sans-serif"}, fam
     sans = list(plot_3d.plt.rcParams["font.sans-serif"])
     assert sans and sans[-1] == "DejaVu Sans", "中文字体排在队首，西文兜底必须留在队尾"
+
+
+def test_glyph_watch_collects_only_missing_glyph_warnings() -> None:
+    """matplotlib 缺字形只 warn 不报错，图照样落盘：这类告警必须被接住而不是冲进日志。"""
+    with plot_3d._glyph_watch() as found:
+        warnings.warn("Glyph 8315 (\\N{SUPERSCRIPT MINUS}) missing from font(s) Microsoft YaHei.",
+                      UserWarning, stacklevel=2)
+        warnings.warn("Glyph 8315 (\\N{SUPERSCRIPT MINUS}) missing from font(s) Microsoft YaHei.",
+                      UserWarning, stacklevel=2)
+        warnings.warn("这条与字形无关，不该混进来", UserWarning, stacklevel=2)
+    assert found == {8315: "Microsoft YaHei"}, "同一码位只记一次，无关告警一条不收"
+
+
+def test_glyph_note_names_the_missing_characters() -> None:
+    s = plot_3d._glyph_note({8315: "Microsoft YaHei", 0x2192: "Microsoft YaHei"})
+    assert "方框" in s and "⁻" in s and "→" in s, s
+    assert "Microsoft YaHei" in s, "得说清是哪个字体缺字，用户才知道要装什么"
+
+
+def test_plain_render_note_has_no_glyph_complaint(tmp_path: Path) -> None:
+    """正常中文标题不该被缺字说明污染：note 里冒出来就真的是丢字形了。"""
+    x, y, z = _sample()
+    info = plot_3d.generate_smooth_3d_surface(x, y, z, tmp_path / "glyph.png",
+                                              grid_resolution=28, title="温度-浓度响应面")
+    assert "方框绘制" not in info["note"], info["note"]
 
 
 def test_chain_for_respects_user_method_and_rbf_slot() -> None:

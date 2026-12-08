@@ -7,7 +7,10 @@
 
 渲染引擎由 SURFACE3D_ENGINE 选择（matplotlib | pyvista，默认 matplotlib）：两个引擎共用
 同一条「清洗 -> 分带插值」数值链路，只换画法；pyvista 缺库或缺 libgl 时透明回落并在 note 留痕。
-`views="triptych"` 出「平滑曲面 / 等高线投影 / 线框」三联图，`exports=["svg","pdf"]` 追加矢量下载件。
+`views` 三种口径：`single` 一张平滑曲面、`triptych` 三画面合成一张、
+`gallery`（接口默认）同一份插值结果输出「平滑曲面 / 等高线投影 / 线框」**三张独立 PNG**；
+一次到底产出了几张，只看返回值里的 `charts` 数组，不要拿 views 字符串反推。
+`exports=["svg","pdf"]` 追加矢量下载件（组图模式只对第 1 张生效）。
 无头渲染的选型依据与实测报告在 tools/pyvista-headless/，接入说明在 docs/PYVISTA_HEADLESS.md。
 
 三条活命约束（4 核 8G 无 GPU 容器）：
@@ -18,13 +21,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
+import re
 import threading
 import time
 import uuid
+import warnings
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -84,7 +90,9 @@ DEFAULT_GRID = 120
 _CHAIN = ("cubic", "rbf", "linear", "nearest")   # 分带降级链顺序（rbf 是服务端自动档，不开放给用户选）
 _METHODS = ("cubic", "linear", "nearest")        # 用户在请求里能选的方法
 _ENGINES = ("matplotlib", "pyvista")            # SURFACE3D_ENGINE 的合法取值
-_VIEWS = ("single", "triptych")                 # 单视图 / 三视图三联（平滑曲面·等高线·线框）
+_VIEWS = ("single", "triptych", "gallery")     # 单视图 / 三联合成图 / 三张独立图（供挑选）
+_GALLERY: tuple[tuple[str, str], ...] = (      # (键, 图内与前端卡片都用的中文名)
+    ("smooth", "平滑曲面"), ("contour", "等高线投影"), ("wireframe", "线框"))
 _EXPORT_FMT = ("svg", "pdf")                    # 矢量下载格式；PNG 是主图，不在此列
 _EXPORT_TYPE = {"svg": "image/svg+xml", "pdf": "application/pdf"}
 _CONTOUR_LEVELS = 12                            # 等高线条数，两个引擎用同一个数才可比
@@ -664,28 +672,147 @@ def _export_url(export_path: Path) -> str:
 
 
 def _drop_outputs(png_path: Path) -> None:
-    """一次渲染的全部落盘件（PNG + 同名 SVG/PDF）：失败路径必须清干净。"""
-    for p in (png_path, *(png_path.with_suffix(f".{fmt}") for fmt in _EXPORT_FMT)):
+    """一次渲染的全部落盘件（PNG + 同名 SVG/PDF + 组图的兄弟文件）：失败路径必须清干净。
+
+    组图模式的兄弟文件名由主图 stem 派生（`<stem>-2-contour.png`），调用方只持有主图路径，
+    所以这里按通配找齐，否则一次失败的渲染会在静态目录里留两张没人引用的孤儿 PNG。
+    """
+    targets = [png_path, *(png_path.with_suffix(f".{fmt}") for fmt in _EXPORT_FMT)]
+    try:
+        targets.extend(sorted(png_path.parent.glob(f"{png_path.stem}-[0-9]-*")))
+    except (OSError, ValueError, IndexError):
+        pass                      # glob 只服务于清理，绝不能让清理本身再抛异常
+    for p in targets:
         try:
             p.unlink(missing_ok=True)
         except OSError:
             pass
 
 
-def _drop_exports(png_path: Path, done: dict[str, str]) -> None:
-    """主图失败时连带删掉已导出的矢量件：宁可一个都没有，也不能留半套产物。"""
-    for fmt in _EXPORT_FMT:
-        p = png_path.with_suffix(f".{fmt}")
-        try:
-            if p.is_file():
-                p.unlink()
-        except OSError:
-            pass
-    done.clear()
-
-
 def _note_add(note: str, extra: str) -> str:
     return "；".join(v for v in (note, extra) if v)
+
+
+# matplotlib 排版时遇到当前字体没有的字形，只按这条格式 warn（见 matplotlib/_text_helpers.py）
+_GLYPH_MISSING_RE = re.compile(r"^Glyph (\d+) \(.*?\) missing from font\(s\) (.*)\.$")
+
+
+@contextlib.contextmanager
+def _glyph_watch() -> Iterator[dict[int, str]]:
+    """收集渲染期间「这个字形当前字体没有」的告警，键是码位、值是缺它的字体族。
+
+    这类告警默认只打一次日志、图照样落盘，用户拿到的是一张带方框的成品却毫不知情；
+    豆腐块是这次改造的头号问题，所以缺什么字必须回写到 note 里，不能只留在服务端日志。
+    """
+    found: dict[int, str] = {}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        yield found
+    for w in caught:
+        m = _GLYPH_MISSING_RE.match(str(w.message))
+        if m:
+            found.setdefault(int(m.group(1)), m.group(2))
+
+
+def _glyph_note(found: dict[int, str]) -> str:
+    """把缺字集合翻成一句能直接照做的中文说明。"""
+    chars = "".join(sorted({chr(c) for c in found
+                            if 0x20 <= c < 0xD800 or 0xE000 <= c < 0x110000}))
+    fonts = "、".join(sorted({v for v in found.values() if v})) or "当前字体"
+    return (f"图内 {len(found)} 个字符在「{fonts}」里没有字形，已按方框绘制："
+            f"{chars or '（不可打印字符）'}；请改用常见字符，或为容器安装覆盖这些符号的字体")
+
+
+def _save(fig: Any, path: Path, missing: dict[int, str], **kw: Any) -> None:
+    """savefig + 缺字收集：字形告警只在真正排版落盘这一刻才出现。"""
+    with _glyph_watch() as got:
+        fig.savefig(str(path), **kw)
+    missing.update(got)
+
+
+def _gallery_paths(out: Path) -> list[Path]:
+    """组图模式下三张独立 PNG 的落盘路径，第 1 张就是主图路径本身。
+
+    名字由主图 stem 派生，失败清理与 pyvista 引擎都能用同一个函数算出来，
+    不至于出现「matplotlib 删得掉、pyvista 留一堆半成品」。
+    """
+    paths = [out]
+    for idx, (key, _cn) in enumerate(_GALLERY[1:], 2):
+        paths.append(out.with_name(f"{out.stem}-{idx}-{key}{out.suffix or '.png'}"))
+    return paths
+
+
+def _paint_smooth(ax: Any, d: dict[str, Any], *, cmap_used: str, head: str,
+                  xlabel: str, ylabel: str, zlabel: str, view_elev: float,
+                  view_azim: float, colorbar: Any = None, labelpad: Any = None,
+                  title_fs: Any = None) -> None:
+    """把「平滑曲面」这一画面画进给定的 3D 轴。合成图与独立图共用，差别只在参数。"""
+    surf = ax.plot_surface(
+        d["Xg"], d["Yg"], d["Zg"],
+        rstride=1, cstride=1,
+        cmap=cmap_used,
+        antialiased=True,          # 抗锯齿：Origin 平滑观感的第一半
+        shade=True,                # 法线插值着色：曲面随高度渐变而不是逐面片平色
+        edgecolor="none",          # 去网格描边线：第二半
+        linewidth=0,
+        alpha=1.0,
+    )
+    if colorbar is not None:
+        # 色条只在该画面是整张图唯一色标时画：三联图里它压在 z 刻度上（实测不可读），
+        # 而独立图没有别的色标，不画就没人知道颜色对应什么量程。
+        colorbar(surf)
+    if head:
+        ax.set_title(head, **({"fontsize": title_fs} if title_fs else {}))
+    ax.set_xlabel(str(xlabel or "X")[:40])
+    ax.set_ylabel(str(ylabel or "Y")[:40])
+    ax.set_zlabel(str(zlabel or "Z")[:40], labelpad=labelpad)
+    ax.view_init(elev=float(view_elev), azim=float(view_azim))
+    if d.get("filled"):
+        # 图注只写这张图里能核实的事实（外推格数），插值选型建议留在 note；
+        # 左上角是 3D 视图里唯一不会压住坐标轴标签文字的位置。
+        ax.text2D(0.01, 0.97, f"边界外为外推（{int(d['filled'])} 格）",
+                  transform=ax.transAxes, fontsize=7, color="#666666", va="top", ha="left")
+
+
+def _paint_contour(ax2: Any, d: dict[str, Any], *, cmap_used: str, head: str,
+                   xlabel: str, ylabel: str, zlabel: str, add_colorbar: Any,
+                   title_fs: Any = None) -> None:
+    """「等高线投影」画面：凸包外的外推格不参与画线，免得把填充值伪装成等值线。"""
+    drop = d.get("ext_mask")
+    cont = np.ma.masked_array(d["Zg"], mask=(~np.isfinite(d["Zg"])) if drop is None
+                              else (drop | ~np.isfinite(d["Zg"])))
+    cf = ax2.contourf(d["Xg"], d["Yg"], cont, levels=_CONTOUR_LEVELS, cmap=cmap_used,
+                      extend="both")
+    ax2.contour(d["Xg"], d["Yg"], cont, levels=_CONTOUR_LEVELS, colors="#333333",
+                linewidths=0.5, alpha=0.55)
+    ax2.set_title(head + ("·外推区不画" if d.get("filled") else ""),
+                  **({"fontsize": title_fs} if title_fs else {}))
+    ax2.set_xlabel(str(xlabel or "X")[:40])
+    ax2.set_ylabel(str(ylabel or "Y")[:40])
+    cb = add_colorbar(cf)
+    # 整张图只有这里有色标时量程名必须写全；标签默认落在色条左侧（压在等高线上），
+    # 挪到刻度外侧才读得清。
+    cb.set_label(str(zlabel or "Z")[:40])
+    cb.ax.yaxis.set_label_position("right")
+    ax2.set_aspect("equal", adjustable="datalim")
+
+
+def _paint_wire(ax3: Any, d: dict[str, Any], *, grid: int, head: str, xlabel: str,
+                ylabel: str, zlabel: str, view_elev: float, view_azim: float,
+                title_fs: Any = None) -> None:
+    """「线框」画面：格点密度决定「方块感」，按网格边长抽稀到约 30 条线。"""
+    step = max(1, int(round(grid / 30)))
+    ax3.plot_wireframe(d["Xg"], d["Yg"], d["Zg"], rstride=step, cstride=step,
+                       linewidth=0.45, color="#3a4a5f", antialiased=True)
+    ax3.set_title(head, **({"fontsize": title_fs} if title_fs else {}))
+    ax3.set_xlabel(str(xlabel or "X")[:40])
+    ax3.set_ylabel(str(ylabel or "Y")[:40])
+    ax3.set_zlabel(str(zlabel or "Z")[:40], labelpad=8)
+    ax3.view_init(elev=float(view_elev), azim=float(view_azim))
+
+
+def _image_url(path: Path) -> str:
+    return f"/api/images/{path.name}"
 
 
 def generate_smooth_3d_surface(x, y, z, output_path,
@@ -699,10 +826,17 @@ def generate_smooth_3d_surface(x, y, z, output_path,
                                exports: tuple[str, ...] = ()) -> dict:
     """对离散 (x,y,z) 做插值平滑后用 matplotlib 渲染 3D 曲面，PNG 落到 output_path。
 
-    `views="triptych"` 出三联图（① 平滑曲面 ② 等高线投影 ③ 线框），
-    `exports` 里列出的格式在同目录追加 SVG/PDF 矢量文件，走 /api/surface3d/exports 下载。
+    三种视图口径：
+    - `views="single"`：一张平滑曲面（带色条），output_path 就是那张图。
+    - `views="triptych"`：一张三联合成图（① 平滑曲面 ② 等高线投影 ③ 线框）。
+    - `views="gallery"`：同一份插值结果输出 **三张独立 PNG**（平滑曲面/等高线投影/线框），
+      第 1 张占 output_path，后两张落 `<stem>-2-contour.png` / `<stem>-3-wireframe.png`，
+      三张的 URL 都在返回值的 `charts` 数组里（single/triptych 也给 `charts`，长度 1）。
 
-    返回 {"image_url", "grid_shape", "method_used", ...}；失败抛 SurfaceError（中文原因）。
+    `exports` 里列出的格式在同目录追加 SVG/PDF 矢量文件，走 /api/surface3d/exports 下载；
+    组图模式下矢量件只对第 1 张生效。
+
+    返回 {"image_url", "charts", "grid_shape", "method_used", ...}；失败抛 SurfaceError（中文原因）。
     """
     if not _HAVE_STACK:
         raise SurfaceError("服务端缺少 scipy/numpy/matplotlib，请重建后端镜像后再试"
@@ -716,7 +850,9 @@ def generate_smooth_3d_surface(x, y, z, output_path,
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    triptych = _norm_views(views) == "triptych"
+    mode = _norm_views(views)
+    triptych = mode == "triptych"
+    gallery = mode == "gallery"
     want_exports = _norm_exports(exports)
     # 中文标题/轴标签没有 CJK 字体就是豆腐块，这里探测系统字体并如实写进 note
     font_ok = _apply_fonts()
@@ -724,82 +860,85 @@ def generate_smooth_3d_surface(x, y, z, output_path,
                            for v in (title, xlabel, ylabel, zlabel)):
         note = _note_add(note, "系统缺少中文字体（容器需安装 fonts-noto-cjk），"
                                "图内中文标签可能显示为方框")
+    charts: list[dict] = []
+    paths = _gallery_paths(out) if gallery else []
     fig = None
+    missing: dict[int, str] = {}          # 渲染期间「字体里没这个字形」的码位，出图后写进 note
     exports_done: dict[str, str] = {}
     exports_failed: list[str] = []
     try:
-        fig = plt.figure(figsize=(15.5, 5.4) if triptych else (8, 6),
-                         layout="constrained" if triptych else None)
-        ax = fig.add_subplot(1, 3, 1, projection="3d") if triptych \
-            else fig.add_subplot(111, projection="3d")
-        surf = ax.plot_surface(
-            Xg, Yg, Zg,
-            rstride=1, cstride=1,
-            cmap=cmap_used,
-            antialiased=True,          # 抗锯齿：Origin 平滑观感的第一半
-            shade=True,                # 法线插值着色：曲面随高度渐变而不是逐面片平色
-            edgecolor="none",          # 去网格描边线：第二半
-            linewidth=0,
-            alpha=1.0,
-        )
-        if not triptych:
-            # 三视图里 ① 不放色条：色条会落在 3D 轴 z 刻度的正右侧，两套数字加两条竖排标签
-            # 挤在一起压成乱码（实测截图不可读）。② 的色条覆盖同一 cmap/同量程，① 有 z 刻度即可。
-            # 单视图同理不再给色条加标题：z 轴已经标过一次，重复的一竖行正好压在 z 刻度上。
-            # 三视图的格子窄，z 轴标题默认也压在刻度数字上，labelpad 往外推 8pt 才分得开。
-            fig.colorbar(surf, ax=ax, shrink=0.6, aspect=15, pad=0.10)
-        if title:
-            ax.set_title(str(title)[:80])
-        ax.set_xlabel(str(xlabel or "X")[:40])
-        ax.set_ylabel(str(ylabel or "Y")[:40])
-        ax.set_zlabel(str(zlabel or "Z")[:40], labelpad=8 if triptych else None)
-        ax.view_init(elev=float(view_elev), azim=float(view_azim))
-        caption = []
-        if filled:
-            caption.append(f"边界外为外推（{filled} 格）")
-        if caption:
-            # 图注只写这张图里能核实的事实（外推格数），插值选型建议留在 note；
-            # 左上角是 3D 视图里唯一不会压住坐标轴标签文字的位置。
-            ax.text2D(0.01, 0.97, "\n".join(caption), transform=ax.transAxes,
-                      fontsize=7, color="#666666", va="top", ha="left")
-        if triptych:
-            # ② 等高线投影：凸包外的外推格不参与画线，免得把填充值伪装成等值线
-            drop = d.get("ext_mask")
-            cont = np.ma.masked_array(Zg, mask=(~np.isfinite(Zg)) if drop is None
-                                      else (drop | ~np.isfinite(Zg)))
-            ax2 = fig.add_subplot(1, 3, 2)
-            cf = ax2.contourf(Xg, Yg, cont, levels=_CONTOUR_LEVELS, cmap=cmap_used,
-                              extend="both")
-            ax2.contour(Xg, Yg, cont, levels=_CONTOUR_LEVELS, colors="#333333",
-                        linewidths=0.5, alpha=0.55)
-            ax2.set_title("② 等高线投影（俯视）" + ("·外推区不画" if filled else ""),
-                          fontsize=10)
-            ax2.set_xlabel(str(xlabel or "X")[:40])
-            ax2.set_ylabel(str(ylabel or "Y")[:40])
-            cb = fig.colorbar(cf, ax=ax2, shrink=0.8, aspect=15)
-            # ① 的色条撤掉后，整张图只有这里有色标，量程名必须写全；
-            # 标签默认落在色条左侧（压在等高线上），挪到刻度外侧才读得清。
-            cb.set_label(str(zlabel or "Z")[:40])
-            cb.ax.yaxis.set_label_position("right")
-            ax2.set_aspect("equal", adjustable="datalim")
-            # ③ 线框：格点密度决定「方块感」，这里按网格边长抽稀到约 30 条线
-            step = max(1, int(round(grid_resolution / 30)))
-            ax3 = fig.add_subplot(1, 3, 3, projection="3d")
-            ax3.plot_wireframe(Xg, Yg, Zg, rstride=step, cstride=step,
-                               linewidth=0.45, color="#3a4a5f", antialiased=True)
-            ax3.set_title("③ 线框（插值网格）", fontsize=10)
-            ax3.set_xlabel(str(xlabel or "X")[:40])
-            ax3.set_ylabel(str(ylabel or "Y")[:40])
-            ax3.set_zlabel(str(zlabel or "Z")[:40], labelpad=8)
-            ax3.view_init(elev=float(view_elev), azim=float(view_azim))
-            ax.set_title(("① " + str(title)[:76]) if title else "① 平滑曲面", fontsize=10)
-        fig.savefig(out, dpi=int(dpi or _cfg["dpi"]), bbox_inches="tight")
+        if gallery:
+            # 一次插值、三张独立 PNG：三张图共用同一份 d（Xg/Yg/Zg），差别只在画法，
+            # 绝不重算插值——否则「同一份数据的三种看法」就变成了三次互相矛盾的估算。
+            primary = None
+            for idx, (key, cn) in enumerate(_GALLERY):
+                head = f"{str(title)[:44]} · {cn}" if title else cn
+                f = plt.figure(figsize=(6.6, 5.4) if key == "contour" else (7.6, 6.0))
+                if key == "smooth":
+                    ax = f.add_subplot(111, projection="3d")
+                    _paint_smooth(ax, d, cmap_used=cmap_used, head=head,
+                                  xlabel=xlabel, ylabel=ylabel, zlabel=zlabel,
+                                  view_elev=view_elev, view_azim=view_azim,
+                                  colorbar=lambda m, _f=f, _ax=ax: _f.colorbar(
+                                      m, ax=_ax, shrink=0.7, aspect=15, pad=0.08))
+                elif key == "contour":
+                    ax2 = f.add_subplot(111)
+                    _paint_contour(ax2, d, cmap_used=cmap_used, head=head,
+                                   xlabel=xlabel, ylabel=ylabel, zlabel=zlabel,
+                                   add_colorbar=lambda cf, _f=f, _a=ax2: _f.colorbar(
+                                       cf, ax=_a, shrink=0.8, aspect=15))
+                else:
+                    ax3 = f.add_subplot(111, projection="3d")
+                    _paint_wire(ax3, d, grid=int(grid_resolution), head=head,
+                                xlabel=xlabel, ylabel=ylabel, zlabel=zlabel,
+                                view_elev=view_elev, view_azim=view_azim)
+                _save(f, paths[idx], missing, dpi=int(dpi or _cfg["dpi"]), bbox_inches="tight")
+                charts.append({"kind": key, "title": cn, "url": _image_url(paths[idx]),
+                               "file_name": paths[idx].name})
+                if idx == 0:
+                    primary = f          # 矢量导出只跟主图走，另两张没有下载入口引用它们
+                else:
+                    plt.close(f)         # 落盘即释放，绝不同时攥着三张 figure
+            fig = primary
+            if want_exports:
+                note = _note_add(note, "组图模式的矢量导出仅覆盖第 1 张（平滑曲面）")
+        else:
+            fig = plt.figure(figsize=(15.5, 5.4) if triptych else (8, 6),
+                             layout="constrained" if triptych else None)
+            if triptych:
+                ax = fig.add_subplot(1, 3, 1, projection="3d")
+                # 三联图里 ① 不放色条：色条会落在 3D 轴 z 刻度的正右侧，两套数字加两条竖排
+                # 标签挤在一起压成乱码（实测截图不可读）。② 的色条覆盖同一 cmap/同量程，
+                # ① 有 z 刻度即可。格子窄，z 轴标题默认也压在刻度数字上，labelpad 推 8pt。
+                _paint_smooth(ax, d, cmap_used=cmap_used,
+                              head=("① " + str(title)[:76]) if title else "① 平滑曲面",
+                              xlabel=xlabel, ylabel=ylabel, zlabel=zlabel,
+                              view_elev=view_elev, view_azim=view_azim,
+                              labelpad=8, title_fs=10)
+                ax2 = fig.add_subplot(1, 3, 2)
+                _paint_contour(ax2, d, cmap_used=cmap_used, head="② 等高线投影（俯视）",
+                               xlabel=xlabel, ylabel=ylabel, zlabel=zlabel, title_fs=10,
+                               add_colorbar=lambda cf: fig.colorbar(cf, ax=ax2,
+                                                                    shrink=0.8, aspect=15))
+                ax3 = fig.add_subplot(1, 3, 3, projection="3d")
+                _paint_wire(ax3, d, grid=int(grid_resolution), head="③ 线框（插值网格）",
+                            xlabel=xlabel, ylabel=ylabel, zlabel=zlabel,
+                            view_elev=view_elev, view_azim=view_azim, title_fs=10)
+            else:
+                ax = fig.add_subplot(111, projection="3d")
+                # 单视图给色条但不加标题：z 轴已经标过一次，重复的一竖行正好压在 z 刻度上。
+                _paint_smooth(ax, d, cmap_used=cmap_used, head=str(title)[:80],
+                              xlabel=xlabel, ylabel=ylabel, zlabel=zlabel,
+                              view_elev=view_elev, view_azim=view_azim,
+                              colorbar=lambda m: fig.colorbar(m, ax=ax, shrink=0.6,
+                                                              aspect=15, pad=0.10))
+            _save(fig, out, missing, dpi=int(dpi or _cfg["dpi"]), bbox_inches="tight")
         # 矢量导出只在 PNG 确认落盘后追加；单张失败记进 exports_failed，不把整次渲染判死
         if out.is_file() and out.stat().st_size > 1024:
             for fmt in want_exports:
                 p = out.with_suffix(f".{fmt}")
                 try:
-                    fig.savefig(p, format=fmt, bbox_inches="tight")
+                    _save(fig, p, missing, format=fmt, bbox_inches="tight")
                 except Exception as exc:
                     exports_failed.append(f"{fmt.upper()} 导出失败（{type(exc).__name__}）")
                     logger.warning("3D 矢量导出失败 fmt=%s：%s: %s", fmt, type(exc).__name__, exc)
@@ -821,14 +960,24 @@ def generate_smooth_3d_surface(x, y, z, output_path,
         del Xg, Yg, Zg
     cost = time.monotonic() - t0
     if not out.is_file() or out.stat().st_size < 1024:
-        _drop_exports(out, exports_done)          # 主图都没出来，矢量件更不能留在目录里冒充产物
+        _drop_outputs(out)             # 主图都没出来，矢量件和组图兄弟件更不能留在目录里冒充产物
         raise SurfaceError("PNG 落盘校验失败，渲染未真正产出图片")
+    bad = [cn for (key, cn), p in zip(_GALLERY, paths)
+           if key != "smooth" and (not p.is_file() or p.stat().st_size < 1024)]
+    if bad:
+        # 组图缺一张就是「说好了给三张只给了一张」，整次判失败并清干净，让用户重试而不是挑剩
+        _drop_outputs(out)
+        raise SurfaceError("组图落盘校验失败，缺：" + "、".join(bad))
     if exports_failed:
         note = _note_add(note, "、".join(exports_failed))
+    if missing:
+        # 中文字体在、个别符号（如 ⁻¹、Ø、数学字母）缺字形，是另一种豆腐块：
+        # matplotlib 只 warn 不报错，不写进 note 就等于悄悄给了张带方框的图
+        note = _note_add(note, _glyph_note(missing))
 
     name = out.name
-    logger.info("3D 曲面完成 points=%d grid=%dx%d method=%s size=%s cost=%.2fs",
-                len(xs), int(grid_resolution), int(grid_resolution), used,
+    logger.info("3D 曲面完成 points=%d grid=%dx%d method=%s views=%s size=%s cost=%.2fs",
+                len(xs), int(grid_resolution), int(grid_resolution), used, mode,
                 storage.human_size(out.stat().st_size), cost)
     return {
         "image_url": f"/api/images/{name}",
@@ -836,8 +985,12 @@ def generate_smooth_3d_surface(x, y, z, output_path,
         "method_used": used,
         "method_bands": dict(d["bands"]),
         "engine_used": "matplotlib",
-        "views": "triptych" if triptych else "single",
-        "panels": 3 if triptych else 1,
+        "views": mode,
+        "panels": len(charts) if gallery else (3 if triptych else 1),
+        # charts 是「一次任务产出几张图」的唯一事实源：single/triptych 长度 1，gallery 长度 3，
+        # 前端只认这个数组，不用再用 views 字符串反推该渲染几张。
+        "charts": charts or [{"kind": mode, "title": str(title or "三维曲面"),
+                              "url": f"/api/images/{name}", "file_name": name}],
         "points_used": int(len(xs)),
         "dropped_points": int(dropped),
         "extrapolated_cells": int(filled),
@@ -1032,10 +1185,14 @@ def generate_smooth_3d_surface_pyvista(x, y, z, output_path,
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    triptych = _norm_views(views) == "triptych"
+    mode = _norm_views(views)
+    triptych = mode == "triptych"
+    gallery = mode == "gallery"
     want_exports = _norm_exports(exports)
     exports_done: dict[str, str] = {}
     exports_failed: list[str] = []
+    charts: list[dict] = []
+    paths = _gallery_paths(out) if gallery else []
     probe = _pv_window_probe()
     if not probe["window_ok"]:
         raise _EngineError(f"VTK 建不出离屏渲染窗口（{probe['error'] or probe['window_type']}）")
@@ -1054,141 +1211,228 @@ def generate_smooth_3d_surface_pyvista(x, y, z, output_path,
     def _name(value: Any) -> str:
         return str(value or "")[:24]
 
-    panels = 3 if triptych else 1
+    panels = 3 if triptych or gallery else 1
     plotter = None
+
+    def _close(p: Any) -> None:
+        if p is None:
+            return
+        try:
+            p.close()
+        except Exception as exc:
+            logger.warning("pyvista Plotter 关闭异常（不影响已产出的图）：%s: %s",
+                           type(exc).__name__, exc)
+
+    def _export(p: Any, base: Path) -> None:
+        """矢量件必须在 close() 之前写：save_graphic 依赖还活着的 VTK 渲染窗口。"""
+        if not want_exports or not base.is_file() or base.stat().st_size <= 1024:
+            return
+        for fmt in want_exports:
+            q = base.with_suffix(f".{fmt}")
+            try:
+                p.render()
+                p.save_graphic(str(q))
+            except Exception as exc:
+                exports_failed.append(f"{fmt.upper()} 导出失败（{type(exc).__name__}）")
+                logger.warning("3D 矢量导出失败 fmt=%s：%s: %s", fmt, type(exc).__name__, exc)
+                continue
+            if q.is_file() and q.stat().st_size > 512:
+                exports_done[fmt] = _export_url(q)
+            else:
+                q.unlink(missing_ok=True)
+                exports_failed.append(f"{fmt.upper()} 未产出内容，已删除半成品")
+
     try:
         _pv.OFF_SCREEN = True                                  # 声明一：全局开关
         mesh = _pv.StructuredGrid(Xg, Yg, Zg)
         # 标量数组名固定用 ASCII 的 "Z"：色表标题就是数组名，中文会渲染成空白（工具包实测）。
         surface = _pv_smooth_surface(mesh, Zg)
-        shape = {"shape": (1, panels)} if triptych else {}     # 声明二
-        plotter = _pv.Plotter(off_screen=True, window_size=_pv_window_size(dpi, panels), **shape)
         bounds = list(surface.bounds)
         center = ((bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2,
                   (bounds[4] + bounds[5]) / 2)
         cam = _pv_camera(view_elev, view_azim, bounds, center)
 
-        # ① 平滑曲面：smooth_shading 让法线逐顶点插值，三角化保证每个面是平面的前提成立
-        if triptych:
-            plotter.subplot(0, 0)
-        try:
-            plotter.add_mesh(surface, scalars="Z", cmap=cmap_used, show_edges=False,
-                             smooth_shading=True, lighting=True, n_colors=_N_COLORS,
-                             show_scalar_bar=False)
-        except Exception as exc:
-            raise _EngineError(f"pyvista 配色 {cmap_used} 不被接受：{type(exc).__name__}: {exc}") from exc
-        # 色表竖排放右侧：默认的底部横条会压住 Z 轴刻度（实测），
-        # 且不加标题——0.49 的 add_scalar_bar(title=...) 会把标题画进刻度数字同一行（工具包实测）
-        plotter.add_scalar_bar(vertical=True, position_x=0.90, position_y=0.20,
-                               height=0.6, n_labels=5)
-        # pyvista 0.49 没有 add_bounds_axes，轴与刻度走 show_bounds；
-        # location="outer" 把轴推到包围盒外侧，否则刻度数字会压在曲面上（实测重叠不可读）。
-        # z 刻度数字必须关掉：VTK 把它们竖排贴在 z 轴上，字与字首尾相接糊成一串（实测截图），
-        # 数值量程由右侧竖色条给出，z 轴本身仍画出来，只是不写数字。
-        plotter.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
-                            ztitle=_axis(zlabel, "Z"), fmt="%.3g", location="outer",
-                            n_xlabels=4, n_ylabels=4, show_zlabels=False)
-        caps: list[str] = []
-        if title and (cjk_ok or not _has_cjk(title)):
-            # 没中文字体时 VTK 把汉字画成空白，宁可不写标题，也不留一行看不懂的方块
-            caps.append(str(title)[:80])
-        if cjk_ok:
-            # 中文轴名挪进顶部文字行：add_text 有 font_file 通道，show_bounds 没有
-            pairs = [f"{a}={_name(v)}" for a, v in
-                     (("X", xlabel), ("Y", ylabel), ("Z", zlabel)) if _has_cjk(v)]
-            if pairs:
-                # 三视图每格只有三分之一的窗口宽，横排一行会被裁掉右半边（实测），改成逐行竖排
-                caps.append("\n".join(pairs) if triptych else "   ".join(pairs))
-        if filled:
-            caps.append(f"边界外 {filled} 格为外推" if cjk_ok else f"extrapolated: {filled} cells")
-        text = "\n".join(caps)
-        if text:
-            _pv_text(plotter, text, font_file, font_size=11 if triptych else 13)
-        plotter.camera_position = cam
-        if triptych:
-            plotter.add_axes()
+        def _caps(head: str, small: bool) -> str:
+            """一格画面顶部的文字行：标题 + 中文轴名 + 外推格数，缺中文字体时只留 ASCII。"""
+            items: list[str] = []
+            if head and (cjk_ok or not _has_cjk(head)):
+                # 没中文字体时 VTK 把汉字画成空白，宁可不写标题，也不留一行看不懂的方块
+                items.append(head[:80])
+            if cjk_ok:
+                # 中文轴名只能走文字行：show_bounds 没有 font_file 通道
+                pairs = [f"{a}={_name(v)}" for a, v in
+                         (("X", xlabel), ("Y", ylabel), ("Z", zlabel)) if _has_cjk(v)]
+                if pairs:
+                    # 三视图每格只有三分之一的窗口宽，横排一行会被裁掉右半边（实测），改成逐行竖排
+                    items.append("\n".join(pairs) if small else "   ".join(pairs))
+            if filled:
+                items.append(f"边界外 {filled} 格为外推" if cjk_ok
+                             else f"extrapolated: {filled} cells")
+            return "\n".join(items)
 
-            # ② 等高线投影：等值线压到底面 + 半透明曲面参照，正交俯视（透视会让等高线变形）
-            plotter.subplot(0, 1)
-            contour_lines, contour_flat = _pv_contour_floor(surface, _CONTOUR_LEVELS)
-            plotter.add_mesh(_pv_base_plane(bounds, 0.04 * (bounds[5] - bounds[4])),
-                             color="#f4f6f8", show_edges=False, lighting=False)
+        def _smooth_panel(p: Any, *, head: str, small: bool, axes: bool) -> None:
+            """「平滑曲面」画面：smooth_shading 让法线逐顶点插值，三角化保证每个面是平面的前提成立。"""
             try:
-                plotter.add_mesh(contour_flat, scalars="Z", cmap=cmap_used,
-                                 render_lines_as_tubes=True, line_width=2.2,
-                                 lighting=True, show_scalar_bar=False)
-            except Exception as exc:                # 管子化渲染在部分 VTK 构建里不可用，退回细线
-                logger.warning("等高线管子化渲染失败，改用普通线宽：%s: %s",
-                               type(exc).__name__, exc)
-                plotter.add_mesh(contour_flat, scalars="Z", cmap=cmap_used,
-                                 line_width=1.6, show_scalar_bar=False)
-            plotter.add_mesh(surface, cmap=cmap_used, opacity=0.22, show_edges=False,
-                             smooth_shading=True, lighting=True, show_scalar_bar=False)
-            plotter.add_scalar_bar(vertical=True, position_x=0.86, position_y=0.22,
-                                   height=0.55, n_labels=4, unique_bar=True)
-            plotter.enable_parallel_projection()
-            plotter.view_xy()
-            # 俯视格必须有坐标：没有刻度就只是一张色块图。
-            # use_2d=True 不能用——它的标签按**整窗**坐标摆放，三视图里会跑到隔壁格子上（实测），
-            # 所以照旧用 3D 包围盒，只把退化成一个点的 z 轴关掉。
-            plotter.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
-                                fmt="%.3g", location="outer", show_zaxis=False,
-                                show_zlabels=False, n_xlabels=4, n_ylabels=4)
-            plotter.add_axes()
-            _pv_text(plotter, "② 等高线投影" if cjk_ok else "2) contour projection", font_file)
+                p.add_mesh(surface, scalars="Z", cmap=cmap_used, show_edges=False,
+                           smooth_shading=True, lighting=True, n_colors=_N_COLORS,
+                           show_scalar_bar=False)
+            except Exception as exc:
+                raise _EngineError(f"pyvista 配色 {cmap_used} 不被接受：{type(exc).__name__}: {exc}") from exc
+            # 色表竖排放右侧：默认的底部横条会压住 Z 轴刻度（实测），
+            # 且不加标题——0.49 的 add_scalar_bar(title=...) 会把标题画进刻度数字同一行（工具包实测）
+            p.add_scalar_bar(vertical=True, position_x=0.90, position_y=0.20,
+                             height=0.6, n_labels=5)
+            # pyvista 0.49 没有 add_bounds_axes，轴与刻度走 show_bounds；
+            # location="outer" 把轴推到包围盒外侧，否则刻度数字会压在曲面上（实测重叠不可读）。
+            # z 刻度数字必须关掉：VTK 把它们竖排贴在 z 轴上，字与字首尾相接糊成一串（实测截图），
+            # 数值量程由右侧竖色条给出，z 轴本身仍画出来，只是不写数字。
+            p.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
+                          ztitle=_axis(zlabel, "Z"), fmt="%.3g", location="outer",
+                          n_xlabels=4, n_ylabels=4, show_zlabels=False)
+            text = _caps(head, small)
+            if text:
+                _pv_text(p, text, font_file, font_size=11 if small else 13)
+            p.camera_position = cam
+            if axes:
+                p.add_axes()
 
-            # ③ 线框：直接看插值网格的疏密，cubic/nearest 的台阶在这里藏不住
-            plotter.subplot(0, 2)
-            plotter.add_mesh(surface, scalars="Z", cmap=cmap_used, style="wireframe",
-                             line_width=0.6, show_scalar_bar=False)
-            plotter.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
-                                ztitle=_axis(zlabel, "Z"), fmt="%.3g", location="outer",
-                                n_xlabels=4, n_ylabels=4, show_zlabels=False)
-            # 线框本身没有数值参照，z 刻度又和 ① 一样会糊，所以这里补一条竖色条承担量程。
-            # unique_bar 必须给：一个 Plotter 只有一块共享的色条对象，不新建就只是把 ① 那条搬走，
-            # ②③ 两格实测都是空的。
-            plotter.add_scalar_bar(vertical=True, position_x=0.88, position_y=0.22,
-                                   height=0.55, n_labels=4, unique_bar=True)
-            plotter.camera_position = cam
-            plotter.add_axes()
-            _pv_text(plotter, "③ 线框（插值网格）" if cjk_ok else "3) wireframe", font_file)
-
-        plotter.reset_camera()
-        if not _pv_screenshot(plotter, out):                   # 声明三：只走 screenshot/原生取图，绝不 plot()
-            raise _EngineError("pyvista 未产出非空 PNG（screenshot 与 VTK 原生取图都失败）")
-        # 矢量件必须在 close() 之前写：save_graphic 依赖还活着的 VTK 渲染窗口
-        if want_exports and out.is_file() and out.stat().st_size > 1024:
-            for fmt in want_exports:
-                p = out.with_suffix(f".{fmt}")
+        def _side_panel(p: Any, kind: str, head: str) -> None:
+            """组图里的「等高线投影 / 线框」独立画面，画法与三联图对应格子同源。"""
+            if kind == "contour":
+                _lines, flat = _pv_contour_floor(surface, _CONTOUR_LEVELS)
+                p.add_mesh(_pv_base_plane(bounds, 0.04 * (bounds[5] - bounds[4])),
+                           color="#f4f6f8", show_edges=False, lighting=False)
                 try:
-                    plotter.render()
-                    plotter.save_graphic(str(p))
-                except Exception as exc:
-                    exports_failed.append(f"{fmt.upper()} 导出失败（{type(exc).__name__}）")
-                    logger.warning("3D 矢量导出失败 fmt=%s：%s: %s", fmt, type(exc).__name__, exc)
-                    continue
-                if p.is_file() and p.stat().st_size > 512:
-                    exports_done[fmt] = _export_url(p)
-                else:
-                    p.unlink(missing_ok=True)
-                    exports_failed.append(f"{fmt.upper()} 未产出内容，已删除半成品")
+                    p.add_mesh(flat, scalars="Z", cmap=cmap_used,
+                               render_lines_as_tubes=True, line_width=2.2,
+                               lighting=True, show_scalar_bar=False)
+                except Exception as exc:            # 管子化渲染在部分 VTK 构建里不可用，退回细线
+                    logger.warning("等高线管子化渲染失败，改用普通线宽：%s: %s",
+                                   type(exc).__name__, exc)
+                    p.add_mesh(flat, scalars="Z", cmap=cmap_used, line_width=1.6,
+                               show_scalar_bar=False)
+                p.add_mesh(surface, cmap=cmap_used, opacity=0.22, show_edges=False,
+                           smooth_shading=True, lighting=True, show_scalar_bar=False)
+                p.add_scalar_bar(vertical=True, position_x=0.86, position_y=0.22,
+                                 height=0.55, n_labels=4, unique_bar=True)
+                p.enable_parallel_projection()
+                p.view_xy()
+                # 俯视格必须有坐标：没有刻度就只是一张色块图。
+                p.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
+                              fmt="%.3g", location="outer", show_zaxis=False,
+                              show_zlabels=False, n_xlabels=4, n_ylabels=4)
+                p.add_axes()
+            else:
+                p.add_mesh(surface, scalars="Z", cmap=cmap_used, style="wireframe",
+                           line_width=0.6, show_scalar_bar=False)
+                p.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
+                              ztitle=_axis(zlabel, "Z"), fmt="%.3g", location="outer",
+                              n_xlabels=4, n_ylabels=4, show_zlabels=False)
+                # 线框本身没有数值参照，z 刻度又和曲面格一样会糊，所以补一条竖色条承担量程。
+                # unique_bar 必须给：一个 Plotter 只有一块共享色条对象，不新建就只是把别格的搬走。
+                p.add_scalar_bar(vertical=True, position_x=0.88, position_y=0.22,
+                                 height=0.55, n_labels=4, unique_bar=True)
+                p.camera_position = cam
+                p.add_axes()
+            text = _caps(head, False)
+            if text:
+                _pv_text(p, text, font_file)
+
+        if gallery:
+            # 组图：一个画面一个独立窗口。VTK 没有「只截某个子图」的能力，想拿三张各自全尺寸的
+            # PNG 就只能开三次软渲染——数值段仍是同一份 d，三张图不会互相矛盾。
+            for idx, (kind, cn) in enumerate(_GALLERY):
+                head = (f"{str(title)[:44]} · {cn}" if title and (cjk_ok or not _has_cjk(title))
+                        else (cn if cjk_ok else kind))
+                p = _pv.Plotter(off_screen=True, window_size=_pv_window_size(dpi, 1))
+                try:
+                    if kind == "smooth":
+                        _smooth_panel(p, head=head, small=False, axes=False)
+                    else:
+                        _side_panel(p, kind, head)
+                    p.reset_camera()
+                    if not _pv_screenshot(p, paths[idx]):   # 只走 screenshot/原生取图，绝不 plot()
+                        raise _EngineError(
+                            f"pyvista 组图第 {idx + 1} 张（{cn}）未产出非空 PNG")
+                    if idx == 0:
+                        _export(p, out)                     # 矢量件只跟主图走
+                finally:
+                    _close(p)                               # 每格渲染完立刻释放显存/内存
+                charts.append({"kind": kind, "title": cn, "url": _image_url(paths[idx]),
+                               "file_name": paths[idx].name})
+        else:
+            shape = {"shape": (1, panels)} if triptych else {}     # 声明二
+            plotter = _pv.Plotter(off_screen=True, window_size=_pv_window_size(dpi, panels), **shape)
+            if triptych:
+                plotter.subplot(0, 0)
+            _smooth_panel(plotter, head=str(title), small=triptych, axes=triptych)
+            if triptych:
+                # ② 等高线投影：等值线压到底面 + 半透明曲面参照，正交俯视（透视会让等高线变形）
+                plotter.subplot(0, 1)
+                contour_lines, contour_flat = _pv_contour_floor(surface, _CONTOUR_LEVELS)
+                plotter.add_mesh(_pv_base_plane(bounds, 0.04 * (bounds[5] - bounds[4])),
+                                 color="#f4f6f8", show_edges=False, lighting=False)
+                try:
+                    plotter.add_mesh(contour_flat, scalars="Z", cmap=cmap_used,
+                                     render_lines_as_tubes=True, line_width=2.2,
+                                     lighting=True, show_scalar_bar=False)
+                except Exception as exc:                # 管子化渲染在部分 VTK 构建里不可用，退回细线
+                    logger.warning("等高线管子化渲染失败，改用普通线宽：%s: %s",
+                                   type(exc).__name__, exc)
+                    plotter.add_mesh(contour_flat, scalars="Z", cmap=cmap_used,
+                                     line_width=1.6, show_scalar_bar=False)
+                plotter.add_mesh(surface, cmap=cmap_used, opacity=0.22, show_edges=False,
+                                 smooth_shading=True, lighting=True, show_scalar_bar=False)
+                plotter.add_scalar_bar(vertical=True, position_x=0.86, position_y=0.22,
+                                       height=0.55, n_labels=4, unique_bar=True)
+                plotter.enable_parallel_projection()
+                plotter.view_xy()
+                # 俯视格必须有坐标：没有刻度就只是一张色块图。
+                # use_2d=True 不能用——它的标签按**整窗**坐标摆放，三视图里会跑到隔壁格子上（实测），
+                # 所以照旧用 3D 包围盒，只把退化成一个点的 z 轴关掉。
+                plotter.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
+                                    fmt="%.3g", location="outer", show_zaxis=False,
+                                    show_zlabels=False, n_xlabels=4, n_ylabels=4)
+                plotter.add_axes()
+                _pv_text(plotter, "② 等高线投影" if cjk_ok else "2) contour projection", font_file)
+
+                # ③ 线框：直接看插值网格的疏密，cubic/nearest 的台阶在这里藏不住
+                plotter.subplot(0, 2)
+                plotter.add_mesh(surface, scalars="Z", cmap=cmap_used, style="wireframe",
+                                 line_width=0.6, show_scalar_bar=False)
+                plotter.show_bounds(xtitle=_axis(xlabel, "X"), ytitle=_axis(ylabel, "Y"),
+                                    ztitle=_axis(zlabel, "Z"), fmt="%.3g", location="outer",
+                                    n_xlabels=4, n_ylabels=4, show_zlabels=False)
+                # 线框本身没有数值参照，z 刻度又和 ① 一样会糊，所以这里补一条竖色条承担量程。
+                # unique_bar 必须给：一个 Plotter 只有一块共享的色条对象，不新建就只是把 ① 那条搬走，
+                # ②③ 两格实测都是空的。
+                plotter.add_scalar_bar(vertical=True, position_x=0.88, position_y=0.22,
+                                       height=0.55, n_labels=4, unique_bar=True)
+                plotter.camera_position = cam
+                plotter.add_axes()
+                _pv_text(plotter, "③ 线框（插值网格）" if cjk_ok else "3) wireframe", font_file)
+
+            plotter.reset_camera()
+            if not _pv_screenshot(plotter, out):                   # 声明三：绝不 plot()
+                raise _EngineError("pyvista 未产出非空 PNG（screenshot 与 VTK 原生取图都失败）")
+            _export(plotter, out)
     except SurfaceError:
         raise
     except Exception as exc:
         raise _EngineError(f"pyvista 渲染失败：{type(exc).__name__}: {exc}") from exc
     finally:
-        if plotter is not None:
-            try:
-                plotter.close()
-            except Exception as exc:
-                logger.warning("pyvista Plotter 关闭异常（不影响已产出的图）：%s: %s",
-                               type(exc).__name__, exc)
+        _close(plotter)
         del Xg, Yg, Zg
 
     cost = time.monotonic() - t0
     if not out.is_file() or out.stat().st_size < 1024:
-        _drop_exports(out, exports_done)
+        _drop_outputs(out)             # 主图都没出来，矢量件和组图兄弟件都不能留在目录里冒充产物
         raise _EngineError("pyvista 的 PNG 落盘校验失败，渲染未真正产出图片")
+    bad = [cn for (kind, cn), p in zip(_GALLERY, paths)
+           if kind != "smooth" and (not p.is_file() or p.stat().st_size < 1024)]
+    if bad:
+        _drop_outputs(out)
+        raise _EngineError("pyvista 组图落盘校验失败，缺：" + "、".join(bad))
     if exports_failed:
         note = _note_add(note, "、".join(exports_failed))
     logger.info("3D 曲面完成 engine=pyvista points=%d grid=%dx%d method=%s panels=%d size=%s cost=%.2fs",
@@ -1200,8 +1444,11 @@ def generate_smooth_3d_surface_pyvista(x, y, z, output_path,
         "method_used": used,
         "method_bands": dict(d["bands"]),
         "engine_used": "pyvista",
-        "views": "triptych" if triptych else "single",
-        "panels": panels,
+        "views": mode,
+        "panels": len(charts) if gallery else panels,
+        # 与 matplotlib 版同形：组图给三张，其余一张，前端只认 charts
+        "charts": charts or [{"kind": mode, "title": str(title or "三维曲面"),
+                              "url": f"/api/images/{out.name}", "file_name": out.name}],
         "points_used": int(len(xs)),
         "dropped_points": int(dropped),
         "extrapolated_cells": int(filled),
@@ -1317,10 +1564,21 @@ class Surface3DRequest(BaseModel):
     cmap: str = Field(default="viridis", max_length=40)
     view_elev: float = Field(default=28.0, ge=-90.0, le=90.0)
     view_azim: float = Field(default=-60.0, ge=-360.0, le=360.0)
-    views: Literal["single", "triptych"] = Field(
-        default="single", description="single=单视图；triptych=平滑曲面/等高线投影/线框三联图")
+    views: Literal["single", "triptych", "gallery"] = Field(
+        default="gallery",
+        description="single=单视图；triptych=三画面合成一张；"
+                    "gallery=同一份插值结果输出三张独立 PNG（平滑曲面/等高线投影/线框）供挑选")
     exports: list[Literal["svg", "pdf"]] = Field(
         default_factory=list, description="追加的矢量导出格式（PNG 主图必出，这里只加下载件）")
+
+
+class Surface3DChart(BaseModel):
+    """组图里的一张独立图片：前端只要认这个数组，就不用拿 views 反推该渲染几张。"""
+    kind: str = Field(description="画面种类：smooth/contour/wireframe，合成与单视图时为模式名本身")
+    title: str = Field(default="", description="中文画面名，直接用作图片标题")
+    url: str = Field(default="", description="可直接 <img src> 的图片地址")
+    file_name: str = Field(default="", description="落盘文件名，用于另存/下载与历史对账")
+    id: str = Field(default="", description="该图在「我的图片」历史里的记录 id（写历史失败时为空）")
 
 
 class Surface3DResponse(BaseModel):
@@ -1332,6 +1590,9 @@ class Surface3DResponse(BaseModel):
     extrapolated_cells: int = 0
     views: str = "single"
     panels: int = 1
+    # 一次渲染产出的所有图片（gallery=三张，single/triptych=一张）。
+    # image_url 恒等于 charts[0].url，保留它是为了不破坏既有调用方。
+    charts: list[Surface3DChart] = Field(default_factory=list)
     exports: dict[str, str] = Field(default_factory=dict)
     export_errors: list[str] = Field(default_factory=list)
     # 各插值方法实际补出的格数：同步接口不许比异步任务少说一半实话，
@@ -1352,6 +1613,30 @@ class Surface3DResponse(BaseModel):
 
 def _image_name(uid: str) -> str:
     return f"{int(time.time())}-{(uid or 'anon')[:8]}-{uuid.uuid4().hex[:6]}.png"
+
+
+def chart_rows(info: dict) -> list[dict]:
+    """把渲染结果收敛成「这次到底产出了几张图」的清单，同步接口与 jobs 共用一份口径。
+
+    渲染函数一定给 charts；万一拿到的是老形状（只有 image_url），就按主图补一条，
+    但绝不凭空多造 URL——查不到的文件宁可让前端显示失败，也不能给一个 404 图片地址。
+    """
+    rows: list[dict] = []
+    for c in (info.get("charts") or []):
+        url = str((c or {}).get("url") or "")
+        if not url:
+            continue
+        rows.append({"kind": str(c.get("kind") or ""),
+                     "title": str(c.get("title") or ""),
+                     "url": url,
+                     "id": str(c.get("id") or ""),
+                     "file_name": str(c.get("file_name") or url.rsplit("/", 1)[-1])})
+    if not rows and info.get("image_url"):
+        url = str(info["image_url"])
+        rows.append({"kind": str(info.get("views") or "single"), "title": "三维曲面",
+                     "id": str(info.get("id") or ""),
+                     "url": url, "file_name": url.rsplit("/", 1)[-1]})
+    return rows
 
 
 async def render_surface(uid: str, req: Surface3DRequest) -> dict:
@@ -1407,14 +1692,23 @@ async def render_surface(uid: str, req: Surface3DRequest) -> dict:
         logger.exception("3D 曲面渲染出现未预期异常：%s: %s", type(exc).__name__, exc)
         raise SurfaceError(f"渲染失败：{type(exc).__name__}: {exc}") from exc
 
+    charts = chart_rows(info)
+    info["charts"] = charts
+    base = (req.title or f"3D 曲面 · {info['method_used']} · {info['points_used']} 点")[:200]
     try:
-        size = path.stat().st_size
-    except OSError:
-        size = 0
-    label = (req.title or f"3D 曲面 · {info['method_used']} · {info['points_used']} 点")[:200]
-    try:
-        rec = db.add_image(uid, label, name, size)
-        info["id"] = rec["id"]
+        # 组图的每一张都是真实产物，必须各自进历史：否则「我的图片」里只看到第 1 张，
+        # 另外两张成了没人认领、也永远不会被清理的孤儿文件。
+        for c in charts:
+            p = storage.images_dir() / c["file_name"]
+            try:
+                csize = p.stat().st_size
+            except OSError:
+                csize = 0
+            rec = db.add_image(uid, f"{base} · {c.get('title') or c['kind']}"[:200],
+                               c["file_name"], csize)
+            c["id"] = rec["id"]
+            if c["file_name"] == name:
+                info["id"] = rec["id"]
     except Exception as exc:                 # 历史写失败不能把已经画好的图判成失败
         logger.error("3D 曲面写入历史失败：%s: %s", type(exc).__name__, exc)
     info["ok"] = True
@@ -1626,6 +1920,7 @@ async def generate_3d_surface(req: Surface3DRequest, request: Request):
         points_used=info["points_used"], extrapolated_cells=info["extrapolated_cells"],
         views=str(info.get("views") or "single"),
         panels=int(info.get("panels") or 1),
+        charts=list(info.get("charts") or []),
         exports=dict(info.get("exports") or {}),
         export_errors=list(info.get("export_errors") or []),
         method_bands=dict(info.get("method_bands") or {}),

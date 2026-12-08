@@ -80,7 +80,15 @@ export interface Health {
       max_points: number; concurrency: number; cjk_font?: string;
       /** VTK 只认 add_text(font_file=…)：这个路径能证明镜像里的中文字体真的被扫到了 */
       cjk_font_file?: string;
-      /** 服务端支持的视图形态与矢量导出格式（当前 single/triptych、svg/pdf） */
+      /** 族名对上不等于有汉字字形：这是拿 FT2Font 字形表实测「温度-0.5」的结果 */
+      cjk_glyph_ok?: boolean;
+      /** 上面那次字形实测用的样本串 */
+      cjk_glyph_sample?: string;
+      /** true = 是靠丢弃 matplotlib fontList 缓存重扫才找到中文字体（镜像分层顺序问题的信号） */
+      font_cache_rebuilt?: boolean;
+      /** 服务端按顺序尝试的中文字体族名表 */
+      font_candidates?: string[];
+      /** 服务端支持的视图形态与矢量导出格式（当前 single/triptych/gallery、svg/pdf） */
       views?: string[]; exports?: string[];
       /** pyvista 侧只报探测过的事实：没启用该引擎时 pyvista_window_ok 为 null（未探测） */
       pyvista_available?: boolean; pyvista_version?: string; pyvista_error?: string;
@@ -243,7 +251,7 @@ export const jobStatusLabel = (s: JobStatus): string =>
   s === 'running' ? '运行中' : s === 'done' ? '已完成'
     : s === 'timeout' ? '超时' : s === 'cancelled' ? '已取消' : '失败';
 
-export interface JobArtifact { kind: string; name: string; url: string }
+export interface JobArtifact { kind: string; name: string; url: string; title?: string }
 
 /** 后端 storage.IMAGE_EXT 的镜像：图片走缩略图/预览，不走文本抽取 */
 export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
@@ -602,10 +610,22 @@ export interface Surface3DReq {
   cmap?: string;
   view_elev?: number;
   view_azim?: number;
-  /** triptych = 平滑曲面 / 等高线投影 / 线框 三联图（默认单视图） */
-  views?: 'single' | 'triptych';
-  /** PNG 主图必出；这里追加 SVG / PDF 矢量下载件 */
+  /**
+   * single = 一张平滑曲面；triptych = 三画面合成一张；
+   * gallery = 同一份插值结果一次输出三张独立 PNG（后端默认，前端画廊按 charts 渲染）
+   */
+  views?: 'single' | 'triptych' | 'gallery';
+  /** PNG 主图必出；这里追加 SVG / PDF 矢量下载件（组图模式只对第 1 张生效） */
   exports?: Array<'svg' | 'pdf'>;
+}
+
+/** 一次渲染产出的一张独立图片：后端 charts 数组的元素，前端画廊只认这个 */
+export interface Surface3DChart {
+  kind: string;
+  title?: string;
+  url: string;
+  file_name?: string;
+  id?: string;
 }
 
 export interface Surface3DRes {
@@ -617,6 +637,11 @@ export interface Surface3DRes {
   extrapolated_cells?: number | null;
   views?: string | null;
   panels?: number | null;
+  /**
+   * 本次渲染真正产出的所有图片（gallery=3 张，single/triptych=1 张）。
+   * image_url 恒等于 charts[0].url；画廊渲染只遍历这个数组，不用拿 views 反推张数。
+   */
+  charts?: Surface3DChart[] | null;
   /** 各插值方法实际补出的网格格数，如 {cubic: 8100, linear: 3200, nearest: 700} */
   method_bands?: Record<string, number> | null;
   /** 已产出的矢量下载件：{svg: '/api/surface3d/exports/x.svg', pdf: ...} */

@@ -93,6 +93,16 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   PDF/docx/xlsx 用已落盘的解析分块重组，并明说「共 N 块、覆盖 M 页，排版与原件不同」。
   扫描件抽不出文本时给的是中文原因 +「改看 PDF 原件」按钮，不是一片空白让人以为文件是空的。
   另有「学术检索」视图内嵌站外聚合入口——站方是否允许内嵌我们看不见，所以 8 秒没确认加载就提示改用新窗口。
+- **文献导读页能一键出组会 PPT**：`POST /api/generate-ppt`（也接进 `/api/jobs` 的 `kind=ppt`）走
+  「解析并按小节检索原文 → 提炼论文结构 → 编排 10~15 页大纲 → python-pptx 渲染 → 归档」五步，
+  进度与产物完全复用既有 jobs/SSE，不另开一套轮询。交付的是**真·可编辑** .pptx：只用原生占位符与文本框，
+  不贴图、不做「整页一张图」，中文字体同时写进 `a:latin/a:ea/a:cs`（只写 latin 的话 PowerPoint 会把中文
+  回退成宋体），每页备注栏写讲稿，封面用论文标题与作者，目录由小节自动生成。
+  接地口径：要点只允许取自服务端抽到的原文节选，节选没覆盖的小节写「原文未提及」，
+  数值在节选里查无实据时**就地标注而不是删除**（`suspect_numbers` 给条数）；
+  模型不可用（mock/超时/JSON 坏）时退回逐句节录 + 规则模板，任务照常出片并发一条中文 notice。
+  写完立刻反读自检（zip 完整性、页数、每页含字文本框、备注落位、`a:ea` 字体），自检不过才让任务失败——
+  这份 .pptx 是该链路唯一交付物，静默交坏文件比报错更糟。数据流与降级矩阵见 docs/PPT_PIPELINE.md。
 - **灵感前沿是「一个词 → 五个学科的野路子」，不是让模型复读「用深度学习做 X」**：
   `SKILL_SYSTEM["inspiration"]` 把契约写死——五条方向的**母学科必须互不相同**，每条给出
   卖点/为什么现在做得动/方法骨架/怎么证伪/最可能死在哪/可行性 1–5，且禁止编造作者、年份、DOI。
@@ -296,7 +306,7 @@ scripts\doctor.bat
 
 ```bat
 pip install -r requirements-dev.txt
-python -m pytest                                  :: 391 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
+python -m pytest                                  :: 409 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
 cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模型收敛" --mock --no-web --out ..\cli-out
 :: 期望：退出码 0，..\cli-out 下有 report.md 与 report.pdf（封面→目录→正文→参考文献→两个附录）
 ```
@@ -310,6 +320,28 @@ python -m pytest tests\unit\test_formula_executor.py tests\unit\test_figure_form
 ::        死循环被墙钟杀、内置库每个模型都真算出曲线、三件套产物、本机脚本能 compile()；
 ::        以及无附件的绘图对话通道：路由放行 → 沙箱 → 摊成 Surface3DRequest → 真渲染出 PNG，
 ::        失败分类（runtime 带用户行号 / worker_error 不甩锅给用户）逐条钉住
+```
+
+文献转组会 PPT 也能单独验（不启服务、不调模型，走规则大纲 + 真渲染 + 反读自检）：
+
+```bat
+cd backend
+python -m pytest tests\unit\test_ppt_chain.py -q
+:: 期望：18 passed —— 页数逼进 10~15、兜底大纲逐字取自抽取结果、mock 直接降级并说明来源、
+::        真渲染后 zip 可反读 / 每页含字文本框 / 备注落位 / a:ea 是微软雅黑、截断包被自检拒掉、
+::        数值回查只标注不删除、路由的 401/404/422 与跨用户 file_id 拦截
+:: 想直接看文件：docs/RUNBOOK.md 第 5 节有一段现成的离线渲染脚本，产出 deck-check.pptx
+```
+
+起好服务后，端到端就三步（登录态用 Cookie，产物下载同样只回属主）：
+
+```bat
+curl -X POST http://localhost:8100/api/generate-ppt -H "Content-Type: application/json" ^
+  -b "keyan_session=<会话 cookie>" -d "{\"file_id\":\"<文献 id>\",\"level\":\"standard\"}"
+:: 期望：202 {task_id, status:running, events_url:"/api/jobs/<id>/events"}
+curl -b "keyan_session=<会话 cookie>" http://localhost:8100/api/jobs/<task_id>/status
+:: 期望：五步 gather/structure/outline/render/export 依次 done，artifacts 里一条 kind=pptx、
+::        name=group-meeting-deck.pptx、title=组会汇报.pptx
 ```
 
 `/health` 的 `config` 里新增了三块，用来确认联网分析与文生图是否真的接上了（只显示状态，不含 key）：
@@ -334,6 +366,7 @@ docs/api.yaml  接口契约
 docs/       UPGRADE_BASELINE.md（升级前事实核查）+ 本次升级四篇：
             GRAPH_REFACTOR / PDF_REPORT / EXCEL_MIGRATION / PROMPTS / RUNBOOK
             后续模块追加：PYVISTA_HEADLESS（3D 双引擎）/ DATAFLOW（数据编排与思考协议）
+            / PPT_PIPELINE（文献转组会 PPT：数据流、版式、降级矩阵、可编辑性判据）
 tests/      pytest（unit/ + integration/ + fixtures/，夹具运行时生成，仓库不留二进制）
 pytest.ini  测试配置（pythonpath=backend，默认 deselect -m network）
 scripts/    start/stop/logs/reset/doctor
@@ -393,4 +426,26 @@ scripts/    start/stop/logs/reset/doctor
 - **图片表格不做视觉猜数**：没有 OCR 通道（也不允许走云端图像 API），图片输入在 `parser.parse`
   阶段直接拒绝并给中文补救建议（另存 CSV/XLSX 或上传带文本层的 PDF）。
 - **推荐的图型只有四种**：`line/bar/scatter/pie` 是后端真能同时出 option 与位图的类型；
+
+### 文献转组会 PPT（本轮新增）的如实说明
+
+- **产物落点与任务书不同，是刻意的**：任务书写的是公共目录 `/data/artifacts/ppt/`，实际落在
+  `data/artifacts/{job_id}/group-meeting-deck.pptx`，下载走 `/api/artifacts/{jid}/{name}`。
+  理由是那条公共路径没有属主概念：`storage.SAFE_NAME` 只收 `[A-Za-z0-9_.-]`（中文文件名进不去），
+  而挂载成静态目录等于把「任何人拿到文件名就能下别人的文献汇报」留在设计里。中文显示名
+  「组会汇报.pptx」由 artifact 事件的 `title` 给出，前端 `download={title || name}`，用户看到的还是中文名。
+- **真机 PowerPoint / WPS 只验到「包与形状合法」这一半**：服务端反读校验 zip 完整性、`[Content_Types].xml`、
+  页数、每页含字文本框、备注落位、`a:ea` 字体名，能自动化的都自动化了；
+  「打开后版式好不好看、占位符在旧版 WPS 里点不点得动」必须人工在真机上确认，本机没有装 Office，
+  这一步没有替代品——上线前请拿一份真实文献跑一次并亲手打开。
+- **字体名按读者的机器解析**：写死的是「微软雅黑」，服务端容器里装的是 Noto。
+  读者的机器上没有微软雅黑（典型：Linux 桌面 / macOS）时由 PowerPoint 自行回落，
+  这不是生成侧的 bug，但确实会让那台机器上的观感与 Windows 不同。
+- **每篇 PPT 的「依据」只有 6200 字节选**：`OLLAMA_NUM_CTX` 锁在 4096，喂全文必然把输出窗口挤没。
+  所以长论文的某一节可能整节显示「原文未提及」——它只表示这次节选没覆盖到，不代表论文没写。
+  想覆盖面更大，就在导读页粘贴全文（走 `text` 分支，同样受该上限截断）或调 `EVIDENCE_CHAR_CAP`。
+- **可疑数值是标注不是拦截**：`numeric_audit` 只把「节选里查不到的数字」在后面追加一句提醒，
+  既不删该要点也不拦任务。删除会让那页变成没有数字的空话，反而更难发现错。
+- **mock 模式下出的是规则版片子**：大纲与结构都退回逐句节录，内容仍然全部来自原文，
+  但没有模型的归纳与分页；notice 会写清楚「未使用模型归纳」。这条降级说明是交付的一部分，不是噪声。
   箱线图/热力图/堆叠柱进 `excluded` 并带理由，不用「只有协议、没有产物」的建议冒充能力。

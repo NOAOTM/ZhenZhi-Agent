@@ -45,12 +45,16 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  // 组会 PPT 是独立任务（kind=ppt），和导读共用同一个任务引擎与进度组件
+  const [pptId, setPptId] = useState<string | null>(null);
+  const [pptError, setPptError] = useState<string | null>(null);
 
   useEffect(() => {
     if (cfg.mode !== 'doc') return;
     // 候选列表按「正文抽得出来」筛，不再只看 pdf/txt/md；上传本身不设类型门槛
     listFiles().then(fs => setFiles(fs.filter(f => isReadableDoc(f.ext)))).catch(() => {});
-  }, [cfg.mode]);
+    void restoreLatest('ppt' as JobKind);
+  }, [cfg.mode, restoreLatest]);
 
   useEffect(() => {
     if (jobId) return;
@@ -63,6 +67,35 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
 
   const job = jobId ? jobs[jobId] : undefined;
   const running = job?.status === 'running';
+
+  useEffect(() => {
+    if (cfg.mode !== 'doc') return;
+    if (pptId && jobs[pptId]) return;
+    const mine = Object.values(jobs).filter(j => j.kind === 'ppt');
+    const live = mine.filter(j => j.status === 'running');
+    const pick = live[live.length - 1] || mine[mine.length - 1];
+    if (pick) setPptId(pick.id);
+  }, [jobs, pptId, cfg.mode]);
+
+  const makePpt = useCallback(async () => {
+    setPptError(null);
+    if (!fileId && paste.trim().length < 40) {
+      setPptError('请先选择文献库中的文件，或粘贴不少于 40 字的文献全文，再生成组会 PPT。');
+      return;
+    }
+    const override = modelOverride === 'auto' ? null : modelOverride;
+    const payload = fileId
+      ? { file_id: fileId, level, model_override: override }
+      : { text: paste, level, model_override: override };
+    try {
+      setPptId(await start('ppt' as JobKind, payload));
+    } catch (e: any) {
+      setPptError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
+    }
+  }, [fileId, paste, level, modelOverride, start]);
+
+  const pptJob = pptId ? jobs[pptId] : undefined;
+  const pptRunning = pptJob?.status === 'running';
 
   const submit = useCallback(async () => {
     setError(null);
@@ -235,6 +268,54 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
               <Icon name="doc" size={14} /> 下载 {a.name}
             </a>
           ))}
+        </div>
+      )}
+
+      {cfg.mode === 'doc' && (
+        <div className="skill-card">
+          <div className="skill-out-head">
+            <span className="skill-field-label">组会汇报 PPT</span>
+            <span className="toolbar-spacer" />
+            <button className="send-btn skill-run" type="button" disabled={pptRunning} onClick={() => void makePpt()}>
+              <Icon name="doc" size={14} /> {pptRunning ? 'PPT 生成中……' : '一键生成组会PPT'}
+            </button>
+          </div>
+          <div className="chat-notice">
+            服务端先按小节从这篇文献检索原文证据，再编排 10~15 页（封面、自动目录、分节页、备注讲稿），
+            产出可在 PowerPoint / WPS 里逐框编辑的 .pptx。节选没覆盖的小节会写「原文未提及」，不会替论文编结论。
+          </div>
+          {pptError && <div className="chat-error">{pptError}</div>}
+          {pptJob && (
+            <>
+              <div className="skill-out-head">
+                <span className={`job-badge ${pptJob.status}`}>
+                  {pptJob.status === 'running' ? '运行中' : pptJob.status === 'done' ? '已完成' : pptJob.status === 'error' ? '失败' : '已取消'}
+                </span>
+                {pptJob.model && <span className="msg-meta">{pptJob.model}</span>}
+                <span className="toolbar-spacer" />
+                {pptRunning && (
+                  <button className="btn-secondary" type="button" onClick={() => void cancel(pptJob.id)}>取消任务</button>
+                )}
+                {pptJob.status === 'error' && (
+                  <button className="btn-secondary" type="button" onClick={() => void makePpt()}>重试</button>
+                )}
+              </div>
+              {(pptRunning || pptJob.steps.length > 0) && (
+                <TaskProgressPanel
+                  job={pptJob}
+                  onCancel={pptRunning ? () => void cancel(pptJob.id) : undefined}
+                  artifactNames={pptJob.artifacts.map(a => ({ name: a.title || a.name, url: a.url }))}
+                />
+              )}
+              {pptJob.error && <div className="chat-error">{pptJob.error}</div>}
+              {pptJob.content && <div className="skill-output">{pptJob.content}</div>}
+              {pptJob.artifacts.map(a => (
+                <a key={`dl-${a.url}`} className="btn-secondary" href={artifactUrl(a.url)} download={a.title || a.name}>
+                  <Icon name="doc" size={14} /> 下载 {a.title || a.name}
+                </a>
+              ))}
+            </>
+          )}
         </div>
       )}
     </div>

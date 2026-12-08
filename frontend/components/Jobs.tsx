@@ -88,7 +88,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
         patch(id, j => ({ ...j, reasoning: j.reasoning + ev.delta }));
         break;
       case 'content':
-        patch(id, j => ({ ...j, content: j.content + ev.delta }));
+        // 已终态就不再叠正文：刷新时「快照 + SSE 重放」会把同一段内容送到两次，
+        // 用户看到的是摘要重复两遍。流式中的任务（status=running）不受影响，照旧逐段追加。
+        patch(id, j => (TERMINAL.includes(j.status) && j.content ? j : { ...j, content: j.content + ev.delta }));
         break;
       case 'notice':
         patch(id, j => ({ ...j, notices: [...j.notices.slice(-2), ev.message] }));

@@ -23,6 +23,7 @@ pip install -r requirements-dev.txt            # pytest / pytest-asyncio / xlwt
 | `pypdf` | 跳过中文可提取性自检，`extract.status = "unchecked"`（**不会**编出一条字体警告） | 否 |
 | `markdown` / `jinja2` | `pdf_report` 导入即失败，导出节点报错 | 是（PDF） |
 | `matplotlib` | 无字体探测、无 matplotlib 兜底引擎 | 是（PDF） |
+| `python-pptx` | 组会 PPT 的渲染节点失败并回中文原因（结构与大纲两步不受影响）；纯 XML 生成，**不需要**服务器上装 PowerPoint / WPS，也不需要 LibreOffice | 是（PPT） |
 
 Linux 服务器上要让 WeasyPrint 真的能跑，还需要系统库与中文字体：
 
@@ -88,6 +89,7 @@ curl -s localhost:8100/health | python -m json.tool
 | `config.dataflow.pipeline_version` / `ir_version` | `dataflow-1.0` / `ir-1.0` | 每个 `chart.json` 的 `spec.provenance` 里都带着，对不上就是产物与代码版本混用了 |
 | `config.limits.job_budget.dataflow` | 5 阶段合计 | 前端熔断与看门狗以它为准 |
 | `config.limits.job_budget.chart-formula` | 比 `chart` 高一档 | 公式档多一次「模型写码 + 子进程求解」。看不到这一档说明 `chart-formula` 没进 `jobs.SUB_BUCKETS`，于是 `budget_kind()` 换的档在 /health 上找不到出处 |
+| `config.limits.job_budget.ppt` | `gather+structure+outline+render+export` 五档合计（约 700~900s，受 `JOB_TIMEOUT_SECONDS` 封顶） | 组会 PPT 比导读多两次模型调用与一次渲染，却省掉了配图与 PDF 导出。改 `NODE_TIMEOUT_*` 后这一档要跟着变，不变说明 `Settings.job_budget()` 的 `"ppt"` 计划表被删了 |
 | `config.formula.enabled` | `true` | `false` 时公式模式直接给中文提示改走「上传数据表」，连子进程都不起——这是整条公式链路的回滚档，不用改代码 |
 | `config.formula.timeout_seconds` | `20` | 墙钟到点即 kill。调大只是让死循环多烧 4 核机器的 CPU，正常几行向量化运算远用不到 |
 | `config.formula.memory_mb` / `file_mb` / `max_points` / `max_chars` / `noise_seed` | 与 `.env` 逐字一致 | 这几个数直接来自 `formula_executor.settings_snapshot()`，健康检查不再手抄第二份默认值；对不上就是镜像里的代码不是这一版 |
@@ -167,6 +169,14 @@ curl -s localhost:8100/health | python -m json.tool
 | 同一句需求重跑，模拟实验散点变了 | `FORMULA_NOISE_SEED` 是否被改过；本机脚本头注释里的种子 | 服务端与生成的 `.py` 用的是**同一个种子**，两边复现的应是同一条曲线。种子改了，历史任务的噪声就不再可复现——这是留痕口径，不是 bug |
 | 本机脚本报 `ModuleNotFoundError: pandas` | 脚本头注释里的 `pip install pandas matplotlib` | 脚本只在**用户自己电脑**上跑，服务端从不执行它（`test_module_never_executes_or_shells_out` 钉住）。少装依赖是环境问题，按脚本开头那行装即可 |
 
+| 组会 PPT 只有 9 页（说好 10~15 页） | 该任务的 `notices` 与 `extracted_by` | `fit_page_count` 的补页只有三招：拆要点最多的正文页 → 回灌规则版没用上的小节页 → 再把 ≥4 条要点的页对半拆。三招榨干仍不够，说明这篇文献能抽出的内容就这么点——**宁可少一页也不拿空页凑数**。要真凑，去调 `MIN_PAGES`，别在提示词里许愿 |
+| PPT 能打开但正文全是宋体/细体，改字体没生效 | `verify.ea_font`（应为「微软雅黑」） | 中文字体只写 `a:latin` 时 PowerPoint 不报错、只是回退默认字体。`_style()` 会把名字同时写进 `a:latin/a:ea/a:cs`；`verify.ea_font` 空 = 这条丢了，`build_pptx_from_outline` 会直接自检失败而不是静默出片 |
+| PPT 要点里写着「原文未提及」 | 后端日志 `按小节检索` 与各 facet 字数 | 只表示**本次节选**没覆盖到那一节（`EVIDENCE_CHAR_CAP=6200` 截断或扫描件抽不出正文），不代表论文没写。让用户改上传文字版 PDF，或在导读页粘贴全文走 `text` 分支 |
+| PPT 要点后面跟着「〔数值 X 未在节选原文中找到，请核对原文〕」 | 该任务结果的 `suspect_numbers` | 这是 `numeric_audit` 的回查标注，**故意不删**：删掉会让那页变成没有数字的空话。逐个核对即可；若原文确有该数（常见于单位被写成 `1,250` 或 `1250.0`），说明节选太窄，加密检索而不是放宽审计 |
+| 任务报「生成的 PPTX 自检未通过」 | 结果里的 `verify.problems` | 这是刻意让任务失败：.pptx 是本链路唯一交付物，静默交坏文件比报错更糟。九成是磁盘满 / `data/artifacts/` 不可写 / 中途被保留期清理，按 `problems` 的原话处置 |
+| 下载按钮存下来的文件打不开 | 文件头两字节是不是 `PK`、`bytes` 与 `st_size` 是否一致 | 一致且 `PK` = 包本身没问题，去查打开方（WPS 旧版对 `Title Only` 版式的占位符更挑）；不一致多半是写盘被 `os.replace` 之前的 `.part` 打断，看后端日志的渲染节点 |
+| PPT 里出现了文献中没有的方法/结论 | `extracted_by` 与该 job 的 notices | `rules` 分支逐字节录，不可能新增内容；`llm` 分支说明是模型归纳，此时对照 `results` 里的数值标注定位是哪一句越界。别去改 `OUTLINE_SYSTEM` 前先确认走的哪条分支 |
+
 ## 5 离线复现（不用启服务）
 
 ```bash
@@ -219,7 +229,33 @@ PY
 期望（本机实测）：`ok=True`、`axis_pref=['T', 'th']`、`surface_avoid=['Tg', 'thg']`（meshgrid 的直接产物被认成网格，不会被当成要展示的曲线）→ 摊平后 `48 48 48 [12, 4] {'x': 'T', 'y': 'th', 'z': 'Cv'}`、`non_finite=0`、`truncated=False`、`note=""`；头三个点是 `(80.0, 150.0, 18.7598…) / (80.0, 250.0, 11.7081…) / (80.0, 350.0, 6.1638…)`。
 摊平是**行优先**（`indexing='ij'` 的第 0 轴先走），与 `plot_3d.Surface3DRequest(x, y, z)` 的散点网格约定一致；出现 inf/nan 时只剔除坏点并在 `note` 里报数，绝不补值。
 
+```bash
+# 只验组会 PPT 的渲染与自检（不起服务、不碰模型）：规则大纲 → 真渲染 → 反读
+cd backend && python - <<'PY'
+import json
+from app.ppt_generator import build_pptx_from_outline, fit_page_count, rule_outline
+structure = {
+    "title": "面向柔性钙钛矿太阳能电池的界面钝化策略", "authors": ["张三", "李四"],
+    "background": "柔性钙钛矿电池在弯折工况下的界面衰减限制了器件寿命，现有钝化层多为刚性结构。",
+    "problem": "本文旨在用一层可自组装的小分子钝化层同时完成缺陷钝化与应力释放。",
+    "methods": ["采用 PEAI 与 adamantylamine 双分子共吸附制备钝化层。", "用掠入射广角 X 射线散射表征界面取向。"],
+    "results": ["开路电压提高 40 mV，循环 500 次后仍保持 92% 初始效率。"],
+    "conclusion": "该策略在柔性衬底上实现了效率与稳定性的同步提升。"}
+deck = fit_page_count(rule_outline(structure), structure)
+print(len(deck), [p["page_type"] for p in deck])
+print(json.dumps(build_pptx_from_outline(deck, "../deck-check.pptx",
+      meta={"title": structure["title"], "authors": "张三、李四"}), ensure_ascii=False))
+PY
+```
+
+期望（本机实测）：`12 ['cover', 'toc', 'section', 'content', …, 'content', 'end']` →
+`{"pages": 12, "bytes": 60870, "warnings": [], "verify": {"ok": true, "pages": 12, "with_notes": 12, "text_shapes": 36, "ea_font": "微软雅黑", "problems": []}}`。
+`warnings` 为空说明每页都有要点且都有备注；`text_shapes=36` 是「文字都还是文本框」的量化证据（12 页 × 标题+正文，扣掉两张纯标题页）。
+字节数会随 python-pptx 版本小幅浮动，**别拿它当判据**，判据是 `verify.ok` 与 `verify.ea_font`。
+
+
 产物：`../cli-out/report.md`、`report.pdf`；`cli.db` 里能看到该任务的完整事件流。
+上面那段 PPT 复现把文件写在仓库根的 `deck-check.pptx`，是一次性检查件，看完删掉即可（未入 `.gitignore`，别提交）。
 `--out` 目录自建 sqlite，**绝不碰 `SQLITE_PATH` 指向的生产库**；`--mock` 用一次性随机值占住配置校验，
 不落任何口令。`cli-out/` 已加进 `.gitignore`。
 

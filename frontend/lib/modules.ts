@@ -209,6 +209,7 @@ export const JOB_LABELS: Record<string, string> = {
   inspiration: '灵感前沿',
   research: '深度联网分析',
   dataflow: '数据编排',
+  ppt: '组会汇报 PPT',
 };
 
 export const REASONING_LEVELS = [

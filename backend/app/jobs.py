@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import dataflow, db, diagrams, formula_executor, image_gen, local_plot, plot_3d, storage
+from . import ppt_generator
 from .agent.prompts import formula_code_messages
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
@@ -24,7 +25,7 @@ logger = logging.getLogger("keyan.jobs")
 router = APIRouter()
 
 KINDS = {"chat", "lit-guide", "chart", "image", "surface3d", "knowledge-front", "food",
-         "inspiration", "research", "dataflow"}
+         "inspiration", "research", "dataflow", "ppt"}
 LEVELS = {"instant", "light", "standard", "deep", "research", "ultra"}
 OVERRIDES = {None, "fast", "big"}
 
@@ -151,6 +152,11 @@ STEP_PLANS = {
                ("reason", "模型说明"), ("image", "本地产图")],
     "lit-guide": [("index", "解析文献"), ("retrieve", "按需检索"),
                   ("reason", "生成导读"), ("audit", "按需配图"), ("export", "导出产物")],
+    # 文献转组会 PPT：解析与检索合并在一步里说（dataflow 内部一次做完），
+    # 拆成两个步骤名反而会让面板出现「一直 pending 的假进度」。
+    "ppt": [("gather", "解析文献并按小节检索"), ("structure", "提炼论文结构"),
+            ("outline", "编排汇报大纲"), ("render", "生成可编辑 PPTX"),
+            ("export", "归档产物")],
     "knowledge-front": [("attach", "检索附件"), ("reason", "模型推理"),
                         ("format", "结构化补全"), ("audit", "按需配图"),
                         ("export", "导出产物")],
@@ -210,7 +216,7 @@ def _fence_obj(content: str, key: str):
 class JobRequest(BaseModel):
     kind: str = Field(
         pattern="^(chat|lit-guide|chart|image|surface3d|knowledge-front|food|inspiration|research"
-                "|dataflow)$")
+                "|dataflow|ppt)$")
     payload: dict = Field(default_factory=dict)
 
 
@@ -243,7 +249,9 @@ class StepTracker:
              # DataFlow 五阶段：解析是唯一可能慢的一步（大表 + 公式二次读），其余都是纯 CPU 秒级
              "intake": 0.6, "parse": 6.0, "recommend": 0.4, "build": 1.2, "verify": 4.0,
              # deep 科研链路多出的两步：拆题用小模型，自查 + 定向补写共享 reflect 预算
-             "plan": 6.0, "reflect": 12.0}
+             "plan": 6.0, "reflect": 12.0,
+             # 文献转 PPT：结构抽取与大纲编排各一次小/大模型调用，渲染是纯 CPU 秒级
+             "gather": 9.0, "structure": 30.0, "outline": 40.0, "render": 3.0}
 
     def __init__(self, jid: str, kind: str,
                  plan: list[tuple[str, str]] | None = None):
@@ -1207,6 +1215,9 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         context = await _lit_context(jid, uid, p, tr)
         question = (p.get("question") or "").strip()
         user = context + (f"\n\n请重点回答：{question}" if question else "")
+        # 这条分支自己拼 user，不经过下面的 else，所以 system 必须在这里赋值，
+        # 否则统一构造 messages 时会抛 UnboundLocalError。
+        system = SKILL_SYSTEM[kind]
         task = "reason"
     else:
         topic = (p.get("topic") or "").strip()
@@ -1327,6 +1338,138 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         tr.finish("export", fname)
     tr.close(terminal=True)
     emit(jid, {"type": "done", "model": model, "status": status})
+
+
+# ---------------------------------------------------------------- 文献 → 组会 PPT
+
+PPT_NAME = "group-meeting-deck.pptx"        # storage.SAFE_NAME 只收 ASCII，中文名走 title 字段
+PPT_TITLE = "组会汇报.pptx"
+
+
+async def run_ppt(jid: str, p: dict, service) -> None:
+    """文献转组会 PPT 的编排：检索证据 → 提炼结构 → 编排大纲 → python-pptx 渲染 → 归档。
+
+    和 run_doc 一样，正文不出服务端：证据由 storage 按小节检索得到，大模型只看节选，
+    数值还要回查节选（dataflow.numeric_audit）。任何一环拿不到结果都降级继续，
+    但**渲染失败必须让任务失败**——这份 .pptx 是本链路唯一交付物，静默交空文件更糟。
+    """
+    uid = db.get_job(jid)["user_id"]
+    tr = StepTracker(jid, "ppt")
+
+    def say(msg: str) -> None:
+        emit(jid, {"type": "notice", "message": msg})
+
+    async def _wait(fn, *args, **kw):
+        return await run_in_threadpool(fn, *args, **kw)
+
+    async def _bounded(coro, node: str, default: float):
+        budget = _node_budget(node, default)
+        try:
+            return await asyncio.wait_for(coro, timeout=budget)
+        except asyncio.TimeoutError as exc:
+            logger.error("[NODE %s] PPT 链路超过 %.0fs 未返回", node, budget)
+            raise asyncio.TimeoutError(
+                f"{node} 环节超过 {int(budget)} 秒未返回，任务已中止。"
+                "多为文献过长或模型排队：请缩短文献、改用轻量模型或稍后重试。") from exc
+
+    file_id = str(p.get("file_id") or "").strip()
+    paste = str(p.get("text") or "").strip()
+    level = p.get("level") or "standard"
+    if level not in LEVELS:
+        level = "standard"
+    llm_kwargs = {"service": service, "level": level,
+                  "model_override": p.get("model_override"), "on_notice": say}
+
+    tr.start("gather")
+    bundle = None
+    if file_id:
+        f = db.get_file(file_id)
+        if not f or f["user_id"] != uid:
+            tr.fail("gather", "文件不存在或不属于当前账号")
+            raise ValueError("文献不存在或已被删除，请重新选择文件")
+        bundle = await _bounded(dataflow.gather_paper_evidence(file_id, uid=uid, wait_thread=_wait),
+                                "gather", 150.0)
+        tr.finish("gather", f"共 {bundle['provenance']['pages']} 页 / "
+                            f"{bundle['provenance']['chunks']} 段，节选 "
+                            f"{bundle['provenance']['evidence_chars']} 字")
+    elif paste:
+        tr.finish("gather", f"使用粘贴正文 {len(paste)} 字")
+    else:
+        tr.fail("gather", "既没有文献库文件，也没有粘贴正文")
+        raise ValueError("请先在文献库选择一份文件（或粘贴文献全文），再生成组会 PPT")
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+
+    tr.start("structure")
+    if bundle is not None:
+        structure = await _bounded(dataflow.structure_from_evidence(
+            bundle, timeout=_node_budget("structure", 200.0), **llm_kwargs), "structure", 240.0)
+    else:
+        structure = await _bounded(dataflow.extract_structure_from_text(
+            paste, name="粘贴正文", timeout=_node_budget("structure", 200.0), **llm_kwargs),
+            "structure", 240.0)
+    tr.finish("structure",
+              f"{'大模型归纳' if structure.get('extracted_by') == 'llm' else '原文逐句节录'} · "
+              f"{len(structure.get('methods') or [])} 条方法 / "
+              f"{len(structure.get('results') or [])} 条结果")
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+
+    tr.start("outline")
+    outline = await _bounded(ppt_generator.generate_ppt_outline(
+        structure, timeout=_node_budget("outline", 240.0), **llm_kwargs), "outline", 280.0)
+    tr.finish("outline", f"{len(outline)} 页（封面 / 目录 / 正文 / 结尾）")
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+
+    tr.start("render")
+    target = storage.artifact_path(jid, PPT_NAME)
+    try:
+        built = await _bounded(
+            asyncio.to_thread(ppt_generator.build_pptx_from_outline, outline, str(target),
+                              meta={"title": structure.get("title") or "",
+                                    "authors": "、".join(structure.get("authors") or [])}),
+            "render", 90.0)
+    except ValueError as exc:
+        tr.fail("render", str(exc))
+        raise
+    tr.finish("render", f"{built['pages']} 页 · {built['bytes']} 字节 · 自检通过")
+    for w in (built.get("warnings") or [])[:2]:
+        say(f"版式提示：{w}")
+
+    tr.start("export")
+    url = f"/api/artifacts/{jid}/{PPT_NAME}"
+    emit(jid, {"type": "artifact", "kind": "pptx", "name": PPT_NAME, "url": url,
+               "title": PPT_TITLE})
+    tr.finish("export", PPT_TITLE)
+
+    gaps = sum(1 for pg in outline for b in pg.get("bullet_points") or []
+               if "原文未提及" in str(b.get("text", "")))
+    notes = [f"已生成 {built['pages']} 页组会汇报 PPT（16:9，含封面、自动目录、"
+             f"分节过渡页与每页备注讲稿）。"]
+    notes.append(f"论文结构来源：{'大模型按原文节选归纳' if structure.get('extracted_by') == 'llm' else '服务端按原文逐句节录（未使用模型归纳）'}。")
+    if structure.get("suspect_numbers"):
+        notes.append(f"有 {structure['suspect_numbers']} 处数值在节选里查无实据，已在要点后就地标注，汇报前请核对原文。")
+    if gaps:
+        notes.append(f"{gaps} 处写着「原文未提及」——那只表示本次节选没覆盖到，不代表论文没写。")
+    notes.append("所有要点均取自文献原文节选，未引入外部知识；文件可直接在 PowerPoint / WPS 中编辑。")
+    summary = "\n".join(notes)
+    emit(jid, {"type": "content", "delta": summary})
+    db.set_job_result(jid, {
+        "task_id": jid, "status": "done", "file_id": file_id,
+        "file_name": structure.get("file_name") or "",
+        "ppt_url": url, "ppt_name": PPT_TITLE, "pages": built["pages"],
+        "bytes": built["bytes"], "extracted_by": structure.get("extracted_by"),
+        "llm_status": structure.get("llm_status") or "",
+        "suspect_numbers": structure.get("suspect_numbers") or 0,
+        "verify": built.get("verify") or {},
+    })
+    tr.close(terminal=True)
+    emit(jid, {"type": "done", "model": f"ppt/{structure.get('extracted_by', 'rules')}",
+               "status": structure.get("llm_status") or "ok", "ppt_url": url})
 
 
 def _num(v: str) -> float | None:
@@ -2226,6 +2369,8 @@ RUNNERS = {
     "research": run_research_job,
     # DataFlow 编排的实现在 dataflow.py：那里是协议与 IR 的归属地，这里只负责挂进生命周期
     "dataflow": dataflow.run_dataflow,
+    # 文献转组会 PPT：编排与渲染都在 ppt_generator，这里只管生命周期与产物归档
+    "ppt": run_ppt,
 }
 
 _tasks: set[asyncio.Task] = set()

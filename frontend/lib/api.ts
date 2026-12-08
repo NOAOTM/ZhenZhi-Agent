@@ -238,7 +238,7 @@ export async function savePrefs(p: Prefs): Promise<Prefs> {
 }
 
 export type JobKind = 'chat' | 'lit-guide' | 'chart' | 'knowledge-front' | 'food' | 'inspiration'
-  | 'image' | 'surface3d' | 'research' | 'dataflow';
+  | 'image' | 'surface3d' | 'research' | 'dataflow' | 'ppt';
 /** timeout = 后端节点超时/看门狗回收；cancelled = 用户取消。两者都必须让前端停表。 */
 export type JobStatus = 'running' | 'done' | 'error' | 'timeout' | 'cancelled';
 

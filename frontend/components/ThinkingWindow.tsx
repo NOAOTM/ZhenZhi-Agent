@@ -18,6 +18,7 @@ const KIND_LABELS: Record<string, string> = {
   image: '文生图',
   'surface3d': '3D 曲面',
   dataflow: '数据编排',
+  ppt: '组会 PPT',
 };
 
 const DOT: Record<JobStep['status'], string> = {

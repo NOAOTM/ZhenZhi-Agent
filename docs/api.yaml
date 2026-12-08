@@ -445,7 +445,7 @@ paths:
         "200":
           description: |
             在原有 meta/reasoning/content/notice/artifact/done/error/cancelled 之外新增：
-            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md|code|csv), name, url, title}：
+            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md|code|csv|pptx), name, url, title}：
             kind=png 且一次渲染多张时（views=gallery）会连发三条，title 是中文画面名
             （平滑曲面/等高线投影/线框），前端拿它当图片标题；/status 折叠快照同样带 title，
             所以刷新页面后任务中心不会退化成一串 -2-contour.png 这种机器名。
@@ -760,6 +760,73 @@ paths:
         "400": { description: 后缀不在白名单 / 文件名非法 / 解析后越出 images 目录 }
         "401": { description: 未登录 }
         "404": { description: 矢量文件不存在或已被清理 }
+
+  # ===== 模块十三：文献转组会 PPT（kind=ppt，数据流见 docs/PPT_PIPELINE.md） =====
+  /api/generate-ppt:
+    post:
+      summary: 提交「文献 → 组会汇报 PPT」任务，立即返回 task_id（不阻塞请求）
+      description: |
+        来源二选一，优先 file_id：文献库里的文件（服务端按小节检索原文证据，正文不出服务端），
+        或直接粘贴不少于 40 字的文献全文。任务五步：gather（解析+按小节检索）→ structure（提炼论文
+        结构）→ outline（编排 10~15 页大纲）→ render（python-pptx 渲染可编辑 .pptx）→ export（归档）。
+        进度与产物一律复用 kind 无关的 /api/jobs/{id}/events 与 /api/jobs/{id}/status，本接口不另开轮询。
+        接地口径：大纲要点只允许取自抽到的原文节选；节选没覆盖的小节写「原文未提及」；
+        数值在节选里查无实据时**就地标注**（不删除），suspect_numbers 给条数。
+        mock / 模型超时 / JSON 修不好 → 退回逐句节录与规则模板，任务照常出片并发一条中文 notice，
+        绝不 500、绝不交空文件；渲染自检（zip 完整性 + 反读页数 + 每页含字文本框 + 备注落位）
+        不通过才让任务失败，因为这份 .pptx 是本链路唯一交付物。
+        /api/jobs 的通用建号口也接受 kind=ppt，payload 同本接口；两条路进的是同一个 runner。
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                file_id: { type: string, nullable: true, maxLength: 64, description: 文献库文件 id，与 text 二选一 }
+                text: { type: string, nullable: true, maxLength: 200000, description: 未入库时粘贴的全文（≥40 字） }
+                level: { type: string, enum: [instant, light, standard, deep, research, ultra], default: standard }
+                model_override: { type: string, nullable: true, enum: [fast, big] }
+      responses:
+        "202": { description: "{task_id, status:running, events_url, message}" }
+        "401": { description: 未登录 }
+        "404": { description: file_id 不存在或不属于当前用户（不回「存在但无权」以免枚举他人文件） }
+        "422": { description: 既无 file_id 又无 ≥40 字正文 / level / model_override 非法 }
+
+  /api/generate-ppt/{task_id}:
+    get:
+      summary: 回看某次 PPT 任务的产物与依据（刷新页面后仍能拿到下载链接）
+      description: |
+        只回属主且只认 kind=ppt：拿别的 kind 的 job_id 来查一律 404，免得导读任务串进 PPT 面板。
+        extracted_by=llm|rules 说明论文结构是大模型归纳的还是服务端逐句节录的，suspect_numbers
+        与 verify 是给「这份片子能不能直接上台」用的可核验证据面，不是装饰字段。
+      parameters:
+        - { in: path, name: task_id, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: |
+            {task_id,status(running|done|error|timeout|cancelled),pages,bytes,ppt_url,file_name,
+             extracted_by,suspect_numbers,error,verify:{ok,pages,with_notes,text_shapes,ea_font,problems}}
+        "401": { description: 未登录 }
+        "404": { description: 任务不存在、不属于当前用户，或它不是 PPT 任务 }
+
+  /api/artifacts/{jid}/{name}:
+    get:
+      summary: 下载任务产物（PPT / Markdown / 脚本 / CSV 共用这一条带属主校验的路由）
+      description: |
+        产物不挂 StaticFiles：先查 job 是否属于当前用户，再让 name 过 storage.SAFE_NAME
+        （^[A-Za-z0-9_.-]+$）并要求 jid 是 32 位十六进制，解析后仍落在该 job 的目录内才回文件，
+        所以「中文产物名 + 公共目录」这条路是走不通的——组会 PPT 的落点是
+        data/artifacts/{job_id}/group-meeting-deck.pptx，显示名「组会汇报.pptx」由 artifact 事件的
+        title 字段给出，前端下载时用 download={title || name}。
+        FileResponse 带 Content-Disposition: attachment，浏览器才会真的落盘而不是就地打开。
+      parameters:
+        - { in: path, name: jid, required: true, schema: { type: string, pattern: '^[a-f0-9]{32}$' } }
+        - { in: path, name: name, required: true, schema: { type: string, pattern: '^[A-Za-z0-9._-]+$' } }
+      responses:
+        "200": { description: "application/octet-stream 文件体（PPTX 为 vnd.openxmlformats…）" }
+        "401": { description: 未登录 }
+        "404": { description: 任务不存在、产物不属于当前用户、或文件已被保留期清理 }
+        "422": { description: 产物名非法（路径穿越拦截） }
 
 
   /api/arxiv/cats:

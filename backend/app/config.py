@@ -348,6 +348,13 @@ class Settings(BaseSettings):
             # 3D 曲面：渲染本身秒级，但同机最多 2 个并发渲染，排队要算进节点预算
             "render3d": float(self.surface3d_timeout) * 2 + 30.0,
             "save": 15.0,
+            # 文献转组会 PPT（kind=ppt）：解析+按小节检索合在 gather 一步说清楚，
+            # structure/outline 各一次结构化调用，render 是纯 CPU 落盘（秒级，但大文件
+            # 首次导入 python-pptx 也算在这里）。
+            "gather": 150.0,
+            "structure": 200.0,
+            "outline": 240.0,
+            "render": 60.0,
             # DataFlow 五阶段全本地、无 LLM。这里的数字是极端数据的天花板
             # （扫描子进程、20k 行 XLSX、matplotlib 出图），不是预期耗时——预期耗时由
             # StepTracker 的 db.step_stats() 平滑值给出。
@@ -379,6 +386,8 @@ class Settings(BaseSettings):
             "figure": ("attach", "intent", "reason", "image"),
             "research": research_plan,
             "lit-guide": ("index", "retrieve", "reason", "audit", "export"),
+            # 文献转 PPT：比导读多两次模型调用与一次渲染，但省掉了配图与 PDF 导出
+            "ppt": ("gather", "structure", "outline", "render", "export"),
             "knowledge-front": ("attach", "reason", "format", "audit", "export"),
             "food": ("attach", "reason", "format", "export"),
             "inspiration": ("attach", "reason", "format", "audit", "export"),

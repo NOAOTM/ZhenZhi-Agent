@@ -47,6 +47,9 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
 | `section_messages` | 证据 2500 + 总 7000 | 只给这一节需要的材料，别把整份报告再喂一遍 |
 | `formula_code_messages` 的用户消息 | 需求 1500 + 补充 400 | 公式链路只要「代算量、常数取值、自变量范围」三件事，正文再长也是噪声；`payload.formula` 本身在入口就限 2000 字 |
 | `FORMULA_POINTS` | 120 | 提示词里让模型按 80~200 点扫描。点数太少曲线有折角，太多会撞上沙箱的 `FORMULA_MAX_POINTS` 被等间隔抽稀——抽稀是实话，但白算了一遍 |
+| `dataflow.EVIDENCE_CHAR_CAP` | 6200 | 五路小节检索拼在一起喂给结构抽取的总字数上限。`OLLAMA_NUM_CTX` 硬锁 4096，再长就把输出窗口挤没了（表现为 JSON 修不好 → 整段退回规则版，白烧一次主力模型） |
+| `dataflow.HEAD_CHAR_CAP` | 1400 | 首页原文预算。标题、作者、单位、摘要全在第一页，给少了封面就没作者，给多了挤占小节节选 |
+| `ppt_generator.MAX_NOTES_CHARS` | 100 | 备注是上台时的提词，不是第二份正文。100 字约等于 30 秒口播；不限长时 7B 会把整段摘要复读进备注栏，讲稿反而没法用 |
 
 ## 3 反编造：提示词负责说，机器负责查
 
@@ -101,6 +104,27 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
 
 附件通道的措辞也是契约的一部分：抽出摘录后系统提示词尾部追加「一律以摘录为准 / 摘录未提供的写
 「附件未提供」，不得用记忆补」，抽不出正文则**只发 notice 不加这句话**——让模型以为自己有依据更糟。
+
+### 5.1 文献转组会 PPT 的两段提示词（`kind=ppt`）
+
+两段都不在 `prompts.py`，因为它们的产物不是给人读的正文，而是下一段程序的输入：
+
+| 常量 | 位置 | 档位 | 输出契约 | 拿不到时 |
+|---|---|---|---|---|
+| `PAPER_STRUCTURE_SYSTEM` + `PAPER_STRUCTURE_SCHEMA` | [backend/app/dataflow.py](file:///D:/Backup/Python/Competition/backend/app/dataflow.py) | `extract`（fast） | ```json 围栏里的七个键：`title / authors[] / background / problem / methods[] / results[] / conclusion`。只许写**节选里出现过**的内容，`results` 的每个数字都要能在节选里逐字找到 | 退回 `rule_structure(head, facets)`：逐句节录，一个字的改写都没有 |
+| `OUTLINE_SYSTEM` + `OUTLINE_SCHEMA` | [backend/app/ppt_generator.py](file:///D:/Backup/Python/Competition/backend/app/ppt_generator.py) | `reason`（big） | `{"pages":[{page_type(cover\|toc\|section\|content\|end), title, bullet_points[{text,level}], speaker_notes}]}`，10~15 页；禁止新增数字、方法、结论；原文没给的节写「原文未提及」 | 退回 `rule_outline(structure)` + `fit_page_count(...)` 逼进页数区间 |
+
+两条硬约束是**代码兜着的，不只写在提示词里**：
+
+- 结构抽取回来后过 `numeric_audit(value, 节选数字集)`：≥2 位或带小数的数值若在节选里查不到，
+  就在该要点后追加「〔数值 X 未在节选原文中找到，请核对原文〕」——**标注而不是删除**，
+  删了会让那页变成没有数字的空话，用户反而看不出哪里不可信；
+- `service.status == "mock"` 时**直接不进解析**，立刻降级并 `say()` 一条中文 notice。
+  占位模式下 `data` 是「示例文本（mock）」，把它当大纲就会得到一份 12 页的假汇报。
+
+改这两个 schema 的键名要一起改：`_clean_structure()` 的取值表、`rule_outline()` 的字段引用、
+前端 `SkillRunner` 展示的 `pages/extracted_by/suspect_numbers`，以及
+[tests/unit/test_ppt_chain.py](file:///D:/Backup/Python/Competition/tests/unit/test_ppt_chain.py) 的 `STRUCTURE` 夹具。
 
 ## 6 改模板时的检查清单
 

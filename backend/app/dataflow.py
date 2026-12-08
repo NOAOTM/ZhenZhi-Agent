@@ -19,6 +19,7 @@ MCP 服务**：六个名字直接映射到仓库既有能力（storage 的表格
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -1978,3 +1979,404 @@ async def run_dataflow(jid: str, p: dict, service) -> None:   # noqa: ARG001 - �
                         "dataset_id": ir["dataset_id"]})
     jobs_mod.emit(jid, {"type": "done", "model": f"dataflow/{PIPELINE_VERSION}",
                         "status": "ok" if verify["passed"] else "warn"})
+
+
+# ================================================================== 文献 → 结构化
+#
+# 这一段服务的是「文献转组会 PPT」，不是上面的表格流水线：输入是 PDF/文本正文，
+# 输出是 ppt_generator 能直接编排的论文结构。放在 dataflow 里是因为它的本质仍然是
+# 「原始文件 → 统一中间表示」，只是 IR 的字段从列名换成了章节。
+#
+# 与表格链路相反，这里必须调用大模型，所以口径也跟着换三条：
+# 1. **只喂节选，不喂全文**。服务端自己按小节检索原文片段（storage.retrieve），
+#    正文不出服务端；模型看到的每一段都带页码，抄错了能追溯。
+# 2. **数值必检**。凡是模型写出的「像测量值」的数字，都要在节选原文里出现才算数；
+#    找不到的不删（删了等于悄悄改写用户拿到的结论），而是就地标注「未在节选中找到」。
+# 3. **模型不可用就退回规则抽取**。抽取全部是原文逐句节录，一字不新增，
+#    并在 provenance 里写明 extracted_by=rules——前端据此提示，绝不拿占位当真实。
+
+PAPER_STRUCTURE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "authors": {"type": "array", "items": {"type": "string"}},
+        "background": {"type": "string"},
+        "problem": {"type": "string"},
+        "methods": {"type": "array", "items": {"type": "string"}},
+        "results": {"type": "array", "items": {"type": "string"}},
+        "conclusion": {"type": "string"},
+    },
+    "required": ["title", "authors", "background", "problem",
+                 "methods", "results", "conclusion"],
+}
+
+PAPER_STRUCTURE_SYSTEM = (
+    "你是文献结构化抽取器。只依据用户给出的「文献原文节选」（带页码）填写 JSON，字段为："
+    "title（论文标题，照抄原文标题，不要翻译）、authors（作者姓名数组，照抄）、"
+    "background（研究背景，约 200 字）、problem（要解决的具体问题）、"
+    "methods（方法与实验设计，3-6 条）、results（关键结果，3-6 条，含数值与条件）、"
+    "conclusion（结论与局限）。\n"
+    "铁律：\n"
+    "1) 只写节选里出现过的内容。节选不是全文，信息缺失是常态——写不出来的字段一律写"
+    "「原文未提及」，禁止用领域常识补齐，禁止编造数值、样本量、对比对象。\n"
+    "2) results 里的每个数字都必须能在节选里原样找到；找不到就不要写这个数。\n"
+    "3) 不复述整段原文，用中文归纳，但专有名词、指标名、数值保持原文写法。\n"
+    "4) 只输出 JSON 对象，不要输出解释文字。"
+)
+
+# 每小节一条检索式：中英混写是因为库里既有中文综述也有英文原文
+PAPER_FACETS: tuple[tuple[str, str, int], ...] = (
+    ("background", "研究背景 现状 然而 挑战 不足 引言 introduction background however", 460),
+    ("problem", "研究问题 目的 本文 旨在 提出 problem objective we propose", 380),
+    ("methods", "方法 模型 算法 制备 表征 数据集 实验设计 流程 method dataset", 520),
+    ("results", "结果 性能 效率 提升 准确率 误差 对比 表 图 results accuracy improves", 520),
+    ("conclusion", "结论 总结 局限 未来工作 展望 conclusion limitations future work", 380),
+)
+
+EVIDENCE_CHAR_CAP = 6200          # 4096 num_ctx 下留给指令与输出的余量
+HEAD_CHAR_CAP = 1400              # 首页原文：标题、作者、摘要几乎都在这里
+_NUM_TOKEN = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_MEANINGFUL_NUM = re.compile(r"(?:\d[\d,]*\.\d+|\d{2,})")
+
+
+def _norm_num(v: str) -> str:
+    return v.replace(",", "").replace(" ", "")
+
+
+def _number_set(text: str) -> set[str]:
+    return {_norm_num(m) for m in _MEANINGFUL_NUM.findall(text or "")}
+
+
+def numeric_audit(value: Any, evidence_nums: set[str]) -> tuple[Any, int]:
+    """标注（不删除）那些节选里查无实据的数值。返回 (清洗后的值, 可疑数值条数)。"""
+    bad = 0
+    if isinstance(value, list):
+        out = []
+        for one in value:
+            s = str(one or "").strip()
+            ghost = [n for n in _MEANINGFUL_NUM.findall(s) if _norm_num(n) not in evidence_nums]
+            if ghost:
+                bad += 1
+                s = f"{s}〔数值 {'、'.join(ghost[:3])} 未在节选原文中找到，请核对原文〕"
+            out.append(s)
+        return out, bad
+    s = str(value or "").strip()
+    ghost = [n for n in _MEANINGFUL_NUM.findall(s) if _norm_num(n) not in evidence_nums]
+    if ghost:
+        bad = 1
+        s = f"{s}〔数值 {'、'.join(ghost[:3])} 未在节选原文中找到，请核对原文〕"
+    return s, bad
+
+
+def _clip(v: Any, limit: int = 320) -> str:
+    s = re.sub(r"\s+", " ", str(v or "")).strip()
+    return (s[:limit].rstrip() + "…") if len(s) > limit else s
+
+
+def _lines(text: str) -> list[str]:
+    return [x.strip() for x in re.split(r"[\r\n]+", text or "") if x.strip()]
+
+
+def _split_sents(text: str) -> list[str]:
+    """按句切。英文要认「. + 空格 + 大写」，否则整段摘要会被当成一句话塞进一页 PPT；
+    但 1.2M、meV/atom 这类数值里的小数点不能当句尾，所以要求后面紧跟空白与大写字母。"""
+    flat = re.sub(r"\s+", " ", text or "")
+    parts = re.split(r"(?<=[。；;！？!?])\s*|(?<=\.)\s+(?=[A-Z])", flat)
+    return [p.strip() for p in parts if len(p.strip()) >= 8]
+
+
+_TITLE_NOISE = re.compile(r"(摘要|关键词|keywords|abstract|doi|issn|copyright|journal of|"
+                          r"volume|issue|correspondence|通讯作者|收稿|基金|页码)", re.I)
+_AFFIL = re.compile(r"(大学|学院|研究所|研究院|school of|department of|university|"
+                    r"institute|laboratory|e-mail)", re.I)
+_PROSE = re.compile(r"[。！？!?]|的|了|但|而|则|是|与|和|因此|表明|we |the ")
+
+
+def _name_parts(line: str) -> list[str]:
+    """把「张三，李四，Wang Wu」拆成姓名；拆不动或夹带叙述词就不认它是作者行。"""
+    if len(line) > 220 or _AFFIL.search(line) or re.search(r"https?://|@|\d{4}", line):
+        return []
+    parts = [p.strip(" *.†‡\u2020\u20210-9()（）[] ") for p in re.split(r"[,，;；、&/]| and ", line)]
+    parts = [p for p in parts if 1 < len(p) <= 30]
+    if not 2 <= len(parts) <= 16 or any(":" in p or "：" in p or _PROSE.search(p) for p in parts):
+        return []
+    return parts
+
+
+def _dedup(seq: list[str]) -> list[str]:
+    return list(dict.fromkeys(x for x in seq if x))
+
+
+def _clean_block(text: str, junk: set[str]) -> str:
+    """去掉检索页码标记、单位行与小节标签，只留能当正文引用的句子。
+
+    「摘要：」这种标签要剥掉但后面的话要留着——整行丢掉会让兜底结构变成一片空白。
+    """
+    out = []
+    for ln in _lines(re.sub(r"〔[^〕]{0,12}〕", " ", str(text or ""))):
+        if ln in junk or _AFFIL.search(ln):
+            continue
+        ln = re.sub(r"^\s*(摘\s*要|关\s*键\s*词|abstract|keywords|summary|目\s*录)"
+                    r"\s*[:：]\s*", "", ln, flags=re.I).strip()
+        if len(ln) >= 4:
+            out.append(ln)
+    return "\n".join(out)
+
+
+def rule_structure(head: str, facets: dict[str, str]) -> dict[str, Any]:
+    """不依赖大模型的结构抽取：全部是原文逐句节录，一个字的改写都没有。
+
+    它是 mock / 模型超时 / JSON 修不好时的兜底，也是「模型说没提及时到底有没有」的对照物。
+    标题与作者靠版式特征猜（首屏、无叙述词、逗号分隔的短串），猜不出来就留空，
+    绝不把摘要第一句当标题——那会让整份 PPT 的封面都在说谎。
+    """
+    lines = _lines(head)
+    title, idx = "", 0
+    for i, ln in enumerate(lines[:10]):
+        if _TITLE_NOISE.search(ln) or _AFFIL.search(ln) or _name_parts(ln):
+            continue
+        if 10 <= len(ln) <= 180:
+            title, idx = ln, i + 1
+            break
+    authors: list[str] = []
+    for ln in lines[idx:idx + 4]:
+        authors = _name_parts(ln)
+        if authors:
+            break
+    # 首屏这几行在每次检索结果里都会重复出现：标题行、作者行、单位行要剥掉，
+    # 但它们之后的正文一个字都不能丢（PDF 里没有空行，宽一点就会吃掉摘要）
+    junk = ({title} if title else set()) | set(lines[:idx]) | {
+        ln for ln in lines[idx:idx + 4] if _name_parts(ln) or _AFFIL.search(ln)}
+    body = _clean_block(facets.get("background") or head, junk)
+    prob_src = _clean_block(facets.get("problem") or body, junk)
+    bg = _dedup(s for s in _split_sents(body[:2200]) if not _name_parts(s))[:4]
+    prob = _dedup(s for s in _split_sents(prob_src)
+                  if re.search(r"本文|我们|针对|旨在|因此|需要|we (propose|present|develop|address)",
+                               s, re.I))[:2]
+    meth = _dedup(s for s in _split_sents(_clean_block(facets.get("methods") or "", junk))
+                  if re.search(r"采用|使用|提出|制备|表征|通过|搭建|训练|测试|拟合|设计|"
+                               r"we (use|used|build|train|fabricate|design|develop)|"
+                               r"by (using|calculat|measur)|trained on|method", s, re.I))[:5]
+    res = _dedup(s for s in _split_sents(_clean_block(facets.get("results") or "", junk))
+                 if _MEANINGFUL_NUM.search(s)
+                 or re.search(r"提升|提高|达到|优于|降|improve|achiev|outperform", s, re.I))[:5]
+    concl = _dedup(s for s in _split_sents(_clean_block(facets.get("conclusion") or "", junk))
+                   if re.search(r"结论|总结|总之|展望|未来|工作|因此|conclusion|in summary|this work",
+                                s, re.I))[:3]
+    tail = _split_sents(_clean_block(facets.get("conclusion") or head[-1500:], junk))
+    return {
+        "title": _clip(title, 180),
+        "authors": authors[:12],
+        "background": _clip(" ".join(bg), 420) or "原文未提及",
+        "problem": _clip(" ".join(prob or bg[:1]), 300) or "原文未提及",
+        "methods": [_clip(x, 170) for x in meth][:6] or ["原文未提及"],
+        "results": [_clip(x, 170) for x in res][:6] or ["原文未提及"],
+        "conclusion": _clip(" ".join(concl or tail[-2:]), 320) or "原文未提及",
+    }
+
+
+async def _gather_evidence(rec: dict,
+                           wait_thread: Callable | None = None) -> tuple[str, dict[str, str], str]:
+    """首页原文 + 按小节检索的节选。返回 (拼接好的证据, 小节→原文, 首页原文)。"""
+    thread = wait_thread or asyncio.to_thread
+    info = await thread(storage.reading_text, rec, HEAD_CHAR_CAP * 3)
+    head = str(info.get("text") or "")[:HEAD_CHAR_CAP] if isinstance(info, dict) else ""
+    facets: dict[str, str] = {}
+    for key, query, budget in PAPER_FACETS:
+        try:
+            picked = await thread(storage.retrieve, rec, query, budget)
+        except Exception as exc:
+            logger.warning("[PAPER] 小节 %s 检索失败：%s", key, exc)
+            picked = []
+        facets[key] = "\n\n".join(
+            f"〔第 {c.get('page', '?')} 页〕{str(c.get('text') or '').strip()}" for c in picked)
+    parts = [f"【首页原文（标题/作者/摘要所在）】\n{head}"] if head else []
+    for key, _, _ in PAPER_FACETS:
+        if facets.get(key):
+            parts.append(f"【{key} 相关节选】\n{facets[key]}")
+    text = "\n\n".join(parts)
+    if len(text) > EVIDENCE_CHAR_CAP:      # 超预算就按小节等比裁，别整段丢掉
+        quota = max(400, EVIDENCE_CHAR_CAP // max(1, len(parts)))
+        parts = [p[:quota] for p in parts]
+        text = "\n\n".join(parts)[:EVIDENCE_CHAR_CAP]
+    return text, facets, head
+
+
+def _clean_structure(raw: dict, facets: dict[str, str], evidence: str) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "title": _clip(raw.get("title"), 180),
+        "authors": [ _clip(a, 60) for a in (raw.get("authors") or [])
+                     if _clip(a, 60) and "原文未提及" not in str(a)][:12],
+    }
+    ev = _number_set(evidence + "\n" + "\n".join(facets.values()))
+    ghosts = 0
+    for key in ("background", "problem", "conclusion"):
+        val, bad = numeric_audit(_clip(raw.get(key), 460), ev)
+        out[key] = val or "原文未提及"
+        ghosts += bad
+    for key in ("methods", "results"):
+        val, bad = numeric_audit([_clip(x, 170) for x in (raw.get(key) or []) if _clip(x, 170)], ev)
+        out[key] = val[:6] or ["原文未提及"]
+        ghosts += bad
+    if not out["title"]:
+        out["title"] = ""
+    out["_ghost_numbers"] = ghosts
+    return out
+
+
+async def gather_paper_evidence(file_id: str, *, uid: str | None = None,
+                                wait_thread: Callable | None = None) -> dict[str, Any]:
+    """解析文献并按小节检索原文节选，返回 structure_from_evidence 需要的证据包。
+
+    之所以把「取证据」从「抽结构」里拆出来：任务步骤面板要如实显示解析/检索和提炼是两步，
+    而不是把十几秒的 PDF 解析连同五次检索塞进一个大黑箱，让用户对着一个转圈的步骤干等。
+    """
+    thread = wait_thread or asyncio.to_thread
+    rec = db.get_file(file_id)
+    if not rec:
+        raise ValueError("文献不存在或已被删除，请重新选择文件")
+    if uid and rec.get("user_id") != uid:
+        raise ValueError("这份文件不属于当前账号，无法代为解析")
+    # 解析几十页 PDF 是秒到十几秒的同步活，绝不能压在事件循环上
+    meta = await thread(storage.index_file, rec, True)
+    if meta.get("index_status") != "ok":
+        raise ValueError(meta.get("index_error")
+                         or "这份文献抽不出文本（可能是扫描件或加密 PDF），请改用文字版 PDF")
+    evidence, facets, head = await _gather_evidence(rec, thread)
+    if not evidence.strip():
+        raise ValueError("文献解析成功但没有可检索的正文片段，无法生成大纲")
+    return {"rec": rec, "meta": meta, "evidence": evidence, "facets": facets, "head": head,
+            "provenance": {"file_id": file_id, "file_name": rec.get("name") or "",
+                           "pages": meta.get("pages") or 0, "chunks": meta.get("chunks") or 0,
+                           "evidence_chars": len(evidence), "ext": rec.get("ext") or ""}}
+
+
+async def structure_from_evidence(bundle: dict, *, service: Any = None,
+                                  level: str = "standard", model_override: str | None = None,
+                                  timeout: float = 180.0,
+                                  on_notice: Callable[[str], None] | None = None) -> dict[str, Any]:
+    """证据包 → 论文结构体。模型超时/占位/JSON 修不好一律退回原文逐句节录，不打 500。"""
+    say = on_notice or (lambda m: logger.info("[PAPER] %s", m))
+    evidence = str(bundle.get("evidence") or "")
+    facets = bundle.get("facets") or {}
+    head = str(bundle.get("head") or "")
+    provenance = bundle.get("provenance") or {}
+
+    if service is None:
+        say("本次未接入大模型，论文结构由服务端按原文逐句节录抽取。")
+        return {**rule_structure(head=head or evidence, facets=facets),
+               "extracted_by": "rules", "llm_status": "none", **provenance}
+
+    user = (f"共 {provenance['pages']} 页、{provenance['chunks']} 段，"
+            f"以下是按小节检索出的原文节选（非全文）：\n\n{evidence}")
+    messages = [{"role": "system", "content": PAPER_STRUCTURE_SYSTEM},
+                {"role": "user", "content": user}]
+    raw: dict | None = None
+    reason = ""
+    status = "ok"
+    for _attempt in (1, 2):
+        try:
+            res = await asyncio.wait_for(
+                service.chat("extract", messages, schema=PAPER_STRUCTURE_SCHEMA,
+                             level=level, override=model_override, timeout=timeout),
+                timeout=timeout + 15)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            reason = f"结构化抽取超过 {int(timeout)} 秒未返回"
+            status = "timeout"
+            continue
+        except Exception as exc:
+            reason = f"结构化抽取调用失败：{type(exc).__name__}: {exc}"
+            status = "error"
+            continue
+        status = str(res.get("status") or "ok")
+        if status == "mock":
+            reason = "大模型当前处于占位（mock）兜底模式，未产生真实抽取"
+            break
+        data = res.get("data") or _json_block(str(res.get("content") or ""))
+        if isinstance(data, dict) and any(data.get(k) for k in
+                                          ("title", "background", "methods", "results")):
+            raw = data
+            break
+        reason = "模型返回的 JSON 无法用（缺字段或全为空）"
+    if raw is None:
+        say(f"{reason}；已改用原文逐句节录抽取，未使用模型归纳。")
+        return {**rule_structure(head=head or evidence, facets=facets),
+               "extracted_by": "rules", "llm_status": status,
+               "extract_error": reason, **provenance}
+
+    cleaned = _clean_structure(raw, facets, evidence)
+    ghosts = int(cleaned.pop("_ghost_numbers", 0) or 0)
+    if not cleaned.get("title"):
+        cleaned["title"] = rule_structure(head=head or evidence, facets=facets).get("title") \
+            or _clip(rec.get("name") or "", 180)
+    if ghosts:
+        say(f"有 {ghosts} 处数值在节选原文里查无实据，已就地标注，未直接采信。")
+    if "原文未提及" in json.dumps(cleaned, ensure_ascii=False):
+        say("节选未覆盖的小节已写明「原文未提及」——不代表论文没有写，只代表本次没检索到。")
+    return {**cleaned, "extracted_by": "llm", "llm_status": status,
+            "suspect_numbers": ghosts, **provenance}
+
+
+async def extract_paper_structure(file_id: str, *, uid: str | None = None, service: Any = None,
+                                  level: str = "standard", model_override: str | None = None,
+                                  timeout: float = 180.0,
+                                  on_notice: Callable[[str], None] | None = None,
+                                  wait_thread: Callable | None = None) -> dict[str, Any]:
+    """把已上传的文献解析成 PPT 能直接编排的结构体（任务书要求的对外入口）。
+
+    返回的七个正文字段之外还带 provenance（文件名、页数、段数、证据字数、抽取方式、
+    可疑数值数）——下游与前端都据它决定要不要打「非模型抽取」的提示，绝不拿占位冒充真实。
+    """
+    bundle = await gather_paper_evidence(file_id, uid=uid, wait_thread=wait_thread)
+    return await structure_from_evidence(
+        bundle, service=service, level=level, model_override=model_override,
+        timeout=timeout, on_notice=on_notice)
+
+
+async def extract_structure_from_text(text: str, *, name: str = "粘贴文本", service: Any = None,
+                                      level: str = "standard", model_override: str | None = None,
+                                      timeout: float = 180.0,
+                                      on_notice: Callable[[str], None] | None = None,
+                                      wait_thread: Callable | None = None) -> dict[str, Any]:
+    """粘贴全文走同一条抽取口径：同样只喂节选、同样查数值、同样有规则兜底。"""
+    body = str(text or "").strip()
+    if len(body) < 40:
+        raise ValueError("粘贴的正文过短（<40 字），无法生成汇报 PPT；请补全或改用文献库文件")
+    thread = wait_thread or asyncio.to_thread
+    facets: dict[str, str] = {}
+    for key, query, budget in PAPER_FACETS:
+        try:
+            picked = await thread(storage.select_from_text, body, query, budget)
+        except Exception as exc:
+            logger.warning("[PAPER] 粘贴文本小节 %s 切块失败：%s", key, exc)
+            picked = []
+        facets[key] = "\n\n".join(str(c.get("text") or "").strip() for c in picked)
+    head = re.sub(r"\n{3,}", "\n\n", body)[:HEAD_CHAR_CAP]
+    parts = [f"【开头原文（标题/作者/摘要所在）】\n{head}"]
+    parts += [f"【{k} 相关节选】\n{facets[k]}" for k, _, _ in PAPER_FACETS if facets.get(k)]
+    evidence = "\n\n".join(parts)[:EVIDENCE_CHAR_CAP]
+    return await structure_from_evidence(
+        {"evidence": evidence, "facets": facets, "head": head,
+         "provenance": {"file_id": "", "file_name": _clip(name, 120), "pages": 0,
+                        "chunks": len(facets), "evidence_chars": len(evidence), "ext": "text"}},
+        service=service, level=level, model_override=model_override,
+        timeout=timeout, on_notice=on_notice)
+
+
+def _json_block(content: str) -> dict | None:
+    """结构化输出没命中时，从正文里捞第一个完整 JSON 对象（模型爱把结果写在围栏里）。"""
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", content or "", re.S)
+    raw = m.group(1) if m else ""
+    if not raw:
+        start, end = (content or "").find("{"), (content or "").rfind("}")
+        raw = content[start:end + 1] if 0 <= start < end else ""
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+

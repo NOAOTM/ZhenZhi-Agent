@@ -618,12 +618,93 @@ def _tail(text: str, tokens: int) -> str:
     return text[lo:]
 
 
+#: 沉浸式阅读一次最多给多少字符。再大浏览器渲染会卡死，而且没人能在页面上读完。
+READ_TEXT_CAP = 200_000
+
+
+#: 认作「重叠」的最短公共段。中文一个字算一个 token，块间重叠约 150 字，
+#: 12 字连续相同在正文里几乎不可能是巧合；再短就只是标点撞车，去掉只会啃掉句子。
+_MIN_OVERLAP_CHARS = 12
+
+
+def _is_text(seg: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff3040-\u30ffA-Za-z0-9]", seg))
+
+
+def strip_chunk_overlap(chunks: list[dict]) -> str:
+    """把带重叠的分块拼回连续正文。
+
+    分块时下一块会以 `buf = _tail(buf, CHUNK_OVERLAP)` 开头，直接 join 就会把重叠
+    那段字重复两遍——阅读视图里表现为「同一句话凭空白一遍」，比排版难看更误导人。
+    这里在上一块尾部与下一块头部找最长公共段（限 400 字内，够覆盖 150 token 的重叠）
+    并只留一份。整块都被上一块吃掉的（末页常见）直接丢弃，不看长度——它没有新信息。
+    """
+    out: list[str] = []
+    for c in chunks:
+        text = str(c.get("text") or "").strip()
+        if not text:
+            continue
+        if out:
+            prev = out[-1]
+            limit = min(len(prev), len(text), 400)
+            for n in range(limit, _MIN_OVERLAP_CHARS - 1, -1):
+                seg = prev[-n:].strip()
+                if len(seg) >= _MIN_OVERLAP_CHARS and _is_text(seg) and seg == text[:n].strip():
+                    text = text[n:].strip()
+                    break
+            else:
+                if text in prev:      # 整块重复：无论多短都是同一句话
+                    continue
+        if text:
+            out.append(text)
+    return "\n\n".join(out)
+
+
+def reading_text(rec: dict, cap: int = READ_TEXT_CAP) -> dict:
+    """沉浸式阅读的正文来源：只给文件属主，且只读已经落盘的东西，不重新解析。
+
+    纯文本类直接读原件（排版与原文一字不差）；PDF/docx/xlsx 用索引里已有的分块拼接，
+    这种情况下 `notice` 会写清「按解析块重组，排版与原件不同」——不假装它是原文版式。
+    扫描件/加密 PDF 抽不出文本，返回空串加如实原因，让前端提示去用 PDF 原样预览。
+    """
+    ext = (rec.get("ext") or "").lower()
+    path = Path(str(rec.get("path") or ""))
+    if ext in TEXT_EXT and path.is_file():
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        return {"text": raw[:cap], "chars": len(raw), "truncated": len(raw) > cap,
+                "source": "file", "notice": "" if len(raw) <= cap
+                else f"文件共 {len(raw)} 字符，已截断到前 {cap} 字符。"}
+    jp = index_path(rec)
+    if not jp.is_file():
+        return {"text": "", "chars": 0, "truncated": False, "source": "index",
+                "notice": "该文件尚未解析出文本（扫描件、加密或后端不支持的格式），"
+                          "请用 PDF 原样预览阅读。"}
+    chunks: list[dict] = []
+    with jp.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                chunks.append(json.loads(line))
+            except ValueError:
+                continue
+    text = strip_chunk_overlap(chunks)
+    pages = {int(c.get("page") or 0) for c in chunks if c.get("page")}
+    return {"text": text[:cap], "chars": len(text), "truncated": len(text) > cap,
+            "source": "index",
+            "notice": (f"正文由解析分块重组（共 {len(chunks)} 块、覆盖 {len(pages)} 页），"
+                       f"排版与原件不同{f'；已截断到前 {cap} 字符' if len(text) > cap else ''}。")}
+
+
 def index_path(rec: dict) -> Path:
     return Path(str(rec["path"]) + ".jsonl")
 
 
 def index_file(rec: dict, force: bool = False) -> dict:
-    """解析 + 分块落盘，只回元信息。正文永不返回给前端。"""
+    """解析 + 分块落盘，只回元信息。正文不进任何列表/上传响应——
+    唯一能读到正文的是属主本人的 `GET /api/files/{fid}/text`（沉浸式阅读），
+    它走 `_own_file` 校验，别人的文件 404。"""
     fid, ext = rec["id"], rec["ext"]
     if ext in IMAGE_EXT:
         db.update_file_index(fid, pages=1, chars=0, chunks=0, truncated=0,

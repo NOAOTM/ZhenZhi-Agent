@@ -132,6 +132,11 @@ curl -s localhost:8100/health | python -m json.tool
 | 被限流后跳到登录页，重新登录却说密码不对 | 是不是 `/api/auth/me` 回了 429 | 旧版 `Shell.tsx` 把任何 `fetchMe` 失败都当未登录。现在只有 `kind==='auth'`（401/403）才落到登录页，其余显示「登录状态暂时无法确认」+「重新校验」，重试 2 次才放弃。看到假登录墙说明跑的是旧前端 |
 | 刊头 badge 说「库内快照」但用户以为刚抓过 | `/api/arxiv/sync` 的 `source` 字段 | 四态各有含义：`live` 真抓到、`recent` 命中 30 秒冷却回库内、`cache` arXiv 不通回退快照、刷新页面后前端自己标 `db`（库内上次抓的目次）。badge 与「上次抓取 X 分钟前」同时出现就是实话，别把它改成一律显示「实时」 |
 | 被引榜里全是「未查」 | 该批条目的 `citations` 是否为 `-1` | `-1` 是「没查过」，`0` 才是「真没人引」。点「刷新被引」按 OpenAlex 回填一批（一次最多 20 条）；OpenAlex 查不到的仍留 `-1`，绝不写 0 冒充 |
+| 文献库「沉浸式阅读」右侧提问吃 422「module 非法」 | `backend/app/jobs.py` 的 chat module 白名单 | 阅读面板用 `module="library"`（会话独立于 Agent 列表）。白名单在 `create_job` 与 `GET /api/conversations` 各一处，只加一边就会出现「能提问、看不到历史」 |
+| 阅读面板正文里同一句话凭空出现两遍 | `storage.strip_chunk_overlap()` | 分块带 `CHUNK_OVERLAP≈150` 字滑窗重叠，重组必须去重。整块被上一块吃掉的（末页常见）不看长度也要丢；阈值 12 字以下只可能是标点撞车，去掉会啃句子 |
+| 扫描件 PDF 在阅读面板里一片空白 | `GET /api/files/{id}/text` 的 `notice` | 抽不出文本时 `text=""` 是**如实结果**，面板应显示「该文件尚未解析出文本…请用 PDF 原样预览阅读」+「改看 PDF 原件」。直接渲染空白才是不诚实 |
+| 阅读面板左侧 iframe 一点就下载 | `/api/files/{id}/view` 的 `content-disposition` | 必须是 `inline`。用 `/download` 那条路由填 iframe 就会变成下载，属主校验两边是同一条 `_own_file`，别为省事先给 iframe 指到 `/download` |
+| 学术检索那栏一片白 | 浏览器控制台里 chongbuluo 域名的响应头 | 站方是否允许内嵌我们看不见（跨域），所以 8 秒没确认加载就提示「可能是站方禁止内嵌」+ 新窗口打开，绝不说成「加载失败」也绝不假装加载好了 |
 
 ## 5 离线复现（不用启服务）
 

@@ -1524,7 +1524,10 @@ RUNNERS = {
 _tasks: set[asyncio.Task] = set()
 _job_tasks: dict[str, asyncio.Task] = {}          # jid -> 协程，看门狗据此真正取消僵尸任务
 _job_timeout = 900.0
-_settings: Settings
+_settings: Settings | None = None
+# ^ 必须是「有值的 None」而不是光一条注解：`_node_budget`、`budget_for`、看门狗
+# 全都写了 `if s is None` 的兜底分支，但光注解不会绑定名字，configure() 之前
+# 读一次就 NameError —— 那些兜底等于没写过。
 # 终态白名单：任务离开 running 只能落到这四个之一（pending 只存在于建号的极短窗口）
 TERMINAL = {"done", "error", "timeout", "cancelled"}
 
@@ -1716,7 +1719,8 @@ async def create_job(req: JobRequest, request: Request):
     if req.kind == "image" and len(str(p.get("prompt") or "").strip()) < 2:
         raise HTTPException(422, "prompt 至少 2 个字")
     if req.kind == "chat":
-        if p.get("module") not in {"agent", "figure", "polish", "translate"}:
+        # library = 文献库沉浸式阅读右侧的问答：会话独立于 Agent，别把精读记录混进主对话列表
+        if p.get("module") not in {"agent", "figure", "polish", "translate", "library"}:
             raise HTTPException(422, "module 非法")
         if p.get("reasoning_level", "standard") not in LEVELS:
             raise HTTPException(422, "reasoning_level 非法")

@@ -5,11 +5,15 @@ import Link from 'next/link';
 import { FileMeta, IMAGE_EXT, deleteFile, extractFile, fileDownloadUrl, isReadableDoc, listFiles, uploadFile } from '@/lib/api';
 import { Icon } from '../Icons';
 import { Modal } from '../Modals';
+import ReadingRoom from './ReadingRoom';
 import './library.css';
 
 /** 数据 tab 与后端 storage.TABLE_EXT 对齐，否则上传 XLSX 后在库里「找不到」 */
 const DATA_EXTS = ['csv', 'tsv', 'json', 'xlsx', 'xlsm', 'xls'];
 const TEXT_EXTS = ['txt', 'md', 'tex', 'log', 'yaml', 'yml', 'xml', 'html'];
+
+/** 站内聚合学术检索。是否允许内嵌由对方决定，所以这一栏必须自带「打不开怎么办」 */
+const SCHOLAR_URL = 'https://scholar.chongbuluo.com/';
 
 type TypeTab = 'all' | 'pdf' | 'text' | 'data' | 'image';
 type SortKey = 'new' | 'old' | 'az';
@@ -52,12 +56,24 @@ export default function Library() {
   const [tab, setTab] = useState<TypeTab>('all');
   const [sort, setSort] = useState<SortKey>('new');
   const [query, setQuery] = useState('');
+  const [reading, setReading] = useState<FileMeta | null>(null);
+  const [view, setView] = useState<'lib' | 'scholar'>('lib');
+  const [scholarState, setScholarState] = useState<'loading' | 'loaded' | 'blocked'>('loading');
   const inputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(() => {
     listFiles().then(setFiles).catch(e => setError(e?.message || '文献库不可用'));
   }, []);
   useEffect(load, [load]);
+
+  // 跨域 iframe 的 onLoad 在「被拒绝内嵌」时照样触发，所以只能靠超时给提示——
+  // 说「可能」而不是断言「失败了」，因为站方策略我们确实看不见。
+  useEffect(() => {
+    if (view !== 'scholar') return;
+    setScholarState('loading');
+    const t = setTimeout(() => setScholarState(s => (s === 'loaded' ? s : 'blocked')), 8000);
+    return () => clearTimeout(t);
+  }, [view]);
 
   const onUpload = async (fileList: FileList | null) => {
     if (!fileList?.length) return;
@@ -91,7 +107,7 @@ export default function Library() {
     }
   };
 
-  // 只展示解析信息卡（后端不再返回正文，全站不渲染文档内容）
+  // 解析信息卡：只回元信息。正文走 ReadingRoom（`/api/files/{id}/text`，仅属主可见）
   const onPreview = async (f: FileMeta) => {
     setBusyId(f.id);
     setError(null);
@@ -112,6 +128,7 @@ export default function Library() {
     try {
       await deleteFile(f.id);
       if (info?.id === f.id) setInfo(null);
+      if (reading?.id === f.id) setReading(null);
       load();
     } catch (e: any) {
       setError(e?.message || '删除失败');
@@ -175,6 +192,14 @@ export default function Library() {
           ))}
         </nav>
         <div className="jr-mast-right">
+          <div className="jr-view-seg" role="tablist" aria-label="文献库视图">
+            <button type="button" role="tab" aria-selected={view === 'lib'}
+              className={`jr-view-btn ${view === 'lib' ? 'active' : ''}`}
+              onClick={() => setView('lib')}>本库</button>
+            <button type="button" role="tab" aria-selected={view === 'scholar'}
+              className={`jr-view-btn ${view === 'scholar' ? 'active' : ''}`}
+              onClick={() => setView('scholar')}>学术检索</button>
+          </div>
           <label className="jr-search">
             <Icon name="search" size={14} />
             <input
@@ -205,6 +230,32 @@ export default function Library() {
         </div>
       </section>
 
+      {view === 'scholar' ? (
+        <div className="jr-scholar">
+          <div className="jr-scholar-bar">
+            <b>站外学术检索</b>
+            <span>聚合多库检索与直达原文链接，检索结果由对方站点实时提供。</span>
+            <a className="jr-link" href={SCHOLAR_URL} target="_blank" rel="noreferrer">
+              <Icon name="globe" size={13} /> 新窗口打开
+            </a>
+          </div>
+          {scholarState === 'blocked' && (
+            <div className="jr-scholar-fallback">
+              内嵌区域 8 秒内没有确认加载完成。最可能是对方站点禁止被内嵌
+              （X-Frame-Options / CSP 由站方决定，前端看不到失败原因），
+              请改用「新窗口打开」，本库文件不受影响。
+            </div>
+          )}
+          <iframe
+            className="jr-scholar-frame"
+            src={SCHOLAR_URL}
+            title="站外学术检索"
+            referrerPolicy="no-referrer"
+            onLoad={() => setScholarState('loaded')}
+          />
+        </div>
+      ) : (
+      <>
       <div className="jr-subnav">
         <div className="jr-sort-tabs" role="tablist" aria-label="排序方式">
           {SORT_TABS.map(s => (
@@ -261,9 +312,18 @@ export default function Library() {
                   {f.ext} · {fmtSize(f.size)} · 上传于 {fmtDate(f.created_at)}
                 </p>
                 <p className="jr-article-abstract">
-                  {isReadableDoc(f.ext) ? '上传文献 · 支持解析详情与 AI 导读' : '文件已上传，暂不支持预览'}
+                  {isReadableDoc(f.ext) ? '上传文献 · 支持沉浸式阅读、解析详情与 AI 导读' : '文件已上传，暂不支持预览'}
                 </p>
                 <div className="jr-article-actions">
+                  {isReadableDoc(f.ext) && (
+                    <button
+                      className="jr-link jr-link-read"
+                      type="button"
+                      onClick={() => setReading(f)}
+                    >
+                      <Icon name="book" size={12} /> 沉浸式阅读
+                    </button>
+                  )}
                   <a className="jr-link" href={fileDownloadUrl(f.id)} download={f.name}>下载</a>
                   {isReadableDoc(f.ext) && (
                     <button
@@ -313,6 +373,10 @@ export default function Library() {
           </section>
         </aside>
       </div>
+      </>
+      )}
+
+      {reading && <ReadingRoom file={reading} onClose={() => setReading(null)} />}
 
       {info && (
         <Modal title={`解析信息 · ${info.name}`} onClose={() => setInfo(null)}>
@@ -340,6 +404,12 @@ export default function Library() {
               {isReadableDoc(info.ext) ? '该文件的正文可被检索引用，可用作对话附件与 AI 导读。' : '文件已上传，暂不支持预览（后端抽不出文本，只能下载原件）。'}
             </div>
             <div className="lib-info-actions">
+              {isReadableDoc(info.ext) && (
+                <button className="jr-link jr-link-read" type="button"
+                  onClick={() => { setReading(info); setInfo(null); }}>
+                  <Icon name="book" size={12} /> 沉浸式阅读
+                </button>
+              )}
               <a className="jr-link" href={fileDownloadUrl(info.id)} download={info.name}>下载</a>
               {isReadableDoc(info.ext) && (
                 <Link className="jr-link" href="/skill/lit-guide">导读</Link>

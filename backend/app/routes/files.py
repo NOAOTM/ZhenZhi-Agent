@@ -66,6 +66,31 @@ def download(fid: str, request: Request):
     return FileResponse(f["path"], filename=f["name"])
 
 
+@router.get("/api/files/{fid}/text", summary="沉浸式阅读的正文（仅属主）")
+async def reading(request: Request, fid: str):
+    """把已解析出的正文交给前端阅读面板。
+
+    列表、上传、解析详情一律还是不返回正文——只有这里，且必须先过 `_own_file`。
+    没解析过的文件（扫描件/加密）返回空 text + 如实 notice，让前端提示改用 PDF 预览，
+    而不是渲染一片空白让人以为文件是空的。
+    """
+    u = current_user(request)
+    f = _own_file(fid, u)
+    res = await run_in_threadpool(storage.reading_text, f)
+    return {"id": fid, "name": f["name"], "ext": f["ext"], **res}
+
+
+@router.get("/api/files/{fid}/view", summary="在浏览器里原样打开（Content-Disposition: inline）")
+def view(fid: str, request: Request):
+    """和 /download 同一个文件、同一道属主校验，只差响应头。
+
+    没有这条路由，iframe 里的 PDF 会变成「点开就下载」——沉浸式阅读左侧那块就废了。
+    """
+    u = current_user(request)
+    f = _own_file(fid, u)
+    return FileResponse(f["path"], filename=f["name"], content_disposition_type="inline")
+
+
 @router.post("/api/files/{fid}/extract")
 async def extract(fid: str, request: Request):
     """重新解析并索引，返回元信息（页数/字数/分块数），不含正文。"""

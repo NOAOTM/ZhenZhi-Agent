@@ -9,7 +9,7 @@ router = APIRouter()
 @router.get("/api/conversations")
 def list_conversations(request: Request, module: str | None = None):
     u = current_user(request)
-    if module is not None and module not in ("agent", "figure", "polish", "translate"):
+    if module is not None and module not in ("agent", "figure", "polish", "translate", "library"):
         raise HTTPException(status_code=422, detail="module 取值不合法")
     return db.list_conversations(module, u["id"])
 

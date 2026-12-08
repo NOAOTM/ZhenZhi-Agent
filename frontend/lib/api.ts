@@ -437,6 +437,26 @@ export async function extractFile(id: string): Promise<FileMeta> {
 
 export const fileDownloadUrl = (id: string) => `${API_BASE}/api/files/${id}/download`;
 
+/** 浏览器内原样打开（Content-Disposition: inline）——沉浸式阅读左侧的 PDF 帧用它 */
+export const fileViewUrl = (id: string) => `${API_BASE}/api/files/${id}/view`;
+
+/** 阅读正文。只有属主拿得到；扫描件会给出如实 notice 而不是空白 */
+export interface ReadingPayload {
+  id: string;
+  name: string;
+  ext: string;
+  text: string;
+  chars: number;
+  truncated: boolean;
+  /** file = 纯文本原件逐字；index = 由解析分块重组，排版与原件不同 */
+  source: 'file' | 'index';
+  notice: string;
+}
+
+export async function fetchReadingText(id: string): Promise<ReadingPayload> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/files/${id}/text`, { cache: 'no-store' }));
+}
+
 /** 后端解析出的表格结构：列名必须由后端给，XLSX 是 zip+xml，浏览器自己读只会拿到乱码 */
 export interface FileTableMeta {
   name: string;

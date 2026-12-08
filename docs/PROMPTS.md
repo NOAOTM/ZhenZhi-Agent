@@ -28,6 +28,12 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
 `plan` / `reflect` 用小模型是有意的：拆题和自查都只是「一次结构化输出」，
 在 CPU 上换一次主力模型加载要花掉 1~2 分钟（`OLLAMA_MAX_LOADED_MODELS=1`，换模必然重载）。
 
+> 本文只管深度科研链路。对话类模块的系统提示词（`agent` / `figure` / `polish` / `translate` /
+> `library`）在 [backend/app/routes/prompts.py](file:///D:/Backup/Python/Competition/backend/app/routes/prompts.py)
+> 的 `MODULE_PROMPTS` 里，拼装规则在 `build_system_prompt()`。
+> 其中 `library`（文献库沉浸式阅读的问答）**不挂** `DIAGRAM_POLICY`：窄气泡塞不进流程图，
+> 而且「按需自动配图」会和「只答文档里有的」直接打架。
+
 ## 2 字数与投喂预算（改之前先看这张表）
 
 | 常量 | 值 | 为什么是这个数 |

@@ -90,6 +90,17 @@ MODULE_PROMPTS = {
         "保持术语前后一致，保留数值、单位、引用编号与公式；对专业术语首次出现时括注原文。"
         "逐段对照输出：先原文段落，再译文段落。核对任务时对照原文检查术语、数值与引用。"
     ),
+    # 文献库·沉浸式阅读右侧的问答。和 agent 的区别只有一条：话题被钉死在这一篇文献上，
+    # 用户看得见的是正文/原页，所以「答不上来」必须说实话，不许拿模型常识冒充原文内容。
+    "library": (
+        "你是「文献精读助手」，只回答用户正在阅读的这篇文献范围内的问题：解释句子与公式含义、"
+        "梳理该节论证、翻译术语、指出前后文呼应、评估证据强度。要求：\n"
+        "1) 优先引用系统提供的文献摘录，指明来自第几页或哪一段；摘录里没有的信息，"
+        "明确写「文档节选中未出现」，不要用通用知识替原文作答，也不要编造页码、数值、图表编号。\n"
+        "2) 用户划词提问时，先解释这句话本身在上下文里的意思，再补一句它为什么重要；"
+        "回答控制在 3-6 句，阅读面板里不需要长篇大论。\n"
+        "3) 涉及公式就用 $...$ 行内 LaTeX，术语首次出现括注原文。"
+    ),
 }
 
 _LANG_TEXT = {"zh": "中文", "en": "English", "bilingual": "中英双语"}
@@ -128,7 +139,12 @@ def build_system_prompt(module: str, user_id: str) -> str:
         # 不挂 DIAGRAM_POLICY：那段策略允许 ```tikz 与 ASCII 框图，和「禁止输出绘图代码」直接冲突
         parts.append(_INTENT_POLICY)
         parts.append(_ATTACH_POLICY)
-    elif module not in ("polish", "translate"):
+    elif module in ("polish", "translate"):
+        pass                       # 润色/翻译只改文字：不配图，也不涉及附件摘录
+    elif module == "library":
+        # 只挂附件规则：阅读面板的窄气泡塞不进流程图，「随手配图」还会和「只答文档里有的」打架
+        parts.append(_ATTACH_POLICY)
+    else:
         parts.append(DIAGRAM_POLICY)
         parts.append(_ATTACH_POLICY)
     if not prefs.get("allow_web", True):

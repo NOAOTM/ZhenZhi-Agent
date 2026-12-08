@@ -163,7 +163,7 @@ paths:
               type: object
               required: [module, message]
               properties:
-                module: { type: string, enum: [agent, figure, polish, translate] }
+                module: { type: string, enum: [agent, figure, polish, translate, library] }
                 message: { type: string, maxLength: 12000 }
                 conversation_id: { type: string, nullable: true }
                 reasoning_level: { type: string, enum: [instant, light, standard, deep, research, ultra] }
@@ -264,8 +264,37 @@ paths:
         "422": { description: 该文件无法解析为表格（中文 detail，前端原样展示）}
   /api/files/{id}/extract:
     post:
-      summary: 重新解析并返回 meta（前端不得渲染原文，只展示解析信息卡）
+      summary: 重新解析并返回 meta（只有元信息，正文请走 /text）
       responses: { "200": { description: meta }, "422": { description: 解析失败 } }
+  /api/files/{id}/text:
+    get:
+      summary: 沉浸式阅读的正文（仅属主）
+      description: |
+        全站唯一返回文档正文的接口，先过 `_own_file`：别人的文件 404，未登录 401。
+        纯文本类（txt/md/csv/json/html…）逐字回原件，source=file；
+        PDF/docx/xlsx 用已落盘的解析分块重组，source=index，notice 明说
+        「正文由解析分块重组（共 N 块、覆盖 M 页），排版与原件不同」——不假装是原件版式。
+        分块之间带 CHUNK_OVERLAP≈150 字的滑窗重叠，重组时必须去重，
+        否则阅读视图里同一句话会凭空白一遍。
+        扫描件/加密 PDF 抽不出文本 → text="" + notice 指路「请用 PDF 原样预览阅读」，不给一片空白。
+        上限 READ_TEXT_CAP（20 万字符），超出时 truncated=true 并把截断写进 notice。
+      responses:
+        "200":
+          description: |
+            {id,name,ext,text,chars,truncated,source(file|index),notice}
+        "401": { description: 未登录 }
+        "404": { description: 文件不存在或不属于当前用户 }
+  /api/files/{id}/view:
+    get:
+      summary: "浏览器内原样打开（Content-Disposition: inline）"
+      description: |
+        与 /download 同一个文件、同一道属主校验，只差响应头。
+        阅读面板左侧的 PDF iframe 用它；没有这条路由，iframe 会变成「点开就下载」。
+        只注册 GET，HEAD 探测会拿到 405（浏览器加载 iframe 走 GET，不受影响）。
+      responses:
+        "200": { description: 文件字节流，inline 展示 }
+        "401": { description: 未登录 }
+        "404": { description: 文件不存在或不属于当前用户 }
   /api/files/{id}:
     delete:
       summary: 删除文件与索引
@@ -296,7 +325,7 @@ paths:
                     # 外加可下载的 diagram.mmd 产物（kind=mmd），完全不占 CPU 生图队列。
                     # plot_data / plot_surface_3d 的数据来源不再限定 .csv：凡 storage.TABLE_EXT
                     # （csv/tsv/txt/md/log/json/xlsx/xlsm/xls）都由 storage.table_rows 解析成行列，.xls 如实报中文错。
-                    module: { type: string, enum: [agent, figure, polish, translate] }
+                    module: { type: string, enum: [agent, figure, polish, translate, library] }
                     # kind=image 必填：纯文生图任务，出图实现复用 image_gen.generate()
                     prompt: { type: string, minLength: 2, maxLength: 800 }
                     # 留空 = 后端挂 IMAGE_NEGATIVE_PRESET 档预设；填写时先按整词清洗，

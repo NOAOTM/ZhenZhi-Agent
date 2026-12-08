@@ -72,7 +72,11 @@ paths:
                           pyvista_window_type: { type: string, description: 渲染窗口类名，用于区分 GPU / llvmpipe / 建不出窗口 }
                           cjk_font: { type: string, description: 探到的中文字体名，空串=图内中文会是方块（pyvista 侧没字体时改用 ASCII 标注） }
                           cjk_font_file: { type: string, description: 中文字体的**文件路径**；VTK 只认 add_text(font_file=…)，族名匹配上了但这里是空串照样不出中文（四连验证第 ① 条） }
-                          views: { type: array, items: { type: string, enum: [single, triptych] }, description: 服务端支持的视图形态 }
+                          views: { type: array, items: { type: string, enum: [single, triptych, gallery] }, description: 服务端支持的视图形态；gallery=一次任务输出三张独立 PNG（接口默认） }
+                          cjk_glyph_ok: { type: boolean, description: 按**字形表**实测（不是 fc-list）：候选字体到底画不画得出「温度-0.5」；false 时图内中文必是方块 }
+                          cjk_glyph_sample: { type: string, description: 上面那枚探针用的样本串，运维可原样复现 }
+                          font_cache_rebuilt: { type: boolean, description: 本次是否因为 fontList 缓存陈旧而重扫过（apt 装了字体但缓存没刷新=豆腐块头号成因） }
+                          font_candidates: { type: array, items: { type: string }, description: 中文字体候选表，与 app.font_gate.CJK_CANDIDATES 同一份 }
                           exports: { type: array, items: { type: string, enum: [svg, pdf] }, description: 支持的矢量下载格式 }
                           contour_levels: { type: integer, description: 等高线条数，两个引擎共用同一个数才可比 }
                           n_colors: { type: integer, description: 连续色标的级数；低于 64 就会出现分层色带（方块观感的成因之一） }
@@ -314,9 +318,10 @@ paths:
                     cmap: { type: string, maxLength: 40, default: viridis }
                     view_elev: { type: number, default: 28.0 }
                     view_azim: { type: number, default: -60.0 }
-                    # single=一张平滑曲面；triptych=同一次渲染并排三格（① 曲面 ② 等高线投影 ③ 线框），
-                    # 数值完全相同，只多花 2~3 倍时间。非法值静默按 single，绝不因为拼错就把任务判死。
-                    views: { type: string, enum: [single, triptych], default: single }
+                    # single=一张平滑曲面；triptych=同一次渲染并排三格合成一张（① 曲面 ② 等高线投影 ③ 线框）；
+                    # gallery（默认）=同一份插值结果输出三张**独立 PNG**，各自进图片历史、各自可下载。
+                    # 三种口径数值完全相同，只多花 2~3 倍时间。非法值静默按 single，绝不因为拼错就把任务判死。
+                    views: { type: string, enum: [single, triptych, gallery], default: gallery }
                     # 追加的矢量下载件；PNG 是主图永远有。单张导出失败只进 export_errors 说明，
                     # 不把已经画好的 PNG 判成失败。
                     exports: { type: array, items: { type: string, enum: [svg, pdf] }, default: [] }
@@ -342,6 +347,10 @@ paths:
         "200":
           description: |
             在原有 meta/reasoning/content/notice/artifact/done/error/cancelled 之外新增：
+            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md), name, url, title}：
+            kind=png 且一次渲染多张时（views=gallery）会连发三条，title 是中文画面名
+            （平滑曲面/等高线投影/线框），前端拿它当图片标题；/status 折叠快照同样带 title，
+            所以刷新页面后任务中心不会退化成一串 -2-contour.png 这种机器名。
             {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
              stepIndex, stepTotal, elapsed, message}
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}
@@ -530,13 +539,16 @@ paths:
                 cmap: { type: string, maxLength: 40, default: viridis }
                 view_elev: { type: number, minimum: -90, maximum: 90, default: 28.0 }
                 view_azim: { type: number, minimum: -360, maximum: 360, default: -60.0 }
-                views: { type: string, enum: [single, triptych], default: single }
+                views: { type: string, enum: [single, triptych, gallery], default: gallery }
                 exports: { type: array, items: { type: string, enum: [svg, pdf] }, default: [] }
       responses:
         "200":
           description: |
             成功 {ok:true,image_url:"/api/images/x.png",method_used:"cubic",grid_shape:[120,120],
-            points_used:36,extrapolated_cells:0,views:"triptych",panels:3,
+            points_used:36,extrapolated_cells:0,views:"gallery",panels:3,
+            charts:[{kind:"smooth",title:"平滑曲面",url:"/api/images/x.png",file_name:"x.png",id:"记录 id"},
+                    {kind:"contour",title:"等高线投影",url:"/api/images/x-2-contour.png",…},
+                    {kind:"wireframe",title:"线框",url:"/api/images/x-3-wireframe.png",…}],
             method_bands:{"cubic":13120,"rbf":640,"linear":220,"nearest":410},
             diagnostics:{svd_ratio:2.1e-03,scale_ratio:1.4,duplicate_merged:0,interior_cells:14400,
                          exterior_cells:410,interior_unfilled:0,errors:{},qhull_options:"Qbb Qc Qz"},
@@ -544,6 +556,10 @@ paths:
             provenance:{versions:{numpy:"…",scipy:"…",matplotlib:"…"},seed:20261207},
             exports:{"svg":"/api/surface3d/exports/x.svg","pdf":"…"},note:"…",elapsed_seconds:0.42,
             id:"图片记录 id"}；失败 {ok:false,error:"中文原因"}（image_url 为空串）。
+            **一次到底出了几张只看 charts 数组，不要拿 views 字符串反推**：gallery 给三条、
+            single/triptych 各给一条（triptych 的 panels 是 3，但那张图只有一个文件）。
+            组图三张都写「我的图片」历史（各有 id），任一兄弟文件没落盘就整次判失败并清干净，
+            不会出现「说好了三张只给一张」。矢量导出在组图模式只覆盖第 1 张，note 里会写明。
             method_used 是「补出内区格子最多的那一档」而不是整张图被换成的方法：插值按格分带保留，
             链条是 cubic → rbf（仅凸包内）→ linear → nearest，各档实际格数在 method_bands 里回写，
             某一档抛错时原始异常留在 diagnostics.errors 里并同时出现在 note，不会再出现

@@ -118,9 +118,9 @@ RUN fc-cache -f && fc-list :lang=zh | tee /tmp/zh-fonts.log \
 `add_scalar_bar` 用 `position_x/position_y` 而不是 `position=`；轴用 `location="outer"`，
 否则刻度数字压在曲面上不可读。
 
-## 5 三视图与矢量导出
+## 5 组图（三视图）与矢量导出
 
-两个引擎共用同一组参数，`views="single"|"triptych"`、`exports=("svg","pdf")`：
+两个引擎共用同一组参数，`views="single"|"triptych"|"gallery"`、`exports=("svg","pdf")`：
 
 | 格 | matplotlib | pyvista |
 |---|---|---|
@@ -128,11 +128,18 @@ RUN fc-cache -f && fc-list :lang=zh | tee /tmp/zh-fonts.log \
 | ② | `contourf + contour`，外推格用 `masked_array` 剔掉 | `contour()` → `project_points_to_plane(normal=(0,0,1))` → 压到底面 + 半透明曲面 |
 | ③ | `plot_wireframe(rstride≈grid/30)` | `add_mesh(style="wireframe")` |
 
+`triptych` 把三格拼成一张图；`gallery`（接口默认）用同一份插值结果出**三张独立 PNG**，
+文件名是 `{主图 stem}` / `{stem}-2-contour.png` / `{stem}-3-wireframe.png`，各自进图片历史、各自可下载。
+pyvista 侧的组图是**三次独立全幅 Plotter**（VTK 没法只截某个 subplot），每格画完立刻 `close()` 再开下一个，
+所以峰值显存与单视图同级；②③ 各自新建色条（`unique_bar`），三张图的标量完全相同。
+任一兄弟文件没落盘就整次判失败并 `_drop_outputs` 清干净，宁可让用户重试也不发半套产物。
+
 矢量件走 `GET /api/surface3d/exports/{name}`（`FileResponse` + `Content-Disposition: attachment`），
 后缀白名单只放 `.svg/.pdf`，路径必须落在 images 目录内。导出失败**只记 `export_errors`**，
 不把已经画好的 PNG 判成失败——这一点和插值降级一样，是「能给的先给足，实话写在说明里」。
+组图模式的矢量件只覆盖第 1 张（平滑曲面），`note` 里会写明，另两张没有下载入口引用它们。
 
-三视图的耗时约为单视图的 2~3 倍（CPU 软渲染实测），所以它是用户主动勾选的，不是默认。
+三视图/组图的耗时约为单视图的 2~3 倍（CPU 软渲染实测）。
 
 ## 6 怎么验收（四连验证）
 
@@ -167,7 +174,7 @@ curl -s localhost:8100/health | python -m json.tool | grep -A 14 '"surface3d"'
 # 2) 跑一次真渲染（前端「3D 曲面图」页，或同步接口）
 curl -s localhost:8100/api/generate-3d-surface -H 'Content-Type: application/json' \
   -d '{"x":[0,1,2,3,0,1,2,3,0,1,2,3],"y":[0,0,0,0,1,1,1,1,2,2,2,2],
-       "z":[0,1,4,9,1,2,5,10,4,5,8,13],"grid_resolution":40,"views":"triptych",
+       "z":[0,1,4,9,1,2,5,10,4,5,8,13],"grid_resolution":40,"views":"gallery",
        "exports":["svg"]}' | python -m json.tool
 
 # 3) 断言口径：note 里出现「已改用 matplotlib」就说明本次不是 pyvista 画的

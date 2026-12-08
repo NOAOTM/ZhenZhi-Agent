@@ -75,7 +75,9 @@ curl -s localhost:8100/health | python -m json.tool
 | `config.surface3d.pyvista_window_ok` | 启用 pyvista 时为 `true` | `null`=本次没启用 pyvista（未探测，不是失败）；`false`=VTK 建不出离屏窗口，装 `libgl1` |
 | `config.surface3d.cjk_font` | 非空 | 空串时 pyvista 图内一律 ASCII 标注，matplotlib 图内中文会是方块 → 装 `fonts-noto-cjk` |
 | `config.surface3d.cjk_font_file` | 启用 pyvista 时非空 | 族名匹配上了但**没有可传给 VTK 的文件路径**，中文照样不出字；`fc-cache -f` 后重启 |
-| `config.surface3d.views` / `exports` | `["single","triptych"]` / `["svg","pdf"]` | 空说明前端拿不到勾选入口，是 `/health` 缓存或旧镜像，不是代码开关 |
+| `config.surface3d.cjk_glyph_ok` | `true` | 这是**按字形表实测**的结论（拿 `cjk_glyph_sample` 那串字逐个查 cmap），比 `cjk_font` 非空更硬：族名对上了却只装到西文子集时 `cjk_font` 照样非空、图里却全是方块。`false` → `apt install fonts-noto-cjk` + `fc-cache -f` + `rm -rf /root/.cache/matplotlib` 后重启 |
+| `config.surface3d.font_cache_rebuilt` | 装完字体后为 `true` | `false` 且 `cjk_glyph_ok=false`，说明缓存里连候选族名都没有（字体没装上或 apt 层没生效），不是「重扫一次就好」 |
+| `config.surface3d.views` / `exports` | `["single","triptych","gallery"]` / `["svg","pdf"]` | 空说明前端拿不到勾选入口，是 `/health` 缓存或旧镜像，不是代码开关。默认口径是 `gallery`：一次任务出**三张独立 PNG**，张数只看响应里的 `charts` 数组 |
 | `config.surface3d.methods` / `fill_chain` | `["cubic","linear","nearest"]` / `["cubic","rbf","linear","nearest"]` | `methods` 是用户能选的，`fill_chain` 是服务端逐格接管的顺序；改 `.env` 后链条没变就是旧镜像 |
 | `config.surface3d.rbf` | `auto` | `off` 时 cubic 因几何退化失败就只剩 linear/nearest 兜底（摘要里会写「已关闭」）；填别的值按 `auto` 跑并在 `engine_note` 留痕 |
 | `config.surface3d.qhull_options` / `rbf_kernel` / `rbf_max_points` | `Qbb Qc Qz` / `thin_plate_spline` / `1500` | 与 `docs/INTERPOLATION.md` 第 3 节不一致说明镜像里的代码不是这一版 |
@@ -109,6 +111,8 @@ curl -s localhost:8100/health | python -m json.tool
 | 曲面形状像 cubic 但突然变成分片常值 | `method_bands` 里 nearest/rbf 是否占多数 + `errors` | 说明内区 cubic 无解由下一档接管，`note` 里带着那一档的原始异常；加密采样或改用 linear，而不是怀疑渲染 |
 | 曲面边缘有锯齿/翘成鳍 | `interior_unfilled`、`filled`、`holdout.rmse_over_span` | 边缘靠外推撑出来就不能当数据解读；点数 <30 时 note 会主动建议改 linear 或补采样 |
 | 图上负号 `-0.968` 显示成方块 | `plt.rcParams["axes.unicode_minus"]`（代码已置 `False`） | 默认用 U+2212，中文字体族里常常没有这个字形，而且日志零异常；看到方块先确认跑的是这一版镜像 |
+| 中文标题正常，只有 `mol·L⁻¹` 这类符号是方框 | 该次任务 `note` 里的「图内 N 个字符…已按方框绘制：⁻」 | matplotlib 对缺字形**只 warn 不报错**，所以 note 会点名是哪几个字、哪个字体族缺。要么让用户换成 ASCII 写法（`mol/L`、`-1` 次方），要么给容器装覆盖该符号的字体；这不是渲染逻辑坏了 |
+| 不确定镜像里到底有没有可用中文字体 | `docker exec <后端> python -m app.font_gate` | 退出码 0 = 字形表实测能画「温度-0.5」；非 0 会直接把「缓存陈旧 → 清 `matplotlib.get_cachedir()`」打在屏幕上。构建期用的是同一条命令，运行期排查也用它，两边判据不会漂移 |
 | 色标条上文字乱码/和刻度打架 | 三视图第 ① 格截图 + `tests/unit/test_plot_3d_engine.py::test_matplotlib_colorbar_never_lands_on_the_3d_axes` | 色条axes 不能挂进 3D 轴的投影里；这条已由单测钉住，出现回归说明有人重排了子图 |
 | 下载的 PDF 打开变豆腐块 / 文字复制不出来 | 导出件里 `/Type3`、`/FontFile2` 计数（`verify_surface3d.py` 第 ④ 连会打印） | `pdf.fonttype=42` 未生效才会出 `/Type3` 位图字形；期望是 `/Type0 + /FontFile2` 内嵌 |
 | 导出图整张空白 | PNG 字节数 + 每格灰度 σ（第 ② 连） | σ≈0 就是那格没画东西；先跑 `tools/verify_surface3d.py` 再怀疑 DPI |

@@ -12,7 +12,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import dataflow, db, diagrams, image_gen, local_plot, plot_3d, storage
+from . import dataflow, db, diagrams, formula_executor, image_gen, local_plot, plot_3d, storage
+from .agent.prompts import formula_code_messages
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -1135,6 +1136,10 @@ def _num(v: str) -> float | None:
 
 _FONT_STACK: list[str] | None = None
 
+# 与服务端唯一的两套出图实现共用一份配色：网页上的曲线和本机脚本画出来的必须同色，
+# 两处各写各的迟早漂成不同颜色（local_plot._PALETTE 就是它）。
+_PALETTE = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
+
 
 def _png_font_stack() -> list[str]:
     """只写 matplotlib 真能解析到的字体名。
@@ -1165,7 +1170,7 @@ def _chart_png(kind: str, title: str, x_col: str, y_col: str,
     import matplotlib.pyplot as plt
     plt.rcParams["font.family"] = _png_font_stack()
     plt.rcParams["axes.unicode_minus"] = False
-    palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
+    palette = _PALETTE
     fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
     if kind == "pie":
         ax.pie(ys, labels=xs_raw, autopct="%1.1f%%",
@@ -1193,6 +1198,87 @@ def _chart_png(kind: str, title: str, x_col: str, y_col: str,
     buf = io.BytesIO()
     fig.savefig(buf, format="png")
     plt.close(fig)
+    return buf.getvalue()
+
+
+# 名字里带这些词的系列按「模拟实验点」画（只画散点不连线）：爱因斯坦模型这种
+# 「理论曲线 + 3% 噪声测量值」的图，把实验值也连成线就是在暗示它是一条确定的函数。
+_EXP_HINTS = ("exp", "sim", "meas", "sample", "noise", "obs", "data",
+              "实验", "测量", "模拟", "采样", "观测")
+
+
+def _is_experimental(name: str) -> bool:
+    low = str(name or "").lower()
+    return any(h in low for h in _EXP_HINTS)
+
+
+def _formula_png(title: str, x_name: str, xs: list[float | None],
+                 series: list[dict], kind: str = "line") -> bytes:
+    """公式链路的真实出图：一条横轴 + 多条系列，理论走曲线、带噪声的按散点。
+
+    与 _chart_png 同源（同一套配色/尺寸/字体栈），差别只在多系列与图例：
+    公式生成的数据天然是「理论 + 模拟测量」两三条曲线，单系列实现画不下。
+    缺失值（0 除、溢出）转成 NaN 让 matplotlib 自己断线，不按 0 补——补零会把曲线
+    拽出一个假的尖峰。
+    """
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams["font.family"] = _png_font_stack()
+    plt.rcParams["axes.unicode_minus"] = False
+    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
+    xs_arr = np.array([np.nan if v is None else float(v) for v in xs], dtype=float)
+    numeric_x = bool(np.isfinite(xs_arr).any())
+    for i, s in enumerate(series):
+        color = _PALETTE[i % len(_PALETTE)]
+        ys = np.array([np.nan if v is None else float(v) for v in s["values"]], dtype=float)
+        label = str(s.get("label") or s.get("name") or f"系列{i + 1}")
+        if kind == "bar":
+            ax.bar(np.arange(len(ys)) + i * 0.8 / max(1, len(series)), ys, width=0.8 / max(1, len(series)),
+                   color=color, label=label)
+        elif _is_experimental(label):
+            ax.scatter(xs_arr if numeric_x else np.arange(len(ys)), ys, s=26, color=color,
+                       alpha=0.85, label=label, zorder=3)
+        else:
+            ax.plot(xs_arr if numeric_x else np.arange(len(ys)), ys, marker="o", ms=3.2,
+                    lw=1.7, color=color, label=label)
+    if not numeric_x:
+        ax.set_xlabel("点序号")
+    else:
+        ax.set_xlabel(x_name)
+    ax.set_title(title)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(alpha=0.3, lw=0.6)
+    if len(series) > 1:
+        ax.legend(fontsize=8, frameon=False, ncol=min(2, len(series)))
+    elif series:
+        ax.set_ylabel(str(series[0].get("label") or series[0].get("name") or ""))
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def _formula_csv(x_name: str, xs: list[float | None], series: list[dict]) -> str:
+    """把沙箱算出来的表写成 CSV：pandas / Origin / Excel 都能直接打开。
+
+    第一列是横轴，其余按系列顺序；缺失写成空单元格而不是 0（与 PNG 的断线口径一致）。
+    用到的常数不进 CSV——CSV 没有元数据位，加注释行会让 pandas 多出半行 NaN，
+    它们写在本机绘图脚本与步骤摘要里。
+    """
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    names = [x_name] + [str(s.get("name") or f"series_{i + 1}") for i, s in enumerate(series)]
+    w.writerow(names)
+    for i in range(len(xs)):
+        row = ["" if xs[i] is None else repr(float(xs[i]))]
+        for s in series:
+            vals = s["values"]
+            v = vals[i] if i < len(vals) else None
+            row.append("" if v is None else repr(float(v)))
+        w.writerow(row)
     return buf.getvalue()
 
 
@@ -1499,7 +1585,219 @@ def local_plot_chart_script(jid: str, **kw) -> str | None:
     return _emit_local_script(jid, lambda: local_plot.chart_script(**kw))
 
 
+#: 公式分支仍复用 load/plot/export 三个节点 id（STEP_PLANS / node_timeouts 不用改表），
+#: 只把显示名换成这一链路真正在做的事——折叠面板要说人话，不能写「读取数据」却在做模型推理。
+FORMULA_PLAN = [("load", "公式转代码"), ("plot", "沙箱求解与绘图"), ("export", "导出产物")]
+
+
+async def _formula_code(jid: str, p: dict, service, text: str,
+                        tr: StepTracker) -> tuple[str, str]:
+    """需求 → 可执行代码。返回 (代码, 来源说明)；三条路都不通就抛 ValueError 让任务落 error。
+
+    顺序：模型写码（不过闸门就带着原因重试一次）→ 内置模型库 → 报错。
+    第二档不是「凑数」：库里的公式是教科书口径，来源会明写在步骤摘要与提示里；
+    两档都命不中时宁可让用户补公式，也绝不返回一组编出来的数字（交付红线 R1）。
+    """
+    override = p.get("model_override")
+    budget = max(20.0, _node_budget("formula", 110.0) - 30.0)
+    hint = str(p.get("formula_hint") or "")[:400]
+    llm_error = ""
+    for _attempt in (1, 2):
+        messages = formula_code_messages(text, hint=hint)
+        content = ""
+        try:
+            res = await _with_beat(tr, asyncio.wait_for(
+                service.chat("format", messages, level="standard", override=override,
+                             num_predict=_settings.max_tokens_summary if _settings else None,
+                             timeout=budget), timeout=budget + 15))
+            content = str(res.get("content") or "")
+            if str(res.get("status") or "") == "mock":
+                llm_error = "当前为 mock 兜底模式，模型没有产出真实代码"
+                break
+        except asyncio.TimeoutError:
+            llm_error = f"模型写代码超过 {budget:.0f} 秒未返回"
+            logger.warning("[JOB %s] 公式代码生成超时：%s", jid, llm_error)
+            break
+        except Exception as exc:                       # noqa: BLE001 - 任何模型故障都要降级
+            llm_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("[JOB %s] 公式代码生成失败，改用内置模型库：%s", jid, exc)
+            break
+        try:
+            return formula_executor.guard(formula_executor.extract_code(content)), \
+                f"模型生成（{res.get('model') or '本地模型'}）"
+        except formula_executor.FormulaError as exc:
+            # 常见翻车是顺手 import matplotlib 或写了 def；把闸门原话回灌一次，比直接放弃划算
+            llm_error = str(exc)
+            hint = f"上一版代码未通过安全检查：{exc}。请只保留 numpy/math 的向量化计算。"
+            continue
+    code, why = formula_executor.fallback_code(text)
+    if code:
+        try:
+            guarded = formula_executor.guard(code)
+        except formula_executor.FormulaError as exc:
+            raise ValueError(f"内置模型库的代码也没过安全闸门：{exc}") from exc
+        emit(jid, {"type": "notice",
+                   "message": f"{llm_error or '模型未按约定返回代码'}；已改用{why}。"
+                              "内置库用的是教科书常数（如 θ=300K、k=0.03），"
+                              "不保证等于你描述里写的数值——要按你的参数算，请把公式本身写进描述，"
+                              "例如「U = 3R(θ/2 + θ/(e^(θ/T)−1))，θ=250K」。"})
+        return guarded, why
+    raise ValueError("没能识别出可用的公式或模型。请用一句话写清代算量与常数，"
+                     "例如「爱因斯坦固体内能随温度的变化，特征温度 300K」。")
+
+
+def _formula_notices(jid: str, tr: StepTracker, sel: dict, res: dict) -> list[str]:
+    """把沙箱回传的实话（抽样、非有限值、被丢掉的变量）转成用户看得见的提示。
+
+    这些都是「图为什么长这样」的根据，只写进日志等于没说。
+    """
+    notes: list[str] = []
+    for v in list(sel.get("series") or []) + ([sel["x"]] if sel.get("x") else []):
+        if int(v.get("stride") or 1) > 1:
+            notes.append(f"{v['name']}：原 {v.get('points')} 点，等间隔抽样成 {len(v['values'])} 点"
+                         f"（每 {v['stride']} 点取 1 个）")
+        if int(v.get("non_finite") or 0):
+            notes.append(f"{v['name']}：{v['non_finite']} 个点是 inf/nan（多为除零或溢出），"
+                         "图中按缺失断开，未补 0")
+    for s in (res.get("skipped") or [])[:6]:
+        notes.append(f"变量 {s.get('name')} 未画：{s.get('why')}")
+    if sel.get("note"):
+        notes.append(sel["note"])
+    applied = list((res.get("limits") or {}).get("applied") or [])
+    limit_note = str((res.get("limits") or {}).get("note") or "")
+    notes.append("沙箱资源上限：" + ("、".join(applied) if applied else "未生效")
+                 + (f"（{limit_note}）" if limit_note else ""))
+    for line in notes:
+        emit(jid, {"type": "notice", "message": str(line)[:300]})
+    return [str(n)[:300] for n in notes]
+
+
+async def run_chart_formula(jid: str, p: dict, service, formula: str) -> None:
+    """公式/物理模型 → 数据 → 图：不读表，数据是沙箱算出来的。
+
+    与读表通道同一个 kind=chart、同一套产物形状（png + code），只多一个 csv：
+    用户要的「把生成的数据也给我」就是这张表。任何一步失败都落中文提示，不打 500。
+    """
+    uid = db.get_job(jid)["user_id"]
+    tr = StepTracker(jid, "chart", plan=FORMULA_PLAN)
+    tr.start("load", "正在把公式翻译成 numpy 代码…")
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    title = str(p.get("title") or "").strip()[:60] or formula.strip()[:40]
+    kind = str(p.get("chart_type") or "line")
+    if kind not in {"line", "scatter", "bar"}:
+        kind = "line"
+    code, provenance = await _formula_code(jid, p, service, formula, tr)
+    tr.finish("load", f"{provenance} · {len(code)} 字")
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    tr.start("plot", "沙箱执行中…")
+    try:
+        res = await _with_beat(tr, formula_executor.execute_formula_code(code))
+    except formula_executor.FormulaError as exc:
+        tr.fail("plot", str(exc)[:160])
+        raise ValueError(str(exc)) from exc
+    if not res.get("ok"):
+        reason = str(res.get("error") or "沙箱没有返回结果")
+        tr.fail("plot", reason[:160])
+        raise ValueError(f"公式没能算出数据：{reason}")
+    sel = formula_executor.pick_series(res)
+    series, x, surf = sel["series"], sel["x"], sel.get("surface")
+    if not series and not surf:
+        tr.fail("plot", "没有可画的数值序列")
+        raise ValueError("代码跑通了但没有可画的数值序列：请把结果赋给独立变量"
+                         "（例如 T = np.linspace(...) 与 U = ...）")
+    notes = _formula_notices(jid, tr, sel, res)
+    xs = x["values"] if x else list(range(max((len(s["values"]) for s in series), default=0)))
+    x_name = x["name"] if x else "序号"
+    png = await run_in_threadpool(
+        _formula_png, title, x_name, xs,
+        [{"name": s["name"], "label": s["name"], "values": s["values"]} for s in series], kind)
+    tr.finish("plot", f"{len(xs)} 个点 · {len(series)} 条系列"
+                      + (" · 另检出二维网格" if surf else ""))
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    tr.start("export")
+    url = storage.write_artifact(jid, "chart.png", png)
+    emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url, "title": title})
+    csv_url = ""
+    if series:
+        csv_url = storage.write_artifact(
+            jid, "formula_data.csv",
+            _formula_csv(x_name, xs, [{"name": s["name"], "values": s["values"]} for s in series]))
+        emit(jid, {"type": "artifact", "kind": "csv", "name": "formula_data.csv", "url": csv_url,
+                   "title": "公式生成的数据"})
+    # 3D 是加分项：二维网格能被识别就顺手渲染一张，渲染失败只留提示，二维图照常交付
+    surface_url = ""
+    if surf:
+        surface_url = await _formula_surface(jid, uid, surf, title, tr)
+    script_url = _emit_local_script(jid, lambda: local_plot.formula_script(
+        code=code, title=title, x_name=x_name,
+        series=[{"name": s["name"], "values": s["values"]} for s in series],
+        constants=sel.get("constants") or [], seed=int(formula_executor.settings_snapshot()["seed"]),
+        chart_type=kind, provenance=provenance, note="；".join(notes)[:400],
+        surface=None if not surf else {
+            "x": surf["x"]["name"], "y": surf["y"]["name"], "z": surf["z"]["name"]}))
+    tr.finish("export", "chart.png" + (" + formula_data.csv" if csv_url else "")
+                      + (" + surface3d.png" if surface_url else "")
+                      + (" + local_plot_script.py" if script_url else ""))
+    tr.close(terminal=True)
+    # 产物列表只由上面的 artifact 事件给出（/status 的终态快照也从事件里恢复），
+    # done 里再抄一份等于两个真相源，漂了就会出现「面板有下载按钮但快照没有」。
+    emit(jid, {"type": "done", "model": "sandbox+numpy", "status": "ok",
+               "formula": {"code": code, "source": provenance, "x": x_name,
+                           "series": [s["name"] for s in series],
+                           "points": len(xs), "constants": sel.get("constants") or [],
+                           "sandbox": res.get("numpy") or "", "notes": notes}})
+
+
+async def _formula_surface(jid: str, uid: str, surf: dict, title: str,
+                           tr: StepTracker) -> str:
+    """二维结果 -> 3D 曲面：复用 kind=surface3d 的同一份渲染实现，不再攒第二条出图链。"""
+    xv = list(surf["x"]["values"])[:int(surf["z"]["shape"][0])]
+    yv = list(surf["y"]["values"])[:int(surf["z"]["shape"][1])]
+    zx, zy = len(xv), len(yv)
+    pts = [(xv[i], yv[j], row[j])
+           for i, row in enumerate(surf["z"]["matrix"][:zx])
+           for j in range(min(zy, len(row)))
+           if None not in (xv[i], yv[j], row[j])]
+    if not pts or len(pts) > 20000:
+        emit(jid, {"type": "notice",
+                   "message": f"检测到二维结果 {surf['z']['shape'][0]}×{surf['z']['shape'][1]}，"
+                              f"但有限点有 {len(pts)} 个，超出 3D 渲染上限，本次只交付二维图。"})
+        return ""
+    try:
+        req = plot_3d.Surface3DRequest(
+            x=[float(a) for a, _, _ in pts], y=[float(b) for _, b, _ in pts],
+            z=[float(c) for _, _, c in pts], title=title[:60],
+            xlabel=surf["x"]["name"][:40] or "X", ylabel=surf["y"]["name"][:40] or "Y",
+            zlabel=surf["z"]["name"][:40] or "Z", views="single")
+        info = await _with_beat(tr, plot_3d.render_surface(uid, req))
+    except Exception as exc:                       # noqa: BLE001 - 3D 是附加产物，不打死主链路
+        logger.warning("[JOB %s] 公式的 3D 曲面渲染失败：%s", jid, exc)
+        emit(jid, {"type": "notice",
+                   "message": f"检测到二维结果，但 3D 曲面没能渲染（{str(exc)[:100]}），"
+                              "二维图与数据不受影响。"})
+        return ""
+    url = str(info.get("image_url") or "")
+    if url:
+        emit(jid, {"type": "artifact", "kind": "png", "name": "surface3d.png", "url": url,
+                   "title": f"3D 曲面：{surf['z']['name']}"})
+    detail = str(info.get("note") or "").strip()
+    if detail:
+        emit(jid, {"type": "notice", "message": f"3D 曲面：{detail[:260]}"})
+    return url
+
+
 async def run_chart(jid: str, p: dict, service) -> None:
+    formula = str(p.get("formula") or "").strip()
+    if formula:
+        # 公式模式不读表：payload 里可以没有 file_id，走的是「模型写码 -> 沙箱 -> 出图」那条链
+        await run_chart_formula(jid, p, service, formula)
+        return
     tr = StepTracker(jid, "chart")
     tr.start("load")
     f = db.get_file(p.get("file_id", ""))
@@ -1683,11 +1981,13 @@ def configure(*, job_timeout_seconds: int, settings: Settings) -> None:
         _job_timeout = float(job_timeout_seconds)
     # DataFlow 的扫描政策/行数是进程级事实，随主配置一起下发，避免两处读数打架
     dataflow.configure(settings)
+    # 公式沙箱的超时/内存上限同理：jobs 与 /health 必须报同一个数
+    formula_executor.configure(settings)
 
 
 # 不是合法 kind、但确实占一档预算的子桶：由 budget_kind 换出来，健康检查要一起列出来，
 # 否则排障时对着 /health 找不到 inspiration-drill，会以为深挖档走的是整档预算。
-SUB_BUCKETS = ("figure", "inspiration-drill")
+SUB_BUCKETS = ("figure", "inspiration-drill", "chart-formula")
 
 
 def budget_kind(kind: str, payload: dict | None) -> str:
@@ -1702,6 +2002,9 @@ def budget_kind(kind: str, payload: dict | None) -> str:
     if kind == "inspiration" and isinstance(payload, dict) \
             and isinstance(payload.get("drill"), dict) and payload["drill"]:
         return "inspiration-drill"
+    # 公式模式仍是 kind=chart（任务中心不该裂出第三栏），但多一次模型写码 + 一次子进程求解
+    if kind == "chart" and isinstance(payload, dict) and str(payload.get("formula") or "").strip():
+        return "chart-formula"
     return kind
 
 
@@ -1888,6 +2191,12 @@ async def create_job(req: JobRequest, request: Request):
             raise HTTPException(422, "query 至少 4 个字")
         if p.get("level", "deep") not in LEVELS:
             raise HTTPException(422, "level 非法")
+    if req.kind == "chart":
+        fm = p.get("formula")
+        if fm is not None and not isinstance(fm, str):
+            raise HTTPException(422, "formula 须为一段中文描述或公式文本")
+        if isinstance(fm, str) and fm.strip() and len(fm.strip()) > 2000:
+            raise HTTPException(422, "formula 过长（最多 2000 字），请只写模型与关键参数")
     if req.kind == "dataflow":
         if not str(p.get("file_id") or "").strip():
             raise HTTPException(422, "dataflow 需要 file_id，请先上传数据文件")
@@ -1933,6 +2242,7 @@ def job_status(jid: str, request: Request):
     steps: dict[str, dict] = {}
     progress: dict | None = None
     artifacts: list[dict] = []
+    notices: list[str] = []
     error: str | None = None
     content_chars = 0
     content_buf: list[str] = []
@@ -1954,6 +2264,12 @@ def job_status(jid: str, request: Request):
             # 这里不带过去的话，刷新页面后任务中心就只剩一串 -2-contour.png 这种机器名
             artifacts.append({"kind": ev.get("kind"), "name": ev.get("name"),
                               "url": ev.get("url"), "title": ev.get("title")})
+        elif t == "notice":
+            # 降级原因只活在 SSE 里 = 刷新一次就没人知道这张图是兜底出来的。
+            # 留 8 条、每条 300 字：轮询每 2 秒一次，快照不该搬一篇说明文。
+            msg = str(ev.get("message") or "").strip()
+            if msg and len(notices) < 8:
+                notices.append(msg[:300])
         elif t == "content":
             delta = ev.get("delta") or ""
             content_chars += len(delta)
@@ -1981,6 +2297,7 @@ def job_status(jid: str, request: Request):
         "error": error, "elapsed_seconds": round(max(0.0, ended - job["created_at"]), 1),
         "budget_seconds": round(budget_for(job["kind"], job.get("payload"))),
         "content_chars": content_chars,
+        "notices": notices,
         # 只在终态回正文：运行中每 2 秒一次的轮询不该反复搬运整篇报告。
         # 前端 attach 对终态任务会 stop() 掐掉 SSE 重放，没有这个字段刷新后正文就没了。
         **({"content": "".join(content_buf)[:CONTENT_SNAPSHOT_CAP]} if terminal else {}),

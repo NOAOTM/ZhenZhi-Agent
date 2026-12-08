@@ -87,6 +87,13 @@ curl -s localhost:8100/health | python -m json.tool
 | `config.dataflow.scan_available` | 本机常为 `false` | `false` 时 `scan_engine=""` + `scan_reason` 给原因，事件里 `scan_status=skipped` 是**如实上报**，不是扫描失败 |
 | `config.dataflow.pipeline_version` / `ir_version` | `dataflow-1.0` / `ir-1.0` | 每个 `chart.json` 的 `spec.provenance` 里都带着，对不上就是产物与代码版本混用了 |
 | `config.limits.job_budget.dataflow` | 5 阶段合计 | 前端熔断与看门狗以它为准 |
+| `config.limits.job_budget.chart-formula` | 比 `chart` 高一档 | 公式档多一次「模型写码 + 子进程求解」。看不到这一档说明 `chart-formula` 没进 `jobs.SUB_BUCKETS`，于是 `budget_kind()` 换的档在 /health 上找不到出处 |
+| `config.formula.enabled` | `true` | `false` 时公式模式直接给中文提示改走「上传数据表」，连子进程都不起——这是整条公式链路的回滚档，不用改代码 |
+| `config.formula.timeout_seconds` | `20` | 墙钟到点即 kill。调大只是让死循环多烧 4 核机器的 CPU，正常几行向量化运算远用不到 |
+| `config.formula.memory_mb` / `file_mb` / `max_points` / `max_chars` / `noise_seed` | 与 `.env` 逐字一致 | 这几个数直接来自 `formula_executor.settings_snapshot()`，健康检查不再手抄第二份默认值；对不上就是镜像里的代码不是这一版 |
+| `config.formula.rlimit` | Linux 容器为 `true`，**本机 Windows 为 `false`** | `false` 不是配错：Windows 没有 `resource` 模块，内存/文件大小上限根本挂不上，此时只有墙钟超时（`timeout_seconds`）在兜底。别把这条读成「沙箱失效」，也别据此判定代码有 bug |
+| `config.formula.last` | 跑过一次公式任务后非空 | `{ok, reason, elapsed, rlimit}` 是**上一次真实执行**的事实，不是探测结果。`last.rlimit` 为空列表同样印证上一条；健康检查本身从不执行用户代码（`test_health_never_runs_formula_code` 钉住） |
+| `config.formula.allowed_modules` | `["numpy", "math"]` | 与 `worker` 里的 `_IMPORT_ALLOWED` 同源，两处不一致就会出现「过得了 AST 闸门、子进程 import 不了」的代码 |
 
 ## 4 排障
 
@@ -146,6 +153,14 @@ curl -s localhost:8100/health | python -m json.tool
 | 勾了附件但回答里毫无文档痕迹 | 事件流里有没有 `attach` 步骤与那条 notice | 两条诚实路径：抽到正文 → 系统提示词尾部追加「一律以摘录为准 / 摘录未提供的写『附件未提供』」；抽不出 → 只发 notice「本次回答不含文档依据」且**不加**那句话。两者都没有才是附件没传上来（检查 `file_ids` 是否 ≤5 且属于当前用户） |
 | 附件选择器里某一行是灰的 | `GET /api/files` 的 `index_status` 与扩展名 | 不可检索的文件（图片/扫描件/不支持格式）如实标「不可检索」，不让用户勾了才发现没内容。任意类型都能上传，能否抽正文以后端解析结果为准 |
 | 灵感卡片「复制」按钮点了没反应 | 是不是用 `http://局域网IP` 打开的 | 非安全上下文里 `navigator.clipboard` 会被浏览器拒绝，这时前端明说「浏览器拒绝了剪贴板写入，请改用『下载这条』」，不假装复制成功。要剪贴板就走 `localhost` 或 HTTPS |
+| 公式模式报「沙箱只允许 import numpy / math，收到的是 'numpy._core._methods'」 | 该次事件的 `code` 与后端日志 | 内置模型库里的写法撞上了 numpy 2.x 的私有子模块（如 `p.sum()` 会走到 `numpy._core`）。判据没错——是**内置代码**该改成 `np.sum(...)`；照错误提示改用户公式没用，这条要么修 `_MODEL_LIB`，要么让用户换个说法命中别的模型 |
+| 用户说「我给了 90℃/k=0.15，图上却是 95℃ 起温」 | notice 里有没有「已改用内置模型库」 | 那是库兜底：`_MODEL_LIB` 每条目带的是**教科书常数**，不解析用户写在自然语言里的数字（只有真模型走代码那条路才会照抄用户参数）。notice 已明说「内置库用的是教科书常数」并给了写法示例；用户侧的解法是把公式本身写进描述（`T = 20 + 70·exp(-0.15 t)`）。别去给库加数值解析——那是拿正则猜物理量 |
+| 公式任务卡在 load 节点直到被判超时 | `config.formula.last` 的 `ok=false` + `reason=timeout` | 模型写出了 `while True` 或自变量点数爆到几十万。墙钟到点 kill 是**预期行为**，事件里是中文原因不是 500；先看 `code` 是哪一行，再决定是收紧提示词口径还是调 `FORMULA_SANDBOX_TIMEOUT` |
+| 公式模式在 Windows 上跑飞了内存 | `config.formula.last` 的 `rlimit` 是不是空列表 | 空列表 = 资源上限一个都没挂上（没有 `resource` 模块）。这台机器只有墙钟在兜底，别按 Linux 容器的防护力度评估它；要真上限制就跑在 Linux/Docker 里 |
+| 用户说「图只有理论线，没有模拟实验点」 | 该系列的变量名（产物 `formula_data.csv` 的表头） | 散点判据是名字里带 `exp/sim/meas/实验/测量/模拟` 这类词。模型给结果起了个不带这些词的名字就会连成线——这是命名口径问题，让需求里写明「输出 U_theory 与 U_exp」即可，别改绘图逻辑 |
+| 3D 通道把坐标网格当成数据画了 | `pick_series` 结果里的 `surface` 与代码里的 `np.meshgrid` | meshgrid 的直接产物会进 `surface_avoid` 排到最后再选，Z 优先。若还是认错，说明模型把结果写成了二维数组，那是代码问题：如实回 notice，不硬画 |
+| 同一句需求重跑，模拟实验散点变了 | `FORMULA_NOISE_SEED` 是否被改过；本机脚本头注释里的种子 | 服务端与生成的 `.py` 用的是**同一个种子**，两边复现的应是同一条曲线。种子改了，历史任务的噪声就不再可复现——这是留痕口径，不是 bug |
+| 本机脚本报 `ModuleNotFoundError: pandas` | 脚本头注释里的 `pip install pandas matplotlib` | 脚本只在**用户自己电脑**上跑，服务端从不执行它（`test_module_never_executes_or_shells_out` 钉住）。少装依赖是环境问题，按脚本开头那行装即可 |
 
 ## 5 离线复现（不用启服务）
 
@@ -154,7 +169,28 @@ cd backend
 python -m app.agent.cli --query "你的研究问题" --mode deep --out ../cli-out
 python -m app.agent.cli --query "..." --mock --no-web --pdf-engine matplotlib   # 只验链路与排版
 python -m app.agent.cli --query "..." --file "D:/data/文献.pdf" -v              # 真模型 + 真文献 + INFO 日志
+
+# 只验公式沙箱（不起服务、不碰模型）：拿一段代码看它能不能算出系列
+python - <<'PY'
+import asyncio
+from app import formula_executor as fx
+code = ("import numpy as np\n"
+        "k_B = 1.380649e-23\n"
+        "theta = 300.0\n"
+        "N = 6.02214076e23\n"
+        "T = np.linspace(50.0, 600.0, 120)\n"
+        "U_theory = 9*k_B*theta*N*(0.5 + 1.0/(np.exp(theta/T)-1.0))\n"
+        "U_exp = U_theory*(1+np.random.normal(0,0.03,len(T)))\n")
+res = asyncio.run(fx.execute_formula_code(code))
+sel = fx.pick_series(res)
+print(res["ok"], res["elapsed"], res["axis_pref"], res["surface_avoid"])
+print(sel["x"]["name"], len(sel["x"]["values"]), [s["name"] for s in sel["series"]])
+print(sel["constants"], sel["note"])
+PY
 ```
+
+期望（本机实测）：`True 0.27 ['T'] []` → `T 120 ['U_exp', 'U_theory']`，常数 `N / k_B / theta` 被单独认出来。
+`axis_pref=['T']` 说明自变量是从代码里读出来的，不是靠「哪个数组单调」猜的。
 
 产物：`../cli-out/report.md`、`report.pdf`；`cli.db` 里能看到该任务的完整事件流。
 `--out` 目录自建 sqlite，**绝不碰 `SQLITE_PATH` 指向的生产库**；`--mock` 用一次性随机值占住配置校验，
@@ -172,6 +208,7 @@ SURFACE3D_ENGINE=matplotlib   # 3D 曲面退回唯一保底引擎，pyvista 装�
 SURFACE3D_RBF=off             # 关掉链条里的 RBF 档：cubic 退化时直接由 linear/nearest 接管
 PDF_ENGINE=matplotlib        # 或直接 TAVILY_API_KEY= 关掉联网
 DATAFLOW_SCAN_POLICY=degrade # 装了 clamav 才会用 reject；degrade 只多一条 notice，不改判定逻辑
+FORMULA_SANDBOX=off           # 公式模式不再起子进程，直接中文提示改走「上传数据表」
 docker compose up -d backend
 ```
 

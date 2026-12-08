@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import dataflow, db, image_gen, pdf_report, plot_3d, storage, web_search
+from . import dataflow, db, formula_executor, image_gen, pdf_report, plot_3d, storage, web_search
 from .config import load_settings
 from .llm import make_service
 from . import jobs
@@ -203,7 +203,9 @@ async def health():
                                 "subquestions": settings.research_max_subquestions,
                                 "reflect_rounds": settings.research_reflect_rounds},
                    "surface3d": plot_3d.status(),
-                   "dataflow": dataflow.status()},
+                   "dataflow": dataflow.status(),
+                   # 沙箱在健康检查里只报口径与上一次执行的事实，绝不现场跑用户代码
+                   "formula": formula_executor.status()},
     }
     return JSONResponse(status_code=200 if ok else 503, content=payload)
 

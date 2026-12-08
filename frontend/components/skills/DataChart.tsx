@@ -45,8 +45,10 @@ export default function DataChart() {
   const [yCol, setYCol] = useState('');
   const [chartType, setChartType] = useState('line');
   const [title, setTitle] = useState('');
-  /** auto = 走 DataFlow 编排（后端推荐图型并出五项校验）；manual = 原来那条手选列链路 */
-  const [mode, setMode] = useState<'auto' | 'manual'>('auto');
+  /** auto = 走 DataFlow 编排（后端推荐图型并出五项校验）；manual = 原来那条手选列链路；
+   *  formula = 不上传文件，由后端把公式/物理模型翻译成 numpy 代码、在沙箱里算出数据再画图 */
+  const [mode, setMode] = useState<'auto' | 'manual' | 'formula'>('auto');
+  const [formula, setFormula] = useState('');
   const [dfType, setDfType] = useState('');
   const [agg, setAgg] = useState('none');
   const [sort, setSort] = useState('source');
@@ -87,8 +89,12 @@ export default function DataChart() {
     const j = running.length ? running[running.length - 1] : mine[mine.length - 1];
     if (j) {
       setJobId(j.id);
-      setMode(j.kind === 'dataflow' ? 'auto' : 'manual');
+      setMode(j.kind === 'dataflow' ? 'auto' : (j.payload.formula ? 'formula' : 'manual'));
       const fid = j.payload.file_id as string | undefined;
+      if (j.kind === 'chart') {
+        const text = j.payload.formula as string | undefined;
+        if (text) setFormula(text);
+      }
       if (fid) {
         setFileId(fid);
         // DataFlow 任务的列在后端 IR 里，不必（也无法对 PDF）再走一次前端读列
@@ -131,13 +137,21 @@ export default function DataChart() {
 
   const submit = useCallback(async () => {
     setError(null);
-    if (!fileId) { setError('请先上传或选择一个数据文件。'); return; }
+    if (mode === 'formula') {
+      // 公式模式没有文件可校验，唯一的前置条件就是「真写了点什么」——空串交给后端也是白跑一趟
+      if (!formula.trim()) { setError('请写下公式或物理模型，例如「爱因斯坦固体热容，特征温度 300K」。'); return; }
+    } else if (!fileId) {
+      setError('请先上传或选择一个数据文件。');
+      return;
+    }
     if (mode === 'manual' && !cols.length) {
       setError('尚未识别到数据列，请重新选择文件或检查首行表头。');
       return;
     }
     try {
-      const id = mode === 'auto'
+      const id = mode === 'formula'
+        ? await start('chart', { formula: formula.trim(), chart_type: chartType, title })
+        : mode === 'auto'
         // 自动链路不传列名：横纵轴由后端 IR 的字段角色决定，前端不该替它猜
         ? await start('dataflow', { file_id: fileId, chart_type: dfType, aggregate: agg, sort, title })
         : await start('chart', {
@@ -147,10 +161,12 @@ export default function DataChart() {
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
     }
-  }, [fileId, cols, mode, xCol, yCol, chartType, dfType, agg, sort, title, start]);
+  }, [fileId, cols, mode, formula, xCol, yCol, chartType, dfType, agg, sort, title, start]);
 
   const png = job?.artifacts.find(a => a.kind === 'png');
   const json = job?.artifacts.find(a => a.kind === 'json');
+  // 公式链路把沙箱算出来的那表数据也落成产物，用户拿到的不只是图，还有能自己重画的数
+  const csv = job?.artifacts.find(a => a.kind === 'csv');
   // 后端在出图同一次解析里另存了一段本机可运行的绘图脚本；生成失败时它只是缺席，不影响图片
   const code = job?.artifacts.find(a => a.kind === 'code');
   const graph: ThinkGraph | null = job?.thinking || null;
@@ -173,12 +189,34 @@ export default function DataChart() {
           <button type="button" role="radio" aria-checked={mode === 'manual'}
                   className={`seg-btn ${mode === 'manual' ? 'is-on' : ''}`}
                   onClick={() => setMode('manual')}>手动选列</button>
+          <button type="button" role="radio" aria-checked={mode === 'formula'}
+                  className={`seg-btn ${mode === 'formula' ? 'is-on' : ''}`}
+                  onClick={() => setMode('formula')}>通过公式/模型生成数据</button>
           <span className="seg-hint">
             {mode === 'auto'
               ? '任意数据文件：类型判定只信文件头，图型与横纵轴由后端推荐，过程在右下角思考浮窗里可视化展开。'
+              : mode === 'formula'
+              ? '不用上传文件：写下公式或物理模型，后端把它翻成 numpy 代码放进受限子进程算出数据，图和模拟数据表一起回来。'
               : '自己指定横纵列与图型，后端直接渲染，不做推荐与校验。'}
           </span>
         </div>
+        {mode === 'formula' ? (
+          <>
+            <label className="skill-field-label">公式 / 物理模型</label>
+            <textarea
+              className="skill-textarea"
+              rows={6}
+              value={formula}
+              maxLength={2000}
+              placeholder={'例如：请画出爱因斯坦固体内能随温度的变化趋势，特征温度 300K\n\n也可以直接写：U = 3R(θ/2 + θ/(e^{θ/T} - 1))，θ=300K，T 从 20K 到 1200K，叠加 3% 高斯噪声的模拟实验数据'}
+              onChange={e => setFormula(e.target.value)}
+            />
+            <div className="chat-notice">
+              模型信息不全时后端会直接问你要补充条件，不会替你编数据；算出的代码在受限子进程里执行，只允许 numpy 与 math。
+            </div>
+          </>
+        ) : (
+          <>
         <div className="skill-field-label">数据文件</div>
         <div className="skill-files">
           {shownFiles.length === 0 && <div className="skill-empty">还没有数据文件，请先上传。</div>}
@@ -208,6 +246,23 @@ export default function DataChart() {
         </label>
         <div className="chat-notice">支持选择任意文件，服务端处理能力以实际上传结果为准。{TABLE_HINT}</div>
         {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
+          </>
+        )}
+
+        {mode === 'formula' && (
+          <div className="chart-controls">
+            <label className="skill-field">
+              <span className="skill-field-label">图表类型</span>
+              <select className="skill-input" value={chartType} onChange={e => setChartType(e.target.value)}>
+                {CHART_TYPES.filter(t => t.id !== 'pie').map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+              </select>
+            </label>
+            <label className="skill-field">
+              <span className="skill-field-label">标题（可选）</span>
+              <input className="skill-input" value={title} placeholder="默认用模型名，如「爱因斯坦固体内能」" onChange={e => setTitle(e.target.value)} />
+            </label>
+          </div>
+        )}
 
         {mode === 'manual' && cols.length > 0 && (
           <div className="chart-controls">
@@ -268,10 +323,14 @@ export default function DataChart() {
           <span className="skill-toolbar-hint">
             {mode === 'auto'
               ? '缺失值以断点表示、不按 0 处理；聚合在原始精度上做，只在渲染时舍入。'
+              : mode === 'formula'
+              ? '理论值画线、带「实验/模拟」字样的系列画散点；随机种子固定，重跑得到同一条曲线。'
               : 'Y 列必须为数值；饼图以 X 列为标签。'}
           </span>
-          <button className="send-btn skill-run" type="button" disabled={running || !fileId} onClick={() => void submit()}>
-            <Icon name="send" size={14} /> {running ? '渲染中……' : mode === 'auto' ? '开始编排' : '生成图表'}
+          <button className="send-btn skill-run" type="button"
+                  disabled={running || (mode === 'formula' ? !formula.trim() : !fileId)}
+                  onClick={() => void submit()}>
+            <Icon name="send" size={14} /> {running ? '渲染中……' : mode === 'auto' ? '开始编排' : mode === 'formula' ? '生成数据与图表' : '生成图表'}
           </button>
         </div>
       </div>
@@ -291,9 +350,18 @@ export default function DataChart() {
             )}
           </div>
           {job.error && <div className="chat-error">{job.error}</div>}
+          {/* 降级口径必须跟着产物一起留在页面上：公式链路可能是「内置库 + 教科书常数」算出来的，
+              只在跑的那一刻说一次，等于刷新后悄悄把 caveat 抹掉。
+              dataflow 的画廊自己会渲染 final.notices，这里再打一遍就是同句话出现两次。*/}
+          {job.kind !== 'dataflow' &&
+            job.notices.map((n, i) => <div key={`jn-${i}`} className="chat-notice">{n}</div>)}
           {running && !png && (
             <div className="chat-notice">
-              {job.kind === 'dataflow' ? '正在做准入检查与解析，进度见右下角「思考中」浮窗……' : '正在读取数据并渲染图表……'}
+              {job.kind === 'dataflow'
+                ? '正在做准入检查与解析，进度见右下角「思考中」浮窗……'
+                : job.payload.formula
+                ? '正在把公式翻译成 numpy 代码，并在受限子进程里求解、绘图……'
+                : '正在读取数据并渲染图表……'}
             </div>
           )}
           {job.kind === 'dataflow' && hasThinking(graph) && <DataFlowResult graph={graph} />}          {png && (
@@ -303,6 +371,11 @@ export default function DataChart() {
                 <a className="btn-secondary" href={artifactUrl(png.url)} download={png.name}>
                   <Icon name="doc" size={14} /> 下载 chart.png
                 </a>
+                {csv && (
+                  <a className="btn-secondary" href={artifactUrl(csv.url)} download={csv.name}>
+                    <Icon name="doc" size={14} /> 下载 formula_data.csv
+                  </a>
+                )}
                 {json && (
                   <a className="btn-secondary" href={artifactUrl(json.url)} download={json.name}>
                     <Icon name="doc" size={14} /> 下载 chart.json
@@ -316,7 +389,9 @@ export default function DataChart() {
               </div>
               {code && (
                 <p className="chat-notice">
-                  下载后请将原数据文件放在同一目录下，安装依赖后可直接运行。支持本地 Origin 驱动。
+                  {job.payload.formula
+                    ? '脚本里内联了同一段公式代码与同一个随机种子，装好依赖直接运行即可，不需要任何数据文件。支持本地 Origin 驱动。'
+                    : '下载后请将原数据文件放在同一目录下，安装依赖后可直接运行。支持本地 Origin 驱动。'}
                 </p>
               )}
             </>

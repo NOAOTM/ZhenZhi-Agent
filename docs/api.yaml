@@ -398,9 +398,20 @@ paths:
                     # top_n 截断聚合后的类别数（0 = 不截断）；title 留空则用「Y vs X」
                     top_n: { type: integer, minimum: 0, maximum: 500, default: 0 }
                     title: { type: string, maxLength: 120, default: "" }
+                    # kind=chart 且带 formula = 走「公式/物理模型 → 数据 → 绘图」链路（模块十四）：
+                    #   不读表，file_id 可省。后端让模型把需求写成只含 numpy/math 的向量化代码，
+                    #   过 AST 白名单闸门后放进受限子进程真算（墙钟超时 + POSIX rlimit），
+                    #   抽出自变量与结果数组再画图。模型不可用/返回 mock 时改用内置教科书模型库
+                    #   （爱因斯坦、德拜、单摆、普朗克、牛顿冷却、衰变、能斯特、阿伦尼乌斯、
+                    #   Maxwell、Boltzmann），命不中就直接要用户补公式，绝不编一组数（红线 R1）。
+                    #   随机种子固定（FORMULA_NOISE_SEED），同一次运行可复现同一条「模拟实验数据」。
+                    #   预算档换成 chart-formula，进度表是 公式转代码 → 沙箱求解与绘图 → 导出产物。
+                    formula: { type: string, maxLength: 2000 }
+                    # 可选：给模型的补充口径（常数取值、自变量范围），只截前 400 字
+                    formula_hint: { type: string, maxLength: 400, default: "" }
       responses:
         "200": { description: "{id, budget_seconds}：budget_seconds = 该任务 kinds/module 对应的整任务熔断预算，前端据此设超时" }
-        "422": { description: module/level/model_override/file_ids 非法，kind=image 时 prompt 少于 2 字，kind=inspiration 时 drill 不是对象，或 kind=dataflow 时缺 file_id / chart_type 不在 line|bar|scatter|pie }
+        "422": { description: module/level/model_override/file_ids 非法，kind=image 时 prompt 少于 2 字，kind=inspiration 时 drill 不是对象，kind=dataflow 时缺 file_id / chart_type 不在 line|bar|scatter|pie，或 kind=chart 时 formula 不是字符串/超过 2000 字 }
   /api/jobs/{id}/events:
     get:
       summary: SSE 事件流（?from_seq=N 续传，支持断线重连）
@@ -408,7 +419,7 @@ paths:
         "200":
           description: |
             在原有 meta/reasoning/content/notice/artifact/done/error/cancelled 之外新增：
-            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md|code), name, url, title}：
+            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md|code|csv), name, url, title}：
             kind=png 且一次渲染多张时（views=gallery）会连发三条，title 是中文画面名
             （平滑曲面/等高线投影/线框），前端拿它当图片标题；/status 折叠快照同样带 title，
             所以刷新页面后任务中心不会退化成一串 -2-contour.png 这种机器名。
@@ -416,6 +427,10 @@ paths:
             （name 固定 local_plot_script.py）：由同一次解析的列名/口径拼成，服务端只 compile
             不执行，用户在本地 pip 后即可运行，可选驱动本机 Origin。生成失败只发一条 notice，
             图片与任务状态不受影响。
+            公式链路（kind=chart 且带 formula）给三件：chart.png、formula_data.csv（沙箱算出来的
+            那张数据表，kind=csv）、local_plot_script.py（内联同一段公式与同一个随机种子，
+            本机不需要任何数据文件就能重画）。检测到 np.meshgrid 这类二维结果时再多一张
+            surface3d.png；3D 渲染失败只发 notice，二维图与 CSV 照常交付。
             {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
              stepIndex, stepTotal, elapsed, message}
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}
@@ -450,7 +465,9 @@ paths:
       summary: 折叠后的任务快照（前端本地无 job 时用于恢复进度面板）
       responses:
         "200":
-          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,budget_seconds,content_chars}；job_id 为空或不存在一律 404，前端不得对空 id 轮询（连续 3 次 404 即停表）。
+          description: "{id,kind,status(running|done|error|timeout|cancelled),steps:[…],progress,artifacts,error,elapsed_seconds,budget_seconds,content_chars,notices:[…]}；job_id 为空或不存在一律 404，前端不得对空 id 轮询（连续 3 次 404 即停表）。
+            notices 是从事件流折出来的降级说明（最多 8 条、每条截 300 字）：公式链路靠它说清「本次用的是内置模型库 + 教科书常数」「沙箱资源上限在本平台未生效」。
+            这些 caveat 以前只活在 SSE 里，刷新一次就没人知道图是兜底出来的，所以终态快照必须带上、前端恢复时若 SSE 已攒到更多条就不被快照覆盖。
             kind=dataflow 额外带 thinking:{nodes,edges,console,ir,candidates,spec,echarts_option,verify,final,phases,last_seq}——
             由 fold_thinking(events) 从同一批事件折叠，节点/连线是幂等 upsert，SSE 断线或事件重放都得到同一张逻辑图。
             last_seq 是快照折到第几号事件；控制台与 reasoning 是追加语义，前端据此丢弃 seq<=last_seq 的重放事件。"

@@ -14,9 +14,10 @@ Origin 那块按要求用 try/except 包住：没装 originpro / 没开 Origin �
 from __future__ import annotations
 
 import json
+import keyword
 import re
 
-__all__ = ["chart_script", "surface_script", "assert_runnable"]
+__all__ = ["chart_script", "formula_script", "surface_script", "assert_runnable"]
 
 # 与服务端 jobs._chart_png 同一套配色与尺寸：本地重画必须和网页上看到的一致
 _PALETTE = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
@@ -513,6 +514,235 @@ def main() -> None:
 
 if __name__ == "__main__":
     df = None
+    main()
+"""
+    )
+
+
+_EXPERIMENT_HINTS = ("exp", "sim", "meas", "sample", "noise", "obs", "data",
+                     "实验", "测量", "模拟", "采样", "观测")
+# 与 jobs._EXP_HINTS 同一套判据：网页上按散点画的系列，本机也必须按散点画，
+# 否则同一份数据在两处给出不同的图，用户不知道该信谁。
+
+
+def _ident_ok(name: object) -> bool:
+    s = str(name or "")
+    return bool(s) and s.isidentifier() and not keyword.iskeyword(s)
+
+
+def _check_formula_code(code: str) -> str:
+    """公式段进本机脚本前的闸门：直接复用沙箱那套 AST 白名单，两处判据同源。
+
+    闸门在 formula_executor.guard() 那边通常已经过完，这里再过一遍是因为模板生成器不该
+    假设调用方一定调过它——漏一次调用，就等于把「用户本机执行任意代码」的口子留在拼接环节。
+    刻意不在这里另写一份关键字名单：两份判据迟早漂移，届时网页能出图、下载脚本却在本机
+    跑了沙箱不允许的东西，而这种事只有人工读一遍生成的脚本才会发现。
+    """
+    src = str(code or "").strip()
+    if not src or len(src) > 8000:
+        raise ValueError("公式代码为空或过长，无法生成本机脚本")
+    from .formula_executor import guard
+    return guard(src)
+
+
+def formula_script(*, code: str, title: str, x_name: str, series: list[dict],
+                   constants: list[dict] | None = None, seed: int = 20260101,
+                   chart_type: str = "line", provenance: str = "", note: str = "",
+                   surface: dict | None = None) -> str:
+    """公式 → 数据 → 图的本机可运行版：数据段与服务端沙箱执行的逐字相同。
+
+    与 chart_script 的唯一区别是数据来源：这里不读 CSV，而是把公式再跑一遍，所以脚本里
+    没有 DATA_FILE，用户也不需要准备文件——改一行公式就能重画。
+    """
+    body = _check_formula_code(code)
+    surf = surface or None
+    if surf:
+        for key in ("x", "y", "z"):
+            if not _ident_ok(surf.get(key)):
+                raise ValueError(f"曲面变量名不适合作为脚本标识符：{surf.get(key)!r}")
+    names = [str(s.get("name") or "") for s in (series or [])]
+    if not names:
+        raise ValueError("没有可画的系列，无法生成本机脚本")
+    indexed = not _ident_ok(x_name)
+    points = ([x_name] if not indexed else []) + names
+    for n in points:
+        if not _ident_ok(n):
+            raise ValueError(f"变量名不适合作为脚本标识符：{n!r}")
+    kind = chart_type if chart_type in ("line", "bar", "scatter") else "line"
+    # 二维列在 build_frame 里按 ndim 过滤掉（它属于 3D 曲面），这里只负责引用变量名
+    refs = ",\n        ".join(f"{_q(n)}: np.asarray({n}, dtype=float)" for n in points)
+    consts = "、".join(f"{c.get('name')}={c.get('value')}" for c in (constants or [])[:12])
+    rows = max((len(s.get("values") or []) for s in (series or [])), default=0)
+    meta = [
+        ("标题", title or "公式生成的曲线"),
+        ("代码来源", provenance or "服务端公式链路"),
+        ("横轴", f"{x_name}（{rows} 点）" if not indexed else f"点序号（{rows} 点，服务端未识别出单调自变量）"),
+        ("系列", "、".join(names)[:200]),
+        ("随机种子", str(int(seed))),
+    ]
+    if consts:
+        meta.append(("常数", consts))
+    if surf:
+        meta.append(("二维结果", f"{surf['z']} = f({surf['x']}, {surf['y']})"))
+    if note:
+        meta.append(("服务端说明", note))
+    doc = _doc(meta,
+               "数据不是读文件得来的：下面「公式 → 数据」那一段与服务端沙箱执行的逐字相同，\n"
+               "np.random.seed 也按服务端同一个值固定，重跑得到同一条模拟实验曲线。\n\n"
+               "环境准备（Origin 可选，没装也能出图）：\n"
+               "    pip install numpy pandas matplotlib seaborn originpro\n\n"
+               "服务端把这段代码放进受限子进程跑过一次；本脚本在你自己的电脑上跑，两边互不影响。\n")
+    return (
+        "#!/usr/bin/env python3\n"
+        "# -*- coding: utf-8 -*-\n"
+        + doc +
+        """
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+
+""" + _FONT_SRC + "\n" + _ORIGIN_SRC + "\n" + _SEABORN_SRC + """
+import matplotlib.pyplot as plt
+
+# ==== 公式 → 数据（服务端沙箱执行的就是这一段，逐字相同）====
+# 先固定随机种子再算公式：换一次运行仍是同一条模拟实验散点，和服务端结果对得上
+np.random.seed(""" + repr(int(seed)) + """)
+
+""" + body + """
+
+# ==== 常量故意放在公式之后：公式里的变量名由模型和用户决定，谁在后面谁生效 ====
+TITLE = """ + _q(title or "公式生成的曲线") + """
+X_NAME = """ + _q("" if indexed else str(x_name)) + """
+SERIES = """ + _q(names) + """
+PLOT_KIND = """ + _q(kind) + """
+OUT_PNG = "formula_plot.png"
+OUT_CSV = "formula_data.csv"
+PALETTE = """ + _q(_PALETTE) + """
+SURFACE = """ + ("None" if not surf else _q(surf)) + """
+
+
+def build_frame():
+    # 直接引用上面算出的变量，不复制数值：改一行公式就会画出新曲线
+    raw = {
+        """ + refs + """
+    }
+    cols = {k: v.reshape(-1) for k, v in raw.items() if v.ndim == 1}
+    if not cols:
+        return None
+    n = min(len(v) for v in cols.values())
+    frame = pd.DataFrame({k: v[:n] for k, v in cols.items()})
+    if not X_NAME:
+        frame.insert(0, "序号", np.arange(len(frame), dtype=float))
+    return frame
+
+
+def _x(frame) -> "pd.Series":
+    return frame[X_NAME] if X_NAME else frame["序号"]
+
+
+def _is_experiment(name: str) -> bool:
+    low = str(name).lower()
+    return any(h in low for h in """ + _q(list(_EXPERIMENT_HINTS)) + """)
+
+
+def draw_origin(op, frame) -> Path:
+    \"\"\"Origin 通道：同一份数据丢进去，图型仍由 PLOT_KIND 决定。\"\"\"
+    book = op.new_book(0, "科研助手导出")
+    w = book[0]
+    w.from_data([list(_x(frame))] + [list(frame[c]) for c in frame.columns[1:]],
+                col_names=list(frame.columns))
+    gx = w.add_graph("scatter" if PLOT_KIND == "scatter" else "line")
+    if gx is None:
+        raise RuntimeError("Origin 没能创建该图型")
+    gx.title = TITLE
+    gx.show()
+    out = Path(__file__).resolve().parent / OUT_PNG
+    gx.save_fig(str(out), "png")
+    return out
+
+
+def draw_matplotlib(frame) -> Path:
+    \"\"\"备用通道：配色、尺寸、线型判据与服务端 _formula_png 一致。\"\"\"
+    xs = _x(frame)
+    fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
+    for i, name in enumerate(SERIES):
+        if name not in frame.columns:
+            continue
+        color = PALETTE[i % len(PALETTE)]
+        ys = frame[name]
+        if PLOT_KIND == "bar":
+            width = 0.8 / max(1, len(SERIES))
+            ax.bar(np.arange(len(ys)) + i * width, ys, width=width, color=color, label=name)
+        elif PLOT_KIND == "scatter" or _is_experiment(name):
+            ax.scatter(xs, ys, s=26, color=color, alpha=0.85, label=name, zorder=3)
+        else:
+            ax.plot(xs, ys, marker="o", ms=3.2, lw=1.7, color=color, label=name)
+    ax.set_xlabel(X_NAME or "点序号")
+    ax.set_title(TITLE)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(alpha=0.3, lw=0.6)
+    if len(SERIES) > 1:
+        ax.legend(fontsize=8, frameon=False, ncol=min(2, len(SERIES)))
+    else:
+        ax.set_ylabel(SERIES[0])
+    fig.tight_layout()
+    out = Path(__file__).resolve().parent / OUT_PNG
+    fig.savefig(out)
+    plt.close(fig)
+    return out
+
+
+def draw_surface():
+    \"\"\"检测到二维结果时附送一张 3D 曲面；形状对不上就返回 None 并说明原因。\"\"\"
+    gx = np.asarray(""" + str((surf or {}).get("x") or "np.arange(1)") + """, dtype=float)
+    gy = np.asarray(""" + str((surf or {}).get("y") or "np.arange(1)") + """, dtype=float)
+    gz = np.asarray(""" + str((surf or {}).get("z") or "np.zeros((1, 1))") + """, dtype=float)
+    if gz.shape != (gx.size, gy.size):
+        print(f"· 跳过 3D：{SURFACE['z']} 的形状 {gz.shape} 与 ({gx.size}, {gy.size}) 不一致。")
+        return None
+    xx, yy = np.meshgrid(gx, gy, indexing="ij")
+    fig = plt.figure(figsize=(7, 5), dpi=150)
+    ax = fig.add_subplot(111, projection="3d")
+    ax.plot_surface(xx, yy, gz, cmap="viridis", lw=0)
+    ax.set_xlabel(SURFACE["x"])
+    ax.set_ylabel(SURFACE["y"])
+    ax.set_zlabel(SURFACE["z"])
+    ax.set_title(TITLE)
+    fig.tight_layout()
+    out = Path(__file__).resolve().parent / "formula_surface.png"
+    fig.savefig(out)
+    plt.close(fig)
+    return out
+
+
+def main() -> None:
+    print(f"· 使用中文字体：{setup_cjk_font()}")
+    if SURFACE:
+        spot = draw_surface()
+        if spot:
+            print(f"· 3D 曲面出图完成：{spot}")
+    frame = build_frame()
+    if frame is None:
+        print("· 公式结果都是二维矩阵：3D 曲面已画，折线图与数据表没有 1D 列可用，跳过。")
+        return
+    frame.to_csv(Path(__file__).resolve().parent / OUT_CSV, index=False)
+    print(f"· 数据表已写出：{OUT_CSV}（{len(frame)} 行 × {len(frame.columns)} 列）")
+    out = None
+    op = _origin_app()
+    if op is not None:
+        try:
+            out = draw_origin(op, frame)
+            print(f"· Origin 出图完成：{out}")
+        except Exception as exc:
+            print(f"· Origin 出图未成功（{exc}），改用 matplotlib 备用通道。")
+            out = None
+    if out is None:
+        print(f"· 备用通道出图完成：{draw_matplotlib(frame)}")
+
+
+if __name__ == "__main__":
     main()
 """
     )

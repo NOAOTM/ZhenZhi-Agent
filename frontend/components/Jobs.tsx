@@ -269,6 +269,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
           steps: j.steps.length ? j.steps : (st.steps || []).map(s => ({ ...s, startedAt: null })),
           progress: st.progress || j.progress,
           artifacts: j.artifacts.length ? j.artifacts : (st.artifacts || []),
+          // notice 是「这张图为什么是兜底出来的」的唯一出处（内置库替参数、沙箱没挂 rlimit…），
+          // 只活在 SSE 里就会被刷新抹掉；SSE 重放已攒到的更长，就不被快照截断的那几条覆盖。
+          notices: j.notices.length >= (st.notices?.length || 0) ? j.notices : (st.notices || []),
           // 终态任务下面立刻 stop()，SSE 重放很可能一个字都没到；正文只能从快照取。
           // 取更长的那份：重放已经攒了一半时不能被更短的快照覆盖掉。
           content: (st.content && st.content.length >= j.content.length) ? st.content : j.content,

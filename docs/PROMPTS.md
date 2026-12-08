@@ -19,6 +19,7 @@
 | `PLAN_SYSTEM` + `plan_messages()` | `plan` | 小模型 | `{"subquestions": ["…"]}` | 跳过拆题，主问题自己当唯一子问题 |
 | `REFLECT_SYSTEM` + `reflect_messages()` | `reflect` | 小模型 | `{"section","weakness","need_rewrite"}` | 视为「不补写」，保留原版正文 |
 | `_section_system(titles)` + `section_messages()` | `reflect`（补写那一节） | 主力模型 | ≤337 字纯正文（三段）/ ≤254 字（四段），不带标题 | 保留原节，不覆盖成空 |
+| `FORMULA_CODE_SYSTEM` + `formula_code_messages()` | 科研绘图的公式链路（`kind=chart` 带 `formula`） | 主力模型（standard 档） | **只**输出一个 ```python 代码块：仅 `import numpy / math`，自变量用 `np.linspace` 显式扫 80~200 点，常数带单位注释，模拟实验数据 = 理论 ×(1+N(0,σ))，不写 `np.random.seed`、不 `print`、不定义函数/类；信息不全时只输出 `# UNKNOWN: 缺什么` | 代码过不了 `formula_executor.guard()` 就把闸门原话回灌重试一次，仍失败改用内置教科书模型库；库也命不中 → 中文报错要用户补公式，**绝不编数据** |
 
 两套骨架由 `RESEARCH_REPORT_STYLE` 选择，共用同一批构造函数：`style` 只影响系统提示词与
 `section_titles()` 返回的标题列表，**用户消息的拼装顺序与截断长度逐字相同**。
@@ -44,6 +45,8 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
 | `evidence.documents_block(per_doc=900, total=2400)` | 每条原文 900 字、合计 2400 字 | `include_raw_content` 唯一的出口。整页塞进提示词会把推理空间吃光 |
 | `reflect_messages` 正文 | `[:4000]` | 自查只需要判断「哪一节最弱」，不需要逐字重读 |
 | `section_messages` | 证据 2500 + 总 7000 | 只给这一节需要的材料，别把整份报告再喂一遍 |
+| `formula_code_messages` 的用户消息 | 需求 1500 + 补充 400 | 公式链路只要「代算量、常数取值、自变量范围」三件事，正文再长也是噪声；`payload.formula` 本身在入口就限 2000 字 |
+| `FORMULA_POINTS` | 120 | 提示词里让模型按 80~200 点扫描。点数太少曲线有折角，太多会撞上沙箱的 `FORMULA_MAX_POINTS` 被等间隔抽稀——抽稀是实话，但白算了一遍 |
 
 ## 3 反编造：提示词负责说，机器负责查
 
@@ -116,3 +119,10 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
 7. 新增 `artifact` 的 `kind`（如出图通道附带的 `code`）→ 三处一起改：`docs/api.yaml` 的 artifact 形状说明、
    画廊里按 kind 分支的渲染（`DataChart.tsx` / `Surface3D.tsx`）、`/status` 终态快照的 `artifacts` 恢复。
    `JobArtifact.kind` 是 `string`，加一类不需要动类型；只加 emit 不加渲染，等于产物躺在磁盘上没人知道。
+8. 动 `FORMULA_CODE_SYSTEM` 里允许的写法 → 与 `formula_executor.guard()` 的 AST 白名单是**同一件事的两种说法**：
+   提示词放开、闸门没放开，模型每次都被打回重试一次（浪费一次主力模型调用）；闸门放开、提示词没放，
+   则等于把「只允许 numpy/math」这句承诺作废。`local_plot._check_formula_code` 直接复用 `guard()`，
+   刻意不再抄一份关键字名单——两处判据一旦漂移，本机脚本就能收到服务端拒过的代码。
+   另外两条口径也是拼出来的：`*_theory` / `*_exp` 后缀决定前端把系列画成曲线还是散点
+   （`jobs._EXP_HINTS` 与 `local_plot._EXPERIMENT_HINTS` 两份名单要一起改），
+   `FORMULA_POINTS` 必须落在 `FORMULA_MAX_POINTS` 之内，否则抽稀逻辑会白算一遍。

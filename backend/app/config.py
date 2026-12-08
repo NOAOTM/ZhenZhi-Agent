@@ -163,6 +163,22 @@ class Settings(BaseSettings):
     # 自定义扫描命令；留空则自动探测 clamscan / clamdscan。命令按参数列表执行，不经 shell
     dataflow_av_command: str = ""
 
+    # ===== 模块十四：公式/物理模型 → 数据（kind=chart 的 formula 分支）=====
+    # 关掉后公式模式直接返回中文提示，让用户改走「上传数据表」通道；沙箱本身不再起子进程。
+    formula_sandbox: bool = True
+    # 子进程墙钟超时（秒）：公式代码只是几行向量化运算，正常远小于此；到点即 kill，
+    # 这一条是 Windows 上没有 rlimit 时唯一的兜底，别调太大——4 核机器扛不住长跑。
+    formula_sandbox_timeout: int = 20
+    # POSIX 下 RLIMIT_AS 的上限（MB）：768MB 够 20 万点的数组，又不至于把 8G 机器压垮
+    formula_sandbox_memory_mb: int = 768
+    formula_sandbox_file_mb: int = 8
+    # 单个变量最多回传多少个点：超出就等间隔抽样并如实说明（渲染 5000 点足够画出曲线）
+    formula_max_points: int = 5000
+    # 送进沙箱的代码长度上限：模型越写越长通常是开始编数据了，早停比执行更省资源
+    formula_max_chars: int = 6000
+    # 固定随机种子：同一句需求重跑得到同一条「模拟实验」曲线，本机脚本复现的也是它
+    formula_noise_seed: int = 20260101
+
     frontend_port: int = 3100
     backend_port: int = 8100
     cors_origins: str = "http://localhost:3100"
@@ -264,6 +280,16 @@ class Settings(BaseSettings):
             errors.append("DATAFLOW_MAX_ROWS 必须在 100~200000 之间")
         if not 1 <= self.dataflow_max_mb <= 500:
             errors.append("DATAFLOW_MAX_MB 必须在 1~500 之间（MB）")
+        if not 3 <= self.formula_sandbox_timeout <= 120:
+            errors.append("FORMULA_SANDBOX_TIMEOUT 必须在 3~120 之间（秒；公式沙箱不该比出图还慢）")
+        if not 128 <= self.formula_sandbox_memory_mb <= 4096:
+            errors.append("FORMULA_SANDBOX_MEMORY_MB 必须在 128~4096 之间（8G 机器建议 768）")
+        if not 1 <= self.formula_sandbox_file_mb <= 128:
+            errors.append("FORMULA_SANDBOX_FILE_MB 必须在 1~128 之间（MB）")
+        if not 64 <= self.formula_max_points <= 50000:
+            errors.append("FORMULA_MAX_POINTS 必须在 64~50000 之间")
+        if not 500 <= self.formula_max_chars <= 20000:
+            errors.append("FORMULA_MAX_CHARS 必须在 500~20000 之间")
         if self.watchdog_period_seconds < 5:
             errors.append("WATCHDOG_PERIOD_SECONDS 不得小于 5")
         if self.job_idle_seconds < 10:
@@ -311,6 +337,10 @@ class Settings(BaseSettings):
             "index": 120.0,
             "load": 60.0,
             "plot": 120.0,
+            # 公式 → 数据：一次小模型写码 + 一次子进程求解。它不是 STEP_PLANS 里的步骤名
+            # （公式分支仍用 load/plot/export 三步），只进 job_budget 的 chart-formula 档，
+            # 所以调大它只影响这一档预算，不会把普通出图任务的额度一起撑大。
+            "formula": float(self.formula_sandbox_timeout) + 90.0,
             # 科研绘图的意图判定只是一次小结构化输出，30s 足够；超时就当作 advise 降级继续答
             "intent": 30.0,
             # 纯 CPU 出图本身就要 IMAGE_TIMEOUT，再加一段 sd-cpp 单队列的排队余量
@@ -355,6 +385,9 @@ class Settings(BaseSettings):
             # 深挖档没有 format/audit，但多一次附件检索；单列一档，否则看门狗按整档预算放行
             "inspiration-drill": ("attach", "reason", "export"),
             "chart": ("load", "plot", "export"),
+            # 公式模式（payload.formula）比读表模式多一次「模型写代码 + 子进程求解」，
+            # 步骤名仍复用 load/plot/export，只在预算上换档：不换就会被看门狗按普通出图判死。
+            "chart-formula": ("formula", "load", "plot", "export"),
             "image": ("image",),
             # 3D 曲面：读数据 + 排队渲染 + 落盘记历史，预算比文生图小一个量级
             "surface3d": ("load", "render3d", "save"),

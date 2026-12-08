@@ -317,6 +317,8 @@ export interface JobStatusInfo {
   /** 后端该任务实际采用的墙上预算（秒），用于前端熔断与进度面板提示 */
   budget_seconds?: number | null;
   content_chars?: number | null;
+  /** 该任务发出的 notice（降级原因、沙箱口径等）。刷新后靠它把「为什么这张图是兜底出来的」找回来。 */
+  notices?: string[] | null;
   /** 终态任务才回：整段正文（最多 CONTENT_SNAPSHOT_CAP 字），刷新后靠它还原卡片与报告 */
   content?: string | null;
   /** DataFlow 任务的思考协议快照（backend fold_thinking 的原样输出），老 kind 不带。

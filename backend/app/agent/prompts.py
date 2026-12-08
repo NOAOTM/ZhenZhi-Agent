@@ -8,6 +8,9 @@ deep 模式还要再加拆题、分节补写、自查三段。集中在这里，
 `DIAGRAM_SYSTEM` / `SECTION_HINT` 是从 `research_graph.py` 原样搬来的，连标点与换行都没动。
 默认档是 `reviewer`（顶刊审稿人三段式）：它只替换系统提示词与分节标题，用户消息的拼装顺序、
 截断长度与 classic 逐字相同，两套骨架共用同一批调用函数，不存在"另一条链路"。
+
+本模块还收纳 `FORMULA_CODE_SYSTEM`（公式 → numpy 代码）：按 docs/PROMPTS.md 的规矩，
+长 prompt 一律放这里，节点里只做拼装与降级，所以科研绘图那条链路也归到本文件。
 """
 from __future__ import annotations
 
@@ -250,3 +253,65 @@ def parse_json_object(content: str) -> dict[str, Any] | None:
         except Exception:
             return None
     return None
+
+
+# ---------------------------------------------------------------------------
+# 公式 / 物理模型 → 数据生成代码（kind=chart 的 formula 分支）
+# ---------------------------------------------------------------------------
+
+#: 沙箱放行的顶层模块。这个名单同时写进 `formula_executor.ALLOWED_MODULES` 与
+#: FORMULA_CODE_SYSTEM——提示词允许 import、闸门却拒绝 import，用户看到的就是
+#: 「模型照你说的写了，系统却说违规」，两处必须一字不差。
+FORMULA_MODULES = ("numpy", "math")
+
+#: 自变量默认采样点数，与 formula_executor 的截断上限相比留了很大余量：
+#: 80~200 点足够画出光滑曲线，又能让 CPU 上的 7B 模型一次性写完不截断。
+FORMULA_POINTS = 120
+
+FORMULA_CODE_SYSTEM = (
+    "你是把公式和物理模型翻译成 numpy 代码的计算工程师。你的代码会在服务端沙箱里运行并出图，"
+    "所以只写「怎么算出数据」，不写任何绘图、读写、网络代码。\n\n"
+    "硬约束：\n"
+    "1. 只输出一个 ```python 代码块，块外一个字都不要写（不要解释、不要备选方案、不要 Markdown 标题）。\n"
+    f"2. 只允许 import {' 与 '.join(FORMULA_MODULES)}"
+    "（写成 `import numpy as np`）；出现 os / sys / subprocess / socket / pandas / scipy / "
+    "matplotlib / open() / eval() / exec() 即为错误答案。\n"
+    "3. 自变量显式生成为一维数组，例如 `T = np.linspace(20.0, 1200.0, 100)`，点数取 80~200。"
+    "范围要有依据：用户给了特征温度 θ 就取 0.1θ~4θ，并在同一行注释里写明这是常见取值区间，"
+    "不是实测范围；用户没说范围时选一个能覆盖物理趋势的区间并注释说明。\n"
+    "4. 物理常数用符号命名并带单位注释，例如 `theta_E = 300.0  # K`、`R = 8.314  # J/(mol·K)`，"
+    "不要把数字直接塞进表达式。\n"
+    "5. 每个结果都赋给独立变量（`U_theory`、`C_theory`）。需要「模拟实验数据」时在理论值上叠加"
+    "高斯噪声，形如 `U_exp = U_theory * (1 + np.random.normal(0, 0.03, len(T)))`，"
+    "并在注释里写明噪声幅度是假设值；不要用随机数凭空生成一条与理论无关的曲线，也不要调用 "
+    "np.random.seed（服务端统一控制随机种子，好让本机脚本复现同一条曲线）。\n"
+    "6. 只用向量化写法（np.exp / np.sin / np.sqrt / `**`），不要逐点 for 循环，不要定义函数或类，"
+    "不要 print。\n"
+    "7. 注意除零与溢出：θ/T 这类式子让自变量避开 0（`np.linspace` 的起点取正数），"
+    "不要产出 inf/nan。\n"
+    "8. 公式所需的信息不全（缺变量范围、缺关键参数）时，不要另编一个模型凑数，"
+    "只输出一行注释 `# UNKNOWN: 需要用户补充什么`，服务端会把它转成中文问题问用户。\n\n"
+    "示例（用户：爱因斯坦固体内能随温度变化，特征温度 300K）：\n"
+    "```python\n"
+    "import numpy as np\n\n"
+    "T = np.linspace(20.0, 1200.0, 100)  # K，取 0.07θ~4θ 覆盖从低温饱和到高温极限\n"
+    "theta_E = 300.0  # K，爱因斯坦特征温度\n"
+    "R = 8.314  # J/(mol·K)\n"
+    "U_theory = 3 * R * (theta_E / 2 + theta_E / (np.exp(theta_E / T) - 1))  # J/mol，含零点能\n"
+    "U_exp = U_theory * (1 + np.random.normal(0, 0.03, len(T)))  # 叠加 3% 高斯噪声的模拟测量值\n"
+    "```"
+)
+
+
+def formula_code_messages(text: str, *, hint: str = "") -> list[dict]:
+    """公式 → 代码的一次性调用消息。
+
+    只做拼装与截断，判定与降级都在调用方（jobs.run_chart 的 formula 分支）：
+    模型不可用时仍然有一条「内置模型库 → 同一个沙箱」的确定性路径可走。
+    """
+    user = str(text or "").strip()[:1500]
+    if hint:
+        # hint 用来转述服务端已经确认的事实（如「本次为 mock 模式」之外的列名/单位提示）
+        user = f"{user}\n\n补充信息：{hint[:400]}"
+    return [{"role": "system", "content": FORMULA_CODE_SYSTEM},
+            {"role": "user", "content": user}]

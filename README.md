@@ -227,6 +227,26 @@ curl -i http://127.0.0.1:3100/   # 服务器本机自检，期望 200
   脚本由模板拼装而非现问大模型（列名与 dtype 已是算准的事实，且要保证「下载即能跑」——理由见
   `backend/app/local_plot.py` 模块文档）。**服务端从不执行它**：只做一次 `compile()` 语法闸门，
   拼装/语法/落盘任一环节失败只降级成一句 notice，已经画好的图与任务状态不受影响。
+- **只有公式也能出图**（模块十四）：「数据图表」第三个档位「通过公式/物理模型生成数据」——不上传任何表格，
+  直接写「请画出爱因斯坦固体内能随温度的变化趋势，特征温度300K」。链路是
+  大模型把需求翻成一段 numpy/math 代码 → **子进程沙箱**执行 → 抽变量成 DataFrame → matplotlib 出图，
+  一次任务产 `chart.png` + `formula_data.csv` + `local_plot_script.py` 三件套（曲面另附 `surface3d.png`）。
+  沙箱四道闸，每道各管一件事：父进程 AST 白名单（只放行 `numpy`/`math` 与算术，`import os`、`open`、
+  `__subclasses__`、`exec` 等一律中文拒绝）→ 受限 `__builtins__` → POSIX `rlimit`（内存/文件大小）→
+  **全平台墙钟超时**。子进程带 `-I -B` 在临时目录里跑，跑完即删。
+  **Windows 上没有 `resource` 模块，`rlimit` 那道不生效，只有墙钟在兜底**——`/health` 的
+  `config.formula.rlimit` 与每次执行后的 `last.rlimit` 会如实报出来，不含糊。
+  模型只被要求「理论 + 3% 高斯噪声」，噪声种子固定（`FORMULA_NOISE_SEED`），所以服务端画的散点与
+  用户本机脚本重跑的是同一条；自变量认的是代码里 `np.linspace` 扫出来的那个变量（AST 读出来的，
+  不是「哪个数组单调猜哪个」），`np.meshgrid` 的产物只当网格、不当数据。
+  信息不全时模型只回 `# UNKNOWN: 缺什么`，后端把这句话原样转成中文提示要用户补条件——**绝不代拟参数凑一张图**。
+  模型不可用（`LLM_MODE=mock`）或代码两次都过不了闸门时，回落到内置教科书模型库（爱因斯坦固体内能/热容、
+  德拜 T³ 律热容、玻尔兹曼分布、单摆周期、普朗克黑体辐射、牛顿冷却、放射性衰变、能斯特方程、阿伦尼乌斯速率、
+  麦克斯韦速率分布），notice 原文写「当前为 mock 兜底模式，模型没有产出真实代码；已改用内置模型库：爱因斯坦固体内能」，
+  并紧接一句**内置库用的是教科书常数**（θ=300K 这类），不保证等于用户描述里写的数值——要按用户的参数算就得把公式本身写进描述；
+  库里也命不中就报中文错误要公式，同样不编数据。`FORMULA_SANDBOX=off` 是整条链路的回滚档：
+  不再起子进程，直接中文提示改走「上传数据表」。契约与逐条实测见 `tests/unit/test_formula_executor.py`、
+  `docs/PROMPTS.md` §1/§2、`docs/RUNBOOK.md` §3/§4/§5。
 - **深度科研分析工作流升级**（模块十的内部重构，接口与库结构不变）：
   - **链路从 5 节点变 7 节点**：`plan → search → retrieve → reason → reflect → diagram → export`。
     `RESEARCH_MODE=fast` 时完全等于升级前的五节点，是**不改代码就能回滚**的那一档。
@@ -263,9 +283,18 @@ scripts\doctor.bat
 
 ```bat
 pip install -r requirements-dev.txt
-python -m pytest                                  :: 116 passed, 1 deselected（-m network 的用例要真 key，默认不跑）
+python -m pytest                                  :: 364 passed, 1 deselected（默认 -m "not network"，要真 key 的用例不跑）
 cd backend && python -m app.agent.cli --query "低秩预条件能否加速大模型收敛" --mock --no-web --out ..\cli-out
 :: 期望：退出码 0，..\cli-out 下有 report.md 与 report.pdf（封面→目录→正文→参考文献→两个附录）
+```
+
+公式 → 数据 → 绘图这条链路可以单独验（不启服务、不调模型，走内置模型库）：
+
+```bat
+cd backend
+python -m pytest tests\unit\test_formula_executor.py -q
+:: 期望：60 passed —— 闸门拒绝清单、真跑拿数组、同种子可复现、死循环被墙钟杀、
+::        内置库每个模型都真算出曲线、三件套产物、本机脚本能 compile()
 ```
 
 `/health` 的 `config` 里新增了三块，用来确认联网分析与文生图是否真的接上了（只显示状态，不含 key）：
@@ -275,6 +304,7 @@ curl http://localhost:8100/health
 :: config.search.enabled / config.pdf.weasyprint_ready / config.image.configured
 :: 本次升级新增：config.excel.effective / config.research.mode / config.pdf.preface / config.pdf.cjk_font
 :: 数据编排：config.dataflow.scan_policy / scan_available / pipeline_version（没装 clamav 时 scan_available=false 是如实上报）
+:: 公式沙箱：config.formula.enabled / timeout_seconds / rlimit / last（Windows 上 rlimit=false 是事实，只有墙钟在兜底）
 :: 熔断是否生效：config.pdf.reports_writable（PDF 目录可写）/ config.limits.node_timeouts / config.limits.job_budget
 :: 收口痕迹：docker logs -f keyan-backend | findstr /C:"[WATCHDOG]" /C:"[NODE" /C:"CRASHED" /C:"[JOB"
 ```

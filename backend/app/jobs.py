@@ -52,6 +52,19 @@ SKILL_SYSTEM = {
         "可行性、风险与替代方案。Markdown 格式，克制、可执行、不空泛。"),
 }
 
+# 「实时追踪」用的系统提示词：素材由 arXiv 接口给出，模型只做解读，不允许再凭记忆补论文。
+# 与 SKILL_SYSTEM 分开是因为两者口径相反——前者明说「基于模型知识，非实时检索」，这里必须排除素材外内容。
+SKILL_TRACK = {
+    "knowledge-front": (
+        "你是学科前沿速报编辑。用户给出的是 arXiv 接口刚刚返回的真实条目（编号、投稿日期、作者、原文摘要）。"
+        "只依据这些素材写 3-4 篇「本期目次解读」：禁止引入素材之外的论文、作者、年份、数值或 DOI，"
+        "素材里没写的就写「摘要未提及」，每篇正文必须点明它依据的 arXiv 编号。"
+        "输出格式：先一行说明「数据来源：arXiv 接口，共 N 条」，随后另起一行输出 ```json 代码块，内容为 "
+        '{"posts":[{"title":"≤40字标题","tags":["1-3个短标签"],"summary":"60-120字摘要",'
+        '"body":"300-600字 Markdown，含二三级小节与方法对比"}]}。'
+        "JSON 必须合法且可被 json.loads 解析。"),
+}
+
 _COVERS = ["noodles", "roast", "hotpot", "dumplings", "snacks", "rice", "dessert", "bbq", "text"]
 
 STRUCTURED = {
@@ -939,13 +952,28 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         task = "reason"
     else:
         topic = (p.get("topic") or "").strip()
-        if not topic:
-            raise ValueError("请先输入主题/方向")
-        extra = (p.get("extra") or "").strip()
-        user = topic + (f"\n补充要求：{extra}" if extra else "")
+        track = p.get("track") or None
+        if isinstance(track, dict) and track.get("ids"):
+            # 知识前沿「AI 实时追踪」：素材从库里已抓到的 arXiv 条目取，前端只传编号。
+            # 摘要因此在服务端落地，客户端改不动，模型也就没有凭记忆编论文的空间。
+            from . import arxiv as arxiv_mod
+            recs = db.arxiv_by_ids([str(i) for i in track["ids"]][:8])
+            if not recs:
+                raise ValueError("追踪失败：这些条目还没入库，请先点「抓取最新」再让 AI 解读")
+            cat = str(track.get("cat") or recs[0].get("cat") or "")
+            user = ("下列是 arXiv 接口返回的真实条目，请只依据它们撰写本期目次解读：\n\n"
+                    + arxiv_mod.digest_payload(cat, recs, len(recs))
+                    + (f"\n\n补充要求：{topic}" if topic else ""))
+            system = SKILL_TRACK[kind]
+        else:
+            if not topic:
+                raise ValueError("请先输入主题/方向")
+            extra = (p.get("extra") or "").strip()
+            user = topic + (f"\n补充要求：{extra}" if extra else "")
+            system = SKILL_SYSTEM[kind]
         task = "reason"
     level = p.get("level", "deep")
-    messages = [{"role": "system", "content": SKILL_SYSTEM[kind]},
+    messages = [{"role": "system", "content": system},
                 {"role": "user", "content": user}]
     tr.start("reason")
     content, reasoning, model, status = await _stream_llm(

@@ -94,6 +94,23 @@ def init_db(path: str) -> None:
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             content TEXT NOT NULL, created_at REAL NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_food_comments_post ON food_comments(post_id, created_at);
+        /* 知识前沿（期刊门户）：arXiv 抓取结果按篇存，过刊按期、排行按真实点击都靠这张表查询。
+           citations=-1 表示「还没查过被引」，与 0 区分开，否则刷新一次就把没查的当 0 引用。 */
+        CREATE TABLE IF NOT EXISTS arxiv_items(
+            id TEXT PRIMARY KEY, cat TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
+            authors TEXT NOT NULL DEFAULT '', abstract TEXT NOT NULL DEFAULT '',
+            link TEXT NOT NULL DEFAULT '', pdf TEXT NOT NULL DEFAULT '',
+            published REAL NOT NULL DEFAULT 0, updated REAL NOT NULL DEFAULT 0,
+            tags TEXT NOT NULL DEFAULT '', citations INTEGER NOT NULL DEFAULT -1,
+            cited_at REAL NOT NULL DEFAULT 0, fetched_at REAL NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_arxiv_items_cat ON arxiv_items(cat, published DESC);
+        CREATE INDEX IF NOT EXISTS idx_arxiv_items_pub ON arxiv_items(published DESC);
+        CREATE TABLE IF NOT EXISTS arxiv_reads(
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            item_id TEXT NOT NULL REFERENCES arxiv_items(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL DEFAULT 'view', created_at REAL NOT NULL,
+            PRIMARY KEY(user_id, item_id, kind));
+        CREATE INDEX IF NOT EXISTS idx_arxiv_reads_item ON arxiv_reads(item_id, kind);
         """)
         for table in ("conversations", "files", "jobs", "schedule"):
             cols = [r["name"] for r in _conn.execute(f"PRAGMA table_info({table})")]
@@ -229,6 +246,8 @@ def delete_user(uid: str) -> bool:
         _conn.execute("DELETE FROM food_reactions WHERE user_id=?", (uid,))
         _conn.execute("DELETE FROM food_comments WHERE user_id=?", (uid,))
         _conn.execute("DELETE FROM food_posts WHERE user_id=?", (uid,))
+        # 知识前沿的点击记录也是账户数据；arxiv_items 是公共文献元数据，删号不该动别人看的书
+        _conn.execute("DELETE FROM arxiv_reads WHERE user_id=?", (uid,))
         _conn.commit()
     return cur.rowcount > 0
 
@@ -873,4 +892,212 @@ def food_rankings(user_id: str, kind: str = "likes", limit: int = 8) -> list[dic
     picked = sorted(rows, key=lambda r: (-r[order[kind]], -r["created_at"]))[:max(1, min(int(limit), 50))]
     return [{"rank": i + 1, "id": r["id"], "title": r["title"],
              "count": r[order[kind]], "tags": r["tags"]} for i, r in enumerate(picked)]
+
+
+# ── 知识前沿（期刊门户）：arXiv 文献元数据 + 本站真实点击 ──────────────────────
+# arxiv_items 是公开元数据（所有人共用），arxiv_reads 是个人行为数据（按账户隔离）。
+# 这个区分不是洁癖：把别人的点击混进「下载排行」，等于让 A 的操作改了 B 看到的目次热度。
+
+ARXIV_READ_KINDS = ("view", "pdf")
+
+
+def upsert_arxiv_items(items: list[dict]) -> int:
+    """抓回来的一批条目写回库。同 id 覆盖元数据，但**不动 citations**——
+    被引数是另一条链路（OpenAlex）单独回填的，重新抓摘要不该把它抹回 -1。"""
+    n = 0
+    now = time.time()
+    with _lock:
+        for it in items or []:
+            aid = str(it.get("id") or "").strip()
+            if not aid:
+                continue
+            _conn.execute(
+                """INSERT INTO arxiv_items(id, cat, title, authors, abstract, link, pdf,
+                       published, updated, tags, citations, cited_at, fetched_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,0,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                       cat=excluded.cat, title=excluded.title, authors=excluded.authors,
+                       abstract=excluded.abstract, link=excluded.link, pdf=excluded.pdf,
+                       published=excluded.published, updated=excluded.updated,
+                       tags=excluded.tags, fetched_at=excluded.fetched_at""",
+                (aid, str(it.get("cat") or "")[:80], str(it.get("title") or "")[:600],
+                 str(it.get("authors") or "")[:600], str(it.get("abstract") or "")[:6000],
+                 str(it.get("link") or "")[:400], str(it.get("pdf") or "")[:400],
+                 float(it.get("published") or 0), float(it.get("updated") or 0),
+                 str(it.get("tags") or "")[:200], int(it.get("citations") or -1), now))
+            n += 1
+        _conn.commit()
+    return n
+
+
+def _arxiv_row(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    for k in ("read_count", "pdf_count", "citations"):
+        d[k] = int(d.get(k) or 0)
+    for k in ("i_read", "i_pdfed"):
+        d[k] = bool(d.get(k))
+    return d
+
+
+_ARXIV_COUNTS = (
+    "(SELECT COUNT(*) FROM arxiv_reads r WHERE r.item_id=a.id AND r.kind='view') AS read_count,",
+    "(SELECT COUNT(*) FROM arxiv_reads r WHERE r.item_id=a.id AND r.kind='pdf') AS pdf_count,",
+)
+
+
+def arxiv_items(cat: str = "", q: str = "", month: str = "", *,
+                limit: int = 30, offset: int = 0, order: str = "latest",
+                user_id: str = "") -> list[dict]:
+    """本期目次 / 过刊浏览 / 搜索共用一条查询，口径只有 order 一个变量。
+
+    month 用 strftime 比较而不是 BETWEEN 时间戳：前端拿到的是 `2026-12` 这种期号，
+    换算成时区敏感的起止时间容易在 UTC/本地之间错一天，直接把同一列格式化更稳。
+    """
+    order = order if order in ("latest", "citations", "reads", "pdf") else "latest"
+    sql = ["SELECT a.*,"] + list(_ARXIV_COUNTS)
+    args: list[Any] = []
+    if user_id:
+        sql.append("(SELECT COUNT(*) FROM arxiv_reads m WHERE m.item_id=a.id AND m.kind='view'"
+                   " AND m.user_id=?) AS i_read,")
+        args.append(user_id)
+        sql.append("(SELECT COUNT(*) FROM arxiv_reads m WHERE m.item_id=a.id AND m.kind='pdf'"
+                   " AND m.user_id=?) AS i_pdfed,")
+        args.append(user_id)
+    else:
+        sql.append("0 AS i_read, 0 AS i_pdfed,")
+    sql[-1] = sql[-1].rstrip(",")
+    sql.append("FROM arxiv_items a WHERE 1=1")
+    if cat:
+        sql.append("AND (a.cat=? OR a.tags LIKE ?)")
+        args += [cat, f"%{cat}%"]
+    if month:
+        sql.append("AND strftime('%Y-%m', a.published, 'unixepoch')=?")
+        args.append(month)
+    if q:
+        sql.append("AND (a.title LIKE ? OR a.abstract LIKE ? OR a.authors LIKE ?)")
+        args += [f"%{q}%"] * 3
+    order_sql = {"latest": "a.published DESC",
+                 "citations": "a.citations DESC, a.published DESC",
+                 "reads": "read_count DESC, a.published DESC",
+                 "pdf": "pdf_count DESC, a.published DESC"}[order]
+    sql.append(f"ORDER BY {order_sql} LIMIT ? OFFSET ?")
+    args += [max(1, min(int(limit), 200)), max(0, int(offset))]
+    with _lock:
+        rows = _conn.execute(" ".join(sql), args).fetchall()
+    return [_arxiv_row(r) for r in rows]
+
+
+def arxiv_get(item_id: str) -> dict | None:
+    sql = "SELECT a.*," + " ".join(_ARXIV_COUNTS) + "0 AS i_read, 0 AS i_pdfed " \
+          "FROM arxiv_items a WHERE a.id=?"
+    with _lock:
+        r = _conn.execute(sql, (item_id,)).fetchone()
+    return _arxiv_row(r) if r else None
+
+
+def arxiv_by_ids(ids: list[str]) -> list[dict]:
+    """按 id 取条目，顺序保持调用方给的顺序（AI 追踪要按用户勾选的次序解读）。"""
+    want = [str(i).strip() for i in (ids or []) if str(i).strip()][:20]
+    if not want:
+        return []
+    q = ",".join("?" * len(want))
+    with _lock:
+        rows = _conn.execute(
+            "SELECT a.*," + " ".join(_ARXIV_COUNTS) + "0 AS i_read, 0 AS i_pdfed "
+            f"FROM arxiv_items a WHERE a.id IN ({q})", want).fetchall()
+    by = {r["id"]: _arxiv_row(r) for r in rows}
+    return [by[i] for i in want if i in by]
+
+
+def arxiv_months(cat: str = "") -> list[dict]:
+    """过刊列表：库里真实存在的期号与篇数，没抓过的月份不虚构。"""
+    sql = ["SELECT strftime('%Y-%m', published, 'unixepoch') AS month, COUNT(*) AS n,",
+           "MIN(published) AS first_ts, MAX(published) AS last_ts FROM arxiv_items WHERE 1=1"]
+    args: list[Any] = []
+    if cat:
+        sql.append("AND (cat=? OR tags LIKE ?)")
+        args += [cat, f"%{cat}%"]
+    sql.append("GROUP BY month ORDER BY month DESC LIMIT 36")
+    with _lock:
+        rows = _conn.execute(" ".join(sql), args).fetchall()
+    return [{"month": r["month"], "count": int(r["n"])} for r in rows if r["month"]]
+
+
+def arxiv_overview(cat: str = "") -> dict:
+    """给页面头部用的元信息：库里有多少篇、最新一篇哪天、上次抓取何时。"""
+    args: list[Any] = []
+    where = "WHERE 1=1"
+    if cat:
+        where = "WHERE (cat=? OR tags LIKE ?)"
+        args = [cat, f"%{cat}%"]
+    with _lock:
+        r = _conn.execute(
+            f"SELECT COUNT(*) AS n, MAX(published) AS newest, MAX(fetched_at) AS fetched "
+            f"FROM arxiv_items {where}", args).fetchone()
+    return {"count": int(r["n"] or 0),
+            "newest": float(r["newest"] or 0),
+            "fetched_at": float(r["fetched"] or 0)}
+
+
+def track_arxiv(user_id: str, item_id: str, kind: str = "view") -> dict:
+    """记一次「本站点击」。同一用户同一篇同一类只算一次（主键去重），
+    所以排行数量级是「多少人看过」，而不是「谁刷得狠」。"""
+    if kind not in ARXIV_READ_KINDS:
+        raise ValueError(f"kind 只能是 {ARXIV_READ_KINDS} 之一")
+    with _lock:
+        exists = _conn.execute("SELECT 1 FROM arxiv_items WHERE id=?", (item_id,)).fetchone()
+        if not exists:
+            return {"ok": False, "reason": "文献尚未入库"}
+        cur = _conn.execute(
+            "INSERT OR IGNORE INTO arxiv_reads(user_id, item_id, kind, created_at) VALUES(?,?,?,?)",
+            (user_id, item_id, kind, time.time()))
+        _conn.commit()
+        n = _conn.execute("SELECT COUNT(*) AS c FROM arxiv_reads WHERE item_id=? AND kind=?",
+                          (item_id, kind)).fetchone()["c"]
+    return {"ok": True, "added": cur.rowcount > 0, "count": int(n)}
+
+
+def set_arxiv_citations(pairs: dict[str, int]) -> int:
+    """回填 OpenAlex 被引数。只接受非负数，-1 代表「没查到」，不要用它覆盖已知值。"""
+    n = 0
+    now = time.time()
+    with _lock:
+        for aid, c in (pairs or {}).items():
+            try:
+                val = int(c)
+            except (TypeError, ValueError):
+                continue
+            if val < 0:
+                continue
+            n += _conn.execute(
+                "UPDATE arxiv_items SET citations=?, cited_at=? WHERE id=? AND citations<=?",
+                (val, now, aid, val)).rowcount
+        _conn.commit()
+    return n
+
+
+def arxiv_uncited(cat: str = "", limit: int = 20) -> list[str]:
+    """还没查过被引的 id（citations<0），供「刷新被引」按批处理，一次别打爆外部接口。"""
+    sql = ["SELECT id FROM arxiv_items WHERE citations<0"]
+    args: list[Any] = []
+    if cat:
+        sql.append("AND (cat=? OR tags LIKE ?)")
+        args += [cat, f"%{cat}%"]
+    sql.append("ORDER BY published DESC LIMIT ?")
+    args.append(max(1, min(int(limit), 50)))
+    with _lock:
+        return [r["id"] for r in _conn.execute(" ".join(sql), args).fetchall()]
+
+
+def arxiv_ranking(kind: str = "pdf", cat: str = "", limit: int = 8) -> list[dict]:
+    """三种榜：本站 PDF 点击、在线阅读、OpenAlex 被引。计数全部来自真实行为/真实接口，
+    没有任何一项来自模型自报的「热度」。"""
+    order = {"pdf": "pdf", "reads": "reads", "citations": "citations"}
+    if kind not in order:
+        raise ValueError(f"kind 只能是 {tuple(order)} 之一")
+    rows = arxiv_items(cat=cat, limit=limit * 3, order=order[kind])
+    field = {"pdf": "pdf_count", "reads": "read_count", "citations": "citations"}[kind]
+    picked = [r for r in rows if r[field] > 0][:max(1, min(int(limit), 50))]
+    return [{"rank": i + 1, "id": r["id"], "title": r["title"], "count": r[field],
+             "published": r["published"], "cat": r["cat"]} for i, r in enumerate(picked)]
 

@@ -127,6 +127,10 @@ curl -s localhost:8100/health | python -m json.tool
 | 刷新后悬浮窗退回线性视图、下载按钮没了 | `/api/jobs/{id}/status` 里有没有 `thinking` / `artifacts` | 终态任务的恢复只能靠快照（SSE 已不再连），`Jobs.tsx` 的 TERMINAL 分支必须把 `thinking`、`artifacts`、`elapsed_seconds` 都补上；快照有而页面没有才是前端问题 |
 | 「工具日志」行数比 `/status` 的 `console` 多 | `thinking.last_seq` 是否随快照返回 | 快照已折过的事件必须按 `seq<=lastSeq` 丢弃，否则 SSE 从 `from_seq=1` 重放时控制台会被拼两遍（节点/连线幂等，追加语义的只有控制台与 reasoning） |
 | 轴标签像「批 / 次」这样把列名拆了 | `ir.fields[].unit` 与 `spec.x.unit` | `extract_unit()` 对汉字单位要求前面有分隔符（`_tail_unit_ok`）；出现词尾误剥说明单位表加了不该加的词，宁可少剥也别拆列名 |
+| 知识前沿一片空白，却写着「该栏目库里还没有条目」 | 后端日志有没有 `/api/arxiv/items … 429` | 那是被限流挡了，不是真没数据。GET 走 `RATE_LIMIT_READ_PER_MIN`（默认 240/分）、写走 `RATE_LIMIT_PER_MIN`（60/分）两个独立桶——门户一次浏览就发 3~5 个只读请求，混在一个额度里正常点击就会吃到 429。桶满时页面应显示「目次没有加载出来：请求过于频繁」+「重新加载」，还显示「库里没有条目」才是前端在谎报状态 |
+| 被限流后跳到登录页，重新登录却说密码不对 | 是不是 `/api/auth/me` 回了 429 | 旧版 `Shell.tsx` 把任何 `fetchMe` 失败都当未登录。现在只有 `kind==='auth'`（401/403）才落到登录页，其余显示「登录状态暂时无法确认」+「重新校验」，重试 2 次才放弃。看到假登录墙说明跑的是旧前端 |
+| 刊头 badge 说「库内快照」但用户以为刚抓过 | `/api/arxiv/sync` 的 `source` 字段 | 四态各有含义：`live` 真抓到、`recent` 命中 30 秒冷却回库内、`cache` arXiv 不通回退快照、刷新页面后前端自己标 `db`（库内上次抓的目次）。badge 与「上次抓取 X 分钟前」同时出现就是实话，别把它改成一律显示「实时」 |
+| 被引榜里全是「未查」 | 该批条目的 `citations` 是否为 `-1` | `-1` 是「没查过」，`0` 才是「真没人引」。点「刷新被引」按 OpenAlex 回填一批（一次最多 20 条）；OpenAlex 查不到的仍留 `-1`，绝不写 0 冒充 |
 
 ## 5 离线复现（不用启服务）
 

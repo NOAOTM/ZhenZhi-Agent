@@ -650,3 +650,142 @@ paths:
         "401": { description: 未登录 }
         "404": { description: 矢量文件不存在或已被清理 }
 
+
+  /api/arxiv/cats:
+    get:
+      summary: 可追踪的 arXiv 栏目
+      description: |
+        返回 {categories:[{key,label}], min_fetch_gap_seconds}。min_fetch_gap_seconds 是服务端的
+        抓取冷却（30 秒），前端据此解释「刚抓过」而不是假装又抓了一次。栏目表是代码里的常量，
+        增删栏目改 backend/app/arxiv.py 的 CATEGORIES，不要在前端硬编码第二份。
+      responses:
+        "200": { description: 栏目清单 }
+
+  /api/arxiv/sync:
+    post:
+      summary: 抓取一栏最新条目并入库
+      parameters:
+        - { name: cat, in: query, schema: { type: string }, example: cond-mat.mes-hall }
+        - { name: days, in: query, schema: { type: integer, default: 0 },
+            description: ">0 只收近 N 天投稿（网络首发），0 收该栏最新一批（本期目次）" }
+        - { name: max_results, in: query, schema: { type: integer, default: 40 } }
+        - { name: force, in: query, schema: { type: boolean, default: false },
+            description: "false 时命中 30 秒冷却直接回库内结果，source 标 recent" }
+      responses:
+        "200":
+          description: |
+            {ok, source:"live"|"recent"|"cache", fetched, stored, since_fetch, error,
+             cat, items:[…], overview:{count,newest,fetched_at}, months:[{month,count}]}。
+            **永远 200**：arXiv 不通时 source=cache 并带 error 中文原因，页面据此说明这是快照，
+            不会 500 也不会把旧数据当新数据展示。stored 是新增条数，重复抓取靠主键幂等。
+        "401": { description: 未登录 }
+
+  /api/arxiv/items:
+    get:
+      summary: 本期目次 / 网络首发 / 过刊浏览 / 站内搜索
+      parameters:
+        - { name: cat, in: query, schema: { type: string } }
+        - { name: month, in: query, schema: { type: string }, description: "YYYY-MM，过刊按月" }
+        - { name: q, in: query, schema: { type: string }, description: "标题/摘要/作者模糊匹配" }
+        - { name: order, in: query, schema: { type: string, enum: [latest, read, pdf, cited] } }
+        - { name: days, in: query, schema: { type: integer, default: 0 },
+            description: "网络首发窗口；在服务端用 published>= 截，不靠前端切片" }
+        - { name: limit, in: query, schema: { type: integer, default: 30 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: |
+            条目数组。每条带 read_count/pdf_count（多少人读过/下过，来自 arxiv_reads 的相关子查询，
+            与列表、筛选、排行共用同一条 SQL 真值）和 i_read/i_pdfed（当前账户自己做过没有）。
+            citations=-1 表示「尚未查过 OpenAlex」，与真实 0 被引是两回事，前端必须分开显示。
+        "401": { description: 未登录 }
+
+  /api/arxiv/overview:
+    get:
+      summary: 刊头元信息：库内条数、最新投稿、上次抓取时间
+      description: |
+        页面进来先问这个：读库是毫秒级的，目次能秒开，抓取留给用户点按钮。
+        返回 {overview:{count,newest,fetched_at}, months, cat, label}。count 是全库条数，
+        不是列表接口截断后的行数——刊头写「库内 N 篇」必须用它。
+      parameters:
+        - { name: cat, in: query, schema: { type: string } }
+      responses:
+        "200": { description: 刊头元信息 }
+        "401": { description: 未登录 }
+
+  /api/arxiv/item/{item_id}:
+    get:
+      summary: 单条条目（榜单点进去时用）
+      description: |
+        榜单行只有 id+标题+计数，点开要整条补齐才能显示摘要与外链。带 user_id 时同时回
+        i_read/i_pdfed，否则阅读页的「我读过/我下过」状态在刷新后会丢。
+      parameters:
+        - { name: item_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: 条目 }
+        "401": { description: 未登录 }
+        "404": { description: 该条目尚未入库 }
+
+  /api/arxiv/ranking:
+    get:
+      summary: 阅读榜 / 下载榜 / 被引榜
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [read, pdf, citations] } }
+        - { name: cat, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 8 } }
+      responses:
+        "200": { description: "{kind, rows:[{id,title,count,rank,…}]}" }
+        "401": { description: 未登录 }
+        "422": { description: kind 不在白名单（中文 detail） }
+
+  /api/arxiv/track:
+    post:
+      summary: 记一次真实点击（阅读/下载）
+      description: |
+        请求体 {id, kind:"view"|"pdf"}。写 arxiv_reads（主键 user_id+item_id+kind），
+        INSERT OR IGNORE 幂等——同一人对同一篇同一类只算一次，所以榜面量级是「多少人看过」
+        而不是「谁刷得狠」。响应回服务端最新 count，前端不做乐观 +1。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string, maxLength: 40 }
+                kind: { type: string, enum: [view, pdf], default: view }
+      responses:
+        "200": { description: "{ok, count}" }
+        "401": { description: 未登录 }
+        "422": { description: kind 非法或条目不在库内 }
+
+  /api/arxiv/cite/{item_id}:
+    get:
+      summary: GB/T 7714 引用条目
+      parameters:
+        - { name: item_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: '{id, cite:"…"}，作者超过三位自动 et al.' }
+        "401": { description: 未登录 }
+        "404": { description: 该条目尚未入库 }
+
+  /api/arxiv/citations:
+    post:
+      summary: 用 OpenAlex 回填被引数
+      description: |
+        请求体 {cat, ids:[…]}（ids 留空则自动挑库内未查的最多 20 条）。只信 OpenAlex：
+        Semantic Scholar 无 key 会 429。多值 filter 用 | 分隔（写成逗号会被当成另一个 filter 直接
+        400）。arXiv DOI 形如 10.48550/arXiv.<base>，版本号要剥掉再查。查不到的留 -1，
+        绝不写 0 冒充「无人引用」。网络失败返回 {ok:false,error} 而不是 500。
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cat: { type: string, maxLength: 60 }
+                ids: { type: array, maxItems: 20, items: { type: string } }
+      responses:
+        "200": { description: "{ok, queried, matched, written, error}" }
+        "401": { description: 未登录 }

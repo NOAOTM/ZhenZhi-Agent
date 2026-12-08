@@ -272,6 +272,8 @@ def test_month_filter_and_search_share_the_same_truth(store) -> None:
     assert [r["id"] for r in this_month] == ["a"], "按期筛必须用 UTC 月份，否则跨时区会错一天"
     assert [r["id"] for r in db.arxiv_items(q="扩散")] == ["a"]
     assert [r["id"] for r in db.arxiv_items(q="李四")] == ["b"], "作者也要能搜到"
+    assert [r["id"] for r in db.arxiv_items(since=now - 7 * 86400)] == ["a"], \
+        "「网络首发」的窗口在 SQL 里截，不能靠前端切片"
     assert db.arxiv_overview("cs.LG")["count"] == 1
 
 

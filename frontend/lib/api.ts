@@ -689,6 +689,123 @@ export async function listFoodRankings(kind: FoodRankKind, limit = 8): Promise<F
   return jsonOrThrow(await fetch(`${API_BASE}/api/food/rankings?kind=${kind}&limit=${limit}`, { cache: 'no-store' }));
 }
 
+/* ==================== 知识前沿：arXiv 真接口 + 本站真实点击 ==================== */
+
+export interface ArxivCat { key: string; label: string }
+
+/** citations 为 -1 表示「还没查过被引」，与 0（真·零引用）是两回事，界面要分开显示 */
+export interface ArxivItem {
+  id: string;
+  base: string;
+  cat: string;
+  title: string;
+  authors: string;
+  abstract: string;
+  link: string;
+  pdf: string;
+  published: number;
+  updated: number;
+  tags: string;
+  citations: number;
+  cited_at: number;
+  fetched_at: number;
+  read_count: number;
+  pdf_count: number;
+  i_read: boolean;
+  i_pdfed: boolean;
+}
+
+/** live=刚抓到 / recent=30s 内抓过直接用库 / cache=抓取失败回落到旧库，三者必须在页面上区分开 */
+export type ArxivSource = 'live' | 'recent' | 'cache' | 'none' | string;
+
+export interface ArxivSyncResult {
+  ok: boolean;
+  source: ArxivSource;
+  count: number;
+  error: string;
+  wait?: number;
+  cat: string;
+  items: ArxivItem[];
+  overview: { count: number; newest: number; fetched_at: number };
+  months: { month: string; count: number }[];
+}
+
+export interface ArxivRankItem {
+  rank: number; id: string; title: string; count: number; published: number; cat: string;
+}
+
+export type ArxivRankKind = 'pdf' | 'reads' | 'citations';
+export type ArxivOrder = 'latest' | 'citations' | 'reads' | 'pdf';
+
+export async function listArxivCats(): Promise<{ categories: ArxivCat[]; min_fetch_gap_seconds: number }> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/cats`, { cache: 'no-store' }));
+}
+
+/** days>0 只收近 N 天投稿（网络首发），days=0 收该栏最新一批（本期目次） */
+export async function syncArxiv(cat: string, opts: { days?: number; max_results?: number; force?: boolean } = {}): Promise<ArxivSyncResult> {
+  const p = new URLSearchParams({ cat });
+  p.set('days', String(opts.days ?? 0));
+  p.set('max_results', String(opts.max_results ?? 40));
+  if (opts.force) p.set('force', 'true');
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/sync?${p}`, { method: 'POST' }));
+}
+
+export async function listArxivItems(opts: { cat?: string; month?: string; q?: string; order?: ArxivOrder; limit?: number; offset?: number; days?: number } = {}): Promise<ArxivItem[]> {
+  const p = new URLSearchParams();
+  if (opts.cat) p.set('cat', opts.cat);
+  if (opts.month) p.set('month', opts.month);
+  if (opts.q) p.set('q', opts.q);
+  // days>0 = 「网络首发」窗口，与 sync 用的 submittedDate 区间同一口径
+  if (opts.days) p.set('days', String(opts.days));
+  p.set('order', opts.order ?? 'latest');
+  p.set('limit', String(opts.limit ?? 30));
+  p.set('offset', String(opts.offset ?? 0));
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/items?${p}`, { cache: 'no-store' }));
+}
+
+/** 刊头元信息 + 过刊期号：进页面先读库，抓取留给按钮 */
+export async function fetchArxivOverview(cat = ''): Promise<{
+  overview: { count: number; newest: number; fetched_at: number };
+  months: { month: string; count: number }[]; cat: string; label: string;
+}> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/overview?cat=${encodeURIComponent(cat)}`, { cache: 'no-store' }));
+}
+
+/** 榜单里的行只有 id/标题/计数，点开时用它取整条，免得阅读页摘要空白 */
+export async function fetchArxivItem(id: string): Promise<ArxivItem> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/item/${encodeURIComponent(id)}`, { cache: 'no-store' }));
+}
+
+export async function listArxivRanking(kind: ArxivRankKind, cat = '', limit = 8): Promise<{ kind: ArxivRankKind; rows: ArxivRankItem[] }> {
+  const p = new URLSearchParams({ kind, limit: String(limit) });
+  if (cat) p.set('cat', cat);
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/ranking?${p}`, { cache: 'no-store' }));
+}
+
+/** 记一次本站点击：同一人同一篇同一类只算一次，所以榜面数量级是「多少人看过」 */
+export async function trackArxiv(id: string, kind: 'view' | 'pdf' = 'view'):
+  Promise<{ ok: boolean; added?: boolean; count?: number; reason?: string }> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/track`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, kind }),
+  }));
+}
+
+export async function fetchArxivCite(id: string): Promise<{ id: string; cite: string }> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/cite/${encodeURIComponent(id)}`, { cache: 'no-store' }));
+}
+
+/** ids 留空时后端自己挑「还没查过被引」的一批（上限 20），前端不要囤一整页再全量刷 */
+export async function refreshArxivCitations(cat = '', ids: string[] = []):
+  Promise<{ ok: boolean; asked: number; updated: number; found?: number; error: string }> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/arxiv/citations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cat, ids }),
+  }));
+}
+
 /* ==================== 模块十二：3D 平滑曲面（scipy 插值 + matplotlib，非 sd-cpp） ==================== */
 
 export interface Surface3DReq {

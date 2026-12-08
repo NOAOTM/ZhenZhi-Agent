@@ -165,6 +165,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3100"
     rate_limit_per_min: int = 60
     rate_limit_llm_per_min: int = 12
+    # 期刊门户一次浏览就要发 3–5 个只读请求（栏目/刊头/目次/榜单），和写接口共用 60/分
+    # 会让正常的翻页点击被 429 挡掉。只读请求单列一个更宽的桶，依旧限流，不是豁免。
+    rate_limit_read_per_min: int = 240
 
     sqlite_path: str = "/data/app.db"
     postgres_dsn: str = ""

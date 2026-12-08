@@ -947,8 +947,8 @@ _ARXIV_COUNTS = (
 
 def arxiv_items(cat: str = "", q: str = "", month: str = "", *,
                 limit: int = 30, offset: int = 0, order: str = "latest",
-                user_id: str = "") -> list[dict]:
-    """本期目次 / 过刊浏览 / 搜索共用一条查询，口径只有 order 一个变量。
+                user_id: str = "", since: float = 0.0) -> list[dict]:
+    """本期目次 / 网络首发 / 过刊浏览 / 搜索共用一条查询，口径只有 order 与 since。
 
     month 用 strftime 比较而不是 BETWEEN 时间戳：前端拿到的是 `2026-12` 这种期号，
     换算成时区敏感的起止时间容易在 UTC/本地之间错一天，直接把同一列格式化更稳。
@@ -973,6 +973,11 @@ def arxiv_items(cat: str = "", q: str = "", month: str = "", *,
     if month:
         sql.append("AND strftime('%Y-%m', a.published, 'unixepoch')=?")
         args.append(month)
+    if since > 0:
+        # 「网络首发」的窗口必须在服务端截：抓取时 arXiv 已按 submittedDate 过滤，
+        # 列表若还是整栏最新，标题写着「近 7 天」而内容是三个月前的。
+        sql.append("AND a.published>=?")
+        args.append(float(since))
     if q:
         sql.append("AND (a.title LIKE ? OR a.abstract LIKE ? OR a.authors LIKE ?)")
         args += [f"%{q}%"] * 3
@@ -987,11 +992,24 @@ def arxiv_items(cat: str = "", q: str = "", month: str = "", *,
     return [_arxiv_row(r) for r in rows]
 
 
-def arxiv_get(item_id: str) -> dict | None:
-    sql = "SELECT a.*," + " ".join(_ARXIV_COUNTS) + "0 AS i_read, 0 AS i_pdfed " \
-          "FROM arxiv_items a WHERE a.id=?"
+def arxiv_get(item_id: str, user_id: str = "") -> dict | None:
+    """取单条。传 user_id 才能带出「我读过/我下过」，榜单点进去的入口就靠它补齐状态。"""
+    sql = ["SELECT a.*,"] + list(_ARXIV_COUNTS)
+    args: list[Any] = []
+    if user_id:
+        sql.append("(SELECT EXISTS(SELECT 1 FROM arxiv_reads m WHERE m.item_id=a.id"
+                   " AND m.kind='view' AND m.user_id=?)) AS i_read,")
+        args.append(user_id)
+        sql.append("(SELECT EXISTS(SELECT 1 FROM arxiv_reads m WHERE m.item_id=a.id"
+                   " AND m.kind='pdf' AND m.user_id=?)) AS i_pdfed,")
+        args.append(user_id)
+    else:
+        sql.append("0 AS i_read, 0 AS i_pdfed,")
+    sql[-1] = sql[-1].rstrip(",")
+    sql.append("FROM arxiv_items a WHERE a.id=?")
+    args.append(item_id)
     with _lock:
-        r = _conn.execute(sql, (item_id,)).fetchone()
+        r = _conn.execute(" ".join(sql), args).fetchone()
     return _arxiv_row(r) if r else None
 
 

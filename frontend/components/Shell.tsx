@@ -2,7 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { usePathname } from 'next/navigation';
-import { AuthUser, fetchHealth, fetchMe, Health, logout, UNAUTHORIZED_EVENT } from '@/lib/api';
+import { ApiError, AuthUser, fetchHealth, fetchMe, Health, logout, UNAUTHORIZED_EVENT } from '@/lib/api';
 import { MODULES, ModuleKey } from '@/lib/modules';
 import Sidebar from './Sidebar';
 import Header from './Header';
@@ -49,6 +49,9 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const moduleKey = moduleFromPath(pathname);
   const [me, setMe] = useState<AuthUser | null | undefined>(undefined);
+  // 后端暂时问不着（429/重启/断网）时保留「状态未知」，而不是谎报成「未登录」
+  const [meErr, setMeErr] = useState<string | null>(null);
+  const [meTick, setMeTick] = useState(0);
   const [health, setHealth] = useState<Health | null>(null);
   const [convVersion, setConvVersion] = useState(0);
   const [newChatSignal, setNewChatSignal] = useState(0);
@@ -63,11 +66,21 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let alive = true;
-    fetchMe().then(u => { if (alive) setMe(u); }).catch(() => { if (alive) setMe(null); });
+    // 只有服务端明确判定「没登录」（401/403）才把用户踢到登录页。
+    // 429、后端正在重启、网络抖一下，都不该让一个仍然登录着的人重新输密码。
+    const ask = (tries: number) => fetchMe()
+      .then(u => { if (alive) { setMe(u); setMeErr(null); } })
+      .catch((e: unknown) => {
+        if (!alive) return;
+        if (e instanceof ApiError && e.kind === 'auth') { setMe(null); return; }
+        if (tries > 0) { setTimeout(() => ask(tries - 1), 2500); return; }
+        setMeErr(e instanceof ApiError ? `${e.message}（${e.hint}）` : '后端没有响应，暂时无法确认登录状态。');
+      });
+    ask(2);
     const onUnauthorized = () => setMe(null);
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => { alive = false; window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized); };
-  }, []);
+  }, [meTick]);
 
   const signOut = useCallback(() => {
     logout().catch(() => {});
@@ -92,6 +105,15 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const reason = health?.llm?.degraded_reason || health?.llm?.error;
 
   if (me === undefined) {
+    if (meErr) {
+      return (
+        <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center', justifyContent: 'center', color: 'var(--color-text-secondary, #666)' }}>
+          <div>登录状态暂时无法确认：{meErr}</div>
+          <div style={{ fontSize: 12 }}>你并没有被退出登录——这只是后端重启或请求被限流。恢复后点重新校验即可。</div>
+          <button className="btn-secondary" type="button" onClick={() => { setMeErr(null); setMeTick(t => t + 1); }}>重新校验</button>
+        </div>
+      );
+    }
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-text-secondary, #666)' }}>
         正在校验登录状态……

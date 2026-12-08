@@ -126,19 +126,24 @@ app.add_middleware(
 app.add_middleware(GZipExceptSSE, minimum_size=1024)
 
 _hits: dict[str, deque] = defaultdict(deque)
+_read_hits: dict[str, deque] = defaultdict(deque)
 _llm_hits: dict[str, deque] = defaultdict(deque)
 LLM_PATHS = {"/api/structured", "/api/advanced-research", "/api/generate-image"}
 
 
 @app.middleware("http")
 async def rate_limit(request: Request, call_next):
+    """GET 走独立的读桶：门户一次进来要并发好几个只读接口（栏目/刊头/目次），
+    和写请求共用 60/分 会让正常浏览被 429 挡掉。读仍限流，只是额度更宽。"""
     ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
     path = request.url.path
-    for bucket, limit in ((_hits, settings.rate_limit_per_min),
-                          *([( _llm_hits, settings.rate_limit_llm_per_min)]
-                            if path in LLM_PATHS or (path == "/api/jobs" and request.method == "POST")
-                            else [])):
+    is_get = request.method == "GET"
+    buckets = [((_read_hits, settings.rate_limit_read_per_min) if is_get
+                else (_hits, settings.rate_limit_per_min))]
+    if path in LLM_PATHS or (path == "/api/jobs" and request.method == "POST"):
+        buckets.append((_llm_hits, settings.rate_limit_llm_per_min))
+    for bucket, limit in buckets:
         key = f"{ip}:{id(bucket)}"
         q = bucket[key]
         while q and now - q[0] > 60:

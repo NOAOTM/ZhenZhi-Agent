@@ -47,9 +47,35 @@ SKILL_SYSTEM = {
         "price(人均数字，单位元)、rating(1-5 整数性价比星级)、cover(取自：noodles/roast/hotpot/dumplings/"
         "snacks/rice/dessert/bbq/text 之一，text 表示纯文字笔记)。"
         "JSON 必须合法且可被 json.loads 解析；不得编造真实商户的地址/电话。"),
+    # 灵感前沿：任务是「野路子嫁接」，最忌讳五个方向其实都是「深度学习 + X」。
+    # 所以把母学科互不相同写成硬约束，并要求每条自带证伪方式——否则输出只是漂亮废话。
     "inspiration": (
-        "你是科研灵感伙伴。围绕用户给出的方向输出 5 个研究灵感，每个包含：动机、方法 sketch、"
-        "可行性、风险与替代方案。Markdown 格式，克制、可执行、不空泛。"),
+        "你是跨学科灵感引擎。用户给出一个词或一个方向，你要把它与五个互不相同的学科强行联姻，"
+        "产出别人没写过的选题。硬约束：五条 direction 的 discipline 必须来自五个不同领域"
+        "（生物/材料/控制/经济/语言/艺术/天文/农学/法律/体育/心理/地质……），"
+        "禁止两条落在同一母学科，禁止「用深度学习做 X」这类万能模板充当方向。"
+        "输出分两部分：第一部分先一行说明依据——有附件摘录时写「依据：用户附件节选」，"
+        "无附件时写「以下方向基于模型知识，未经文献核实」；"
+        "第二部分另起一行输出 ```json 代码块，内容为 "
+        '{"directions":[5条，每条字段：discipline(嫁接的母学科)、'
+        'hook(≤25字一句话卖点，外行也看得懂)、motivation(60-120字：为什么现在做得动)、'
+        'method(80-160字：方法骨架，写清数据从哪来、第一步动作是什么)、'
+        'validation(60-120字：怎么证伪、看什么指标)、risk(40-80字：最可能死在哪、退路是什么)、'
+        'odds(1-5整数可行性，5=这学期就能出初步结果)}]}。'
+        "JSON 必须合法且可被 json.loads 解析；不得编造论文作者/年份/DOI/实验数值；"
+        "附件里没有的东西不得写成既成事实。"),
+}
+
+# 深挖：把一条方向压成「本周就能开工」的实验设计。与 SKILL_SYSTEM 分开是因为口径相反——
+# 前者鼓励发散，这里必须收敛到可判定的止损条件。
+SKILL_DRILL = {
+    "inspiration": (
+        "你是课题可行性评审。用户给出一个跨学科选题（含母学科、卖点、方法骨架），"
+        "把它压成一份本周就能开工的实验设计。Markdown 输出，依次七个二级小节："
+        "研究问题（一句话）、最小可验证假设、数据与材料（手上没有的写「需自行采集」，"
+        "不得假造已有数据集或引用不存在的文献）、三步走路线（每步给判定标准与「失败即停」的止损条件）、"
+        "对照组与基线、最可能卡住的一环及绕法、若此路不通的退选题目。"
+        "克制、可执行、不写空话，总字数 ≤700。有附件摘录时以附件里的条件与数据为准。"),
 }
 
 # 「实时追踪」用的系统提示词：素材由 arXiv 接口给出，模型只做解读，不允许再凭记忆补论文。
@@ -98,6 +124,22 @@ STRUCTURED = {
         "你是格式转换器。把用户给出的前沿随笔散文整理为 JSON：posts 数组（3-4 篇），每篇含 "
         "title、tags(1-3个短标签)、summary(60-120字)、body(300-600字 Markdown，含二三级小节)。"
         "保留原文观点与结构，可按主题拆分段落；不得编造具体论文的作者/年份/DOI。"),
+    "inspiration": (
+        "directions",
+        {"type": "object", "required": ["directions"], "properties": {
+            "directions": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+                "type": "object",
+                "required": ["discipline", "hook", "motivation", "method",
+                             "validation", "risk", "odds"],
+                "properties": {
+                    "discipline": {"type": "string"}, "hook": {"type": "string"},
+                    "motivation": {"type": "string"}, "method": {"type": "string"},
+                    "validation": {"type": "string"}, "risk": {"type": "string"},
+                    "odds": {"type": "integer", "minimum": 1, "maximum": 5}}}}}},
+        "你是格式转换器。把用户给出的跨学科灵感散文整理为 JSON：directions 数组（5 条），每条含 "
+        "discipline(母学科)、hook(≤25字卖点)、motivation、method、validation、risk、"
+        "odds(1-5整数)。只按原文拆分归位，不得新增原文没有的学科、数据集或数值；"
+        "原文没给可行性判断的写 3。"),
 }
 
 STEP_PLANS = {
@@ -108,10 +150,13 @@ STEP_PLANS = {
                ("reason", "模型说明"), ("image", "本地产图")],
     "lit-guide": [("index", "解析文献"), ("retrieve", "按需检索"),
                   ("reason", "生成导读"), ("audit", "按需配图"), ("export", "导出产物")],
-    "knowledge-front": [("reason", "模型推理"), ("format", "结构化补全"), ("audit", "按需配图"),
+    "knowledge-front": [("attach", "检索附件"), ("reason", "模型推理"),
+                        ("format", "结构化补全"), ("audit", "按需配图"),
                         ("export", "导出产物")],
-    "food": [("reason", "模型推理"), ("format", "结构化补全"), ("export", "导出产物")],
-    "inspiration": [("reason", "模型推理"), ("audit", "按需配图"), ("export", "导出产物")],
+    "food": [("attach", "检索附件"), ("reason", "模型推理"),
+             ("format", "结构化补全"), ("export", "导出产物")],
+    "inspiration": [("attach", "检索附件"), ("reason", "模型推理"),
+                    ("format", "结构化补全"), ("audit", "按需配图"), ("export", "导出产物")],
     "chart": [("load", "读取数据"), ("plot", "绘制图表"), ("export", "导出产物")],
     # ImageStudio 专用：一次 sd-cpp 调用就是一件产物，进度必须走 task_id 而不是同步等待
     "image": [("image", "本地生图")],
@@ -126,6 +171,12 @@ STEP_PLANS = {
                  ("recommend", "图表类型推荐"), ("build", "构建图表规格"),
                  ("verify", "五项校验与导出")],
 }
+
+# 灵感前沿「深挖这一条」：只要一份可执行实验设计，不补 JSON、也不配图——
+# 两张卡叠在窄栏里只会互相挤，而深挖的价值全在正文。
+DRILL_PLAN = {"inspiration": [("attach", "检索附件"), ("reason", "模型推理"),
+                              ("export", "导出产物")]}
+
 
 # RESEARCH_MODE=deep 时在五节点前后各挂一步。fast 档继续用上面那张表，
 # 前端拿到的步骤序列与升级前逐字相同。
@@ -944,7 +995,11 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
 
 async def run_doc(jid: str, p: dict, service, kind: str) -> None:
     uid = db.get_job(jid)["user_id"]
-    tr = StepTracker(jid, kind)
+    # 深挖档走另一张步骤表（不补 JSON、不配图），但 job.kind 仍是 inspiration，
+    # 前端的任务恢复与徽标才不会裂成两套。
+    drill = isinstance(p.get("drill"), dict) and bool(p.get("drill"))
+    plan = (DRILL_PLAN.get(kind) or STEP_PLANS.get(kind)) if drill else None
+    tr = StepTracker(jid, kind, plan=plan)
     if kind == "lit-guide":
         context = await _lit_context(jid, uid, p, tr)
         question = (p.get("question") or "").strip()
@@ -953,7 +1008,20 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
     else:
         topic = (p.get("topic") or "").strip()
         track = p.get("track") or None
-        if isinstance(track, dict) and track.get("ids"):
+        if drill and kind in SKILL_DRILL:
+            d = p["drill"]
+            # 只取评审需要的三样，别把整张卡片（含 odds）灌进去诱导模型复读
+            lines = [f"母学科：{str(d.get('discipline') or '').strip()}",
+                     f"选题卖点：{str(d.get('hook') or '').strip()}"]
+            for key, label in (("motivation", "动机"), ("method", "方法骨架"),
+                               ("validation", "验证方式"), ("risk", "风险")):
+                v = str(d.get(key) or "").strip()
+                if v:
+                    lines.append(f"{label}：{v}")
+            ask = (p.get("extra") or "").strip()
+            user = "\n".join(lines) + (f"\n\n用户补充：{ask}" if ask else "")
+            system = SKILL_DRILL[kind]
+        elif isinstance(track, dict) and track.get("ids"):
             # 知识前沿「AI 实时追踪」：素材从库里已抓到的 arXiv 条目取，前端只传编号。
             # 摘要因此在服务端落地，客户端改不动，模型也就没有凭记忆编论文的空间。
             from . import arxiv as arxiv_mod
@@ -971,6 +1039,26 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
             extra = (p.get("extra") or "").strip()
             user = topic + (f"\n补充要求：{extra}" if extra else "")
             system = SKILL_SYSTEM[kind]
+        if not user.strip():
+            raise ValueError("请先输入主题/方向")
+        # 三个主题型模块（知识前沿/美食/灵感）与 Agent 对话共用同一条附件通道：
+        # 前端传 id，服务端自己抽相关片段，正文永不出服务端，客户端也就改不动依据。
+        file_ids = [x for x in (p.get("file_ids") or []) if isinstance(x, str)][:5]
+        if file_ids:
+            query = " ".join(x for x in (topic, (p.get("extra") or "").strip()) if x)[:200] \
+                or "研究背景 方法 数据 结果 结论"
+            excerpt, notes, names = await _attach_block(uid, file_ids, query, 2000, tr)
+            for n in notes:
+                emit(jid, {"type": "notice", "message": n})
+            if excerpt:
+                user = user + "\n\n" + excerpt
+                system += ("\n\n上面是用户上传文档中与本次主题相关的摘录（节选，非全文）。"
+                           "凡涉及其中的数据、条件、店名、结论，一律以摘录为准；"
+                           "摘录未提供的写「附件未提供」，不得用记忆补。")
+            else:
+                emit(jid, {"type": "notice",
+                           "message": "所选附件没有抽出可引用正文（扫描件或后端不支持的格式），"
+                                      "本次回答不含文档依据。"})
         task = "reason"
     level = p.get("level", "deep")
     messages = [{"role": "system", "content": system},
@@ -987,7 +1075,8 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         tr.fail("reason", "模型未返回内容")
         raise ValueError("模型未返回内容")
 
-    spec = STRUCTURED.get(kind)
+    # 深挖档要的是能直接照着做的实验设计：补成 JSON 会把正文拆成字段，配图更是挤占窄栏
+    spec = None if drill else STRUCTURED.get(kind)
     if spec:
         key, schema, extract = spec
         tr.start("format")
@@ -1029,9 +1118,10 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
             tr.finish("audit", "模型已自带图示，无需补充")
     if "export" in tr.state:
         tr.start("export")
-        url = storage.write_artifact(jid, f"{kind}.md", content)
-        emit(jid, {"type": "artifact", "kind": "md", "name": f"{kind}.md", "url": url})
-        tr.finish("export", f"{kind}.md")
+        fname = f"{kind}-drill.md" if drill else f"{kind}.md"
+        url = storage.write_artifact(jid, fname, content)
+        emit(jid, {"type": "artifact", "kind": "md", "name": fname, "url": url})
+        tr.finish("export", fname)
     tr.close(terminal=True)
     emit(jid, {"type": "done", "model": model, "status": status})
 
@@ -1549,6 +1639,10 @@ def budget_kind(kind: str, payload: dict | None) -> str:
     """
     if kind == "chat" and isinstance(payload, dict) and payload.get("module") == "figure":
         return "figure"
+    # 灵感前沿的深挖档少一次结构化补全和一次配图，预算档位也不同（同 figure 的思路）
+    if kind == "inspiration" and isinstance(payload, dict) \
+            and isinstance(payload.get("drill"), dict) and payload["drill"]:
+        return "inspiration-drill"
     return kind
 
 
@@ -1712,10 +1806,15 @@ async def create_job(req: JobRequest, request: Request):
     u = current_user(request)
     p = req.payload
     ids = p.get("file_ids")
-    if req.kind in ("chat", "research") and ids is not None and (
+    # 六个输入框都走同一条附件通道，校验也就得一起管：
+    # 只挡 chat/research 的话，其它模块传错类型会被 run_doc 静默丢掉，用户以为「已经喂过了」。
+    if req.kind in ("chat", "research", "knowledge-front", "food", "inspiration") \
+            and ids is not None and (
             not isinstance(ids, list) or len(ids) > 5
             or any(not isinstance(x, str) for x in ids)):
         raise HTTPException(422, "file_ids 最多 5 个字符串")
+    if req.kind == "inspiration" and p.get("drill") is not None and not isinstance(p["drill"], dict):
+        raise HTTPException(422, "drill 须为方向对象")
     if req.kind == "image" and len(str(p.get("prompt") or "").strip()) < 2:
         raise HTTPException(422, "prompt 至少 2 个字")
     if req.kind == "chat":
@@ -1763,6 +1862,11 @@ def get_job(jid: str, request: Request):
     return _own_job(jid, request)
 
 
+# 终态快照里最多回传多少字的正文。报告级任务能写到几万字，不设上限的话
+# 每次刷新都要搬运整篇；超出部分用户仍可从 .md 产物下载，那里是全文。
+CONTENT_SNAPSHOT_CAP = 60000
+
+
 @router.get("/api/jobs/{jid}/status")
 def job_status(jid: str, request: Request):
     """把事件流折叠成一份进度快照：SSE 断开或刷新页面时用它兜底。"""
@@ -1772,6 +1876,8 @@ def job_status(jid: str, request: Request):
     artifacts: list[dict] = []
     error: str | None = None
     content_chars = 0
+    content_buf: list[str] = []
+    content_kept = 0
     events = db.job_events_from(jid, 1)
     for ev in events:
         t = ev.get("type")
@@ -1790,7 +1896,12 @@ def job_status(jid: str, request: Request):
             artifacts.append({"kind": ev.get("kind"), "name": ev.get("name"),
                               "url": ev.get("url"), "title": ev.get("title")})
         elif t == "content":
-            content_chars += len(ev.get("delta") or "")
+            delta = ev.get("delta") or ""
+            content_chars += len(delta)
+            # 攒够上限就停：终态快照要能还原本地被 stop() 掐断的重放正文，但不能无限搬
+            if content_kept < CONTENT_SNAPSHOT_CAP:
+                content_buf.append(delta)
+                content_kept += len(delta)
         elif t == "error":
             # recoverable 的 error 是思考协议里的「这一步没成，还能继续」，不是任务失败
             if not ev.get("recoverable"):
@@ -1811,6 +1922,9 @@ def job_status(jid: str, request: Request):
         "error": error, "elapsed_seconds": round(max(0.0, ended - job["created_at"]), 1),
         "budget_seconds": round(budget_for(job["kind"], job.get("payload"))),
         "content_chars": content_chars,
+        # 只在终态回正文：运行中每 2 秒一次的轮询不该反复搬运整篇报告。
+        # 前端 attach 对终态任务会 stop() 掐掉 SSE 重放，没有这个字段刷新后正文就没了。
+        **({"content": "".join(content_buf)[:CONTENT_SNAPSHOT_CAP]} if terminal else {}),
         **({"thinking": thinking} if dataflow.has_thinking(thinking) else {}),
     }
 

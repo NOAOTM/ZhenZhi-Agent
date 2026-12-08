@@ -11,6 +11,7 @@ import { useJobs } from '../Jobs';
 import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
 import { Icon } from '../Icons';
+import FileAttach from './FileAttach';
 import './food.css';
 
 interface FoodNote {
@@ -610,6 +611,8 @@ export default function FoodFeed() {
   const [composerOpen, setComposerOpen] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // AI 推荐的依据附件：只传 id，服务端抽片段，正文不出后端
+  const [fileIds, setFileIds] = useState<string[]>([]);
 
   /* — 瀑布流：数据全部来自 /api/food/posts — */
   const loadFeed = useCallback(() => {
@@ -714,8 +717,8 @@ export default function FoodFeed() {
 
   const runTopic = useCallback((text: string) => {
     const override = modelOverride === 'auto' ? null : modelOverride;
-    return runPayload({ topic: text, extra: '', level, model_override: override });
-  }, [modelOverride, level, runPayload]);
+    return runPayload({ topic: text, extra: '', level, file_ids: fileIds, model_override: override });
+  }, [modelOverride, level, fileIds, runPayload]);
 
   const submit = useCallback(() => {
     const text = kw.trim();
@@ -811,6 +814,12 @@ export default function FoodFeed() {
       </div>
 
       {(error || feedErr) && <div className="food-error">{error || feedErr}</div>}
+
+      {tab === 'ai' && (
+        <div className="food-attach">
+          <FileAttach fileIds={fileIds} onChange={setFileIds} />
+        </div>
+      )}
 
       {tab === 'ai' && job && (
         <div className="food-status">
@@ -995,7 +1004,11 @@ export default function FoodFeed() {
                   >
                     <Icon name="refresh" size={14} /> 重新生成
                   </button>
-                  <p className="food-ai-disclaimer">内容由 AI 基于模型知识生成，价格与营业信息请以实际为准。</p>
+                  <p className="food-ai-disclaimer">
+                    {((job?.payload?.file_ids as string[] | undefined)?.length ?? 0) > 0
+                      ? `本轮依据 ${((job!.payload.file_ids as string[]) || []).length} 个附件中抽出的片段生成，其余内容仍来自模型知识；价格与营业信息请以实际为准。`
+                      : '内容由 AI 基于模型知识生成，价格与营业信息请以实际为准。'}
+                  </p>
                 </div>
               </section>
             )}

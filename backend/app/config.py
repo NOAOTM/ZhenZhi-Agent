@@ -349,9 +349,11 @@ class Settings(BaseSettings):
             "figure": ("attach", "intent", "reason", "image"),
             "research": research_plan,
             "lit-guide": ("index", "retrieve", "reason", "audit", "export"),
-            "knowledge-front": ("reason", "format", "audit", "export"),
-            "food": ("reason", "format", "export"),
-            "inspiration": ("reason", "audit", "export"),
+            "knowledge-front": ("attach", "reason", "format", "audit", "export"),
+            "food": ("attach", "reason", "format", "export"),
+            "inspiration": ("attach", "reason", "format", "audit", "export"),
+            # 深挖档没有 format/audit，但多一次附件检索；单列一档，否则看门狗按整档预算放行
+            "inspiration-drill": ("attach", "reason", "export"),
             "chart": ("load", "plot", "export"),
             "image": ("image",),
             # 3D 曲面：读数据 + 排队渲染 + 落盘记历史，预算比文生图小一个量级

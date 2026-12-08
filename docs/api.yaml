@@ -314,6 +314,38 @@ paths:
                   type: object
                   properties:
                     file_ids: { type: array, maxItems: 5, items: { type: string } }
+                    # 主题型三块（knowledge-front / food / inspiration）与 Agent 对话、科研绘图共用同一条
+                    # 附件通道：前端只传 id，摘录由服务端 storage.excerpts 按 query 抽（最多 5 个、非本人
+                    # 文件直接报错），正文永不出服务端，客户端也就改不动依据。
+                    # 抽不出正文（扫描件/不支持格式）时下发 notice「本次回答不含文档依据」，
+                    # 不静默退回纯知识作答——这条诚实性契约是任务书「禁止编造」的落点。
+                    # 三个板块的进度表首节点都是 attach，因此前端 TaskProgressPanel 能看到「检索附件」在跑。
+                    topic: { type: string }
+                    extra: { type: string, default: "" }
+                    # 后端对 skill 类只兜底不硬拒（非法值等价于默认档）；chat/research 才校验 level 枚举
+                    level: { type: string, enum: [instant, light, standard, deep, research, ultra], default: deep }
+                    model_override: { type: string, nullable: true, enum: [fast, big] }
+                    # kind=knowledge-front 的「AI 实时追踪」：ids 必须是 /api/arxiv/list 给过的真实编号，
+                    # 摘要在服务端从库里取（前端塞假论文这条路是堵死的），最多取前 8 条
+                    track:
+                      type: object
+                      properties:
+                        cat: { type: string }
+                        ids: { type: array, maxItems: 8, items: { type: string } }
+                    # kind=inspiration 的「深挖这一条」：把卡片的方向对象原样传回。
+                    # job.kind 仍是 inspiration（否则任务中心会裂成两栏），但服务端按
+                    # DRILL_PLAN 走 attach→reason→export（无 format/audit），预算档改用
+                    # inspiration-drill，产物改名 inspiration-drill.md。非对象一律 422。
+                    drill:
+                      type: object
+                      properties:
+                        discipline: { type: string }
+                        hook: { type: string }
+                        motivation: { type: string }
+                        method: { type: string }
+                        validation: { type: string }
+                        risk: { type: string }
+                        odds: { type: integer, minimum: 1, maximum: 5 }
                     # kind=chat 且 module=figure 时走「科研绘图」四步计划：
                     # attach → intent → reason → image。intent 节点让模型只输出
                     # {"action":"generate_image|diagram|plot_data|plot_surface_3d|advise","prompt":"英文描述词","caption":"中文说明"}，
@@ -368,7 +400,7 @@ paths:
                     title: { type: string, maxLength: 120, default: "" }
       responses:
         "200": { description: "{id, budget_seconds}：budget_seconds = 该任务 kinds/module 对应的整任务熔断预算，前端据此设超时" }
-        "422": { description: module/level/model_override/file_ids 非法，kind=image 时 prompt 少于 2 字，或 kind=dataflow 时缺 file_id / chart_type 不在 line|bar|scatter|pie }
+        "422": { description: module/level/model_override/file_ids 非法，kind=image 时 prompt 少于 2 字，kind=inspiration 时 drill 不是对象，或 kind=dataflow 时缺 file_id / chart_type 不在 line|bar|scatter|pie }
   /api/jobs/{id}/events:
     get:
       summary: SSE 事件流（?from_seq=N 续传，支持断线重连）

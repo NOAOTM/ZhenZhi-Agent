@@ -8,7 +8,7 @@ import ReasoningDropdown from '../ReasoningDropdown';
 import TaskProgressPanel from '../TaskProgressPanel';
 import { Icon } from '../Icons';
 
-type SkillKind = 'lit-guide' | 'knowledge-front' | 'food' | 'inspiration';
+type SkillKind = 'lit-guide' | 'knowledge-front' | 'food';
 
 const CFG: Record<SkillKind, {
   title: string; desc: string; mode: 'doc' | 'topic';
@@ -28,11 +28,6 @@ const CFG: Record<SkillKind, {
     title: '美食推荐', mode: 'topic',
     desc: '告诉它你的口味、预算或场景，给出可操作的美食推荐。推荐基于模型知识，营业信息请以实际为准。',
     topicLabel: '口味 / 场景', topicPh: '例如：学校附近，人均 30 元，想吃辣', extraPh: '补充要求（可选）：不要香菜……',
-  },
-  inspiration: {
-    title: '灵感前沿', mode: 'topic',
-    desc: '围绕你的课题生成 5 个可落地的研究灵感，含动机、思路与验证方式。',
-    topicLabel: '课题 / 方向', topicPh: '例如：基于深度学习的古籍文字识别', extraPh: '补充要求（可选）：偏向低成本可复现的方案……',
   },
 };
 

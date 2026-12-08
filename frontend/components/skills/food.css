@@ -42,6 +42,8 @@
   gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
 }
 .food-chips-left, .food-chips-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* AI 推荐的依据附件：夹在筛选行与任务状态之间，深色宿主由 fileAttach.css 的变量覆盖接管 */
+.food-attach { margin: -4px 0 14px; }
 .food-chip {
   border: 1px solid var(--f-border); background: var(--f-surface); color: var(--f-sub);
   border-radius: 999px; padding: 5px 14px; font-size: 13px; font-family: inherit;

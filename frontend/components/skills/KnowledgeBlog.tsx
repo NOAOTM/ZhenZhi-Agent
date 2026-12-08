@@ -11,6 +11,7 @@ import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
 import { Icon } from '../Icons';
 import BlogMarkdown from './blogMarkdown';
+import FileAttach from './FileAttach';
 import './blog.css';
 
 /* ── 知识前沿：期刊门户 ───────────────────────────────────────────────────────
@@ -166,6 +167,8 @@ export default function KnowledgeBlog() {
   const [trackOpen, setTrackOpen] = useState(false);
   const [topic, setTopic] = useState('');
   const [extra, setExtra] = useState('');
+  // 主题解读的依据附件（文献库 file_id）：正文不进前端，服务端自己抽片段
+  const [fileIds, setFileIds] = useState<string[]>([]);
   const [trackNote, setTrackNote] = useState('');
   const [level, setLevel] = useState('deep');
   const [formError, setFormError] = useState<string | null>(null);
@@ -424,8 +427,8 @@ export default function KnowledgeBlog() {
 
   const submitTopic = useCallback(() => {
     if (!topic.trim()) { setFormError('请先填写「研究方向」，例如：钙钛矿太阳能电池的界面钝化策略。'); return; }
-    void launch({ topic: topic.trim(), extra, level, model_override: modelOf() });
-  }, [topic, extra, level, modelOf, launch]);
+    void launch({ topic: topic.trim(), extra, level, file_ids: fileIds, model_override: modelOf() });
+  }, [topic, extra, level, fileIds, modelOf, launch]);
 
   const submitTrack = useCallback(() => {
     if (!selected.length) { setFormError(`请先在本期目次里勾选要追踪的条目（1–${MAX_TRACK} 篇）。`); return; }
@@ -439,8 +442,13 @@ export default function KnowledgeBlog() {
       void launch({ track: p.track, topic: p.topic ?? '', level: p.level ?? level, model_override: p.model_override ?? modelOf() });
       return;
     }
-    void launch({ topic: p.topic ?? topic, extra: p.extra ?? extra, level: p.level ?? level, model_override: p.model_override ?? modelOf() });
-  }, [job, topic, extra, level, modelOf, launch]);
+    // 重试沿用上一次任务真正提交过的依据附件，而不是当前勾选框的状态
+    void launch({
+      topic: p.topic ?? topic, extra: p.extra ?? extra, level: p.level ?? level,
+      file_ids: Array.isArray(p.file_ids) ? p.file_ids : fileIds,
+      model_override: p.model_override ?? modelOf(),
+    });
+  }, [job, topic, extra, level, fileIds, modelOf, launch]);
 
   const pickedItems = useMemo(
     () => selected
@@ -872,12 +880,15 @@ export default function KnowledgeBlog() {
             value={extra}
             onChange={e => setExtra(e.target.value)}
           />
+          <div className="blog-field-label">依据附件（可选）</div>
+          <FileAttach fileIds={fileIds} onChange={setFileIds} compact />
           <div className="blog-modal-toolbar">
             <ReasoningDropdown level={level} onChange={setLevel} />
             <span className="blog-model-hint">模型：{modelHint(modelOverride)}</span>
           </div>
           <div className="blog-notice">
-            主题模式按模型自身知识撰写专栏；要依据本周真实投稿写作，请在目次里勾选条目后用「AI 追踪」。
+            主题模式默认按模型自身知识撰写专栏；勾了依据附件则只引用服务端抽出的片段。
+            要依据本周真实投稿写作，请在目次里勾选条目后用「AI 追踪」。
           </div>
           {formError && <div className="blog-error">{formError}</div>}
           <div className="blog-modal-foot">

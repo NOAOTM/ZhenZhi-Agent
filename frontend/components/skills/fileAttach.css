@@ -1,0 +1,111 @@
+/* 依据附件选择器：知识前沿/美食/灵感三个宿主共用一套结构，配色全走 --fa-* 变量。
+   浅色是默认值，深色宿主（美食板块）在自己的根类上覆盖变量即可，不另写一份组件。 */
+.fa-root {
+  --fa-bg: #fff;
+  --fa-line: #d8dde5;
+  --fa-text: #1c2433;
+  --fa-muted: #6b7686;
+  --fa-hover: #f7f9fb;
+  --fa-chip-bg: #eef2f9;
+  --fa-chip-line: #dbe3f0;
+  --fa-chip-text: #1b3a6b;
+  --fa-note-bg: #f5f7fa;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 美食板块深色底：只换颜色，结构一字不动 */
+.food-root .fa-root {
+  --fa-bg: #17171c;
+  --fa-line: #2a2a33;
+  --fa-text: #f2f2f5;
+  --fa-muted: #a0a0ab;
+  --fa-hover: #1e1e25;
+  --fa-chip-bg: #1e1e25;
+  --fa-chip-line: #2a2a33;
+  --fa-chip-text: #f2f2f5;
+  --fa-note-bg: #14141a;
+}
+
+.fa-root .fa-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+.fa-root .fa-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  background: var(--fa-bg);
+  color: var(--fa-text);
+  border: 1px solid var(--fa-line);
+  border-radius: var(--radius-sm);
+  padding: 6px 11px;
+  font-size: var(--fs-sm);
+  font-family: inherit;
+}
+.fa-root .fa-btn:hover:not(:disabled) { border-color: var(--fa-muted); background: var(--fa-hover); }
+.fa-root .fa-btn:disabled { opacity: .55; cursor: default; }
+.fa-root .fa-btn-mini { padding: 4px 9px; font-size: var(--fs-xs); }
+.fa-root .fa-btn .fa-up { transform: rotate(180deg); }
+.fa-root .fa-hint { font-size: var(--fs-xs); color: var(--fa-muted); }
+
+.fa-root .fa-panel {
+  border: 1px solid var(--fa-line);
+  border-radius: var(--radius-md);
+  background: var(--fa-bg);
+  padding: var(--space-3);
+  box-shadow: 0 8px 22px rgba(10, 15, 25, .12);
+}
+.fa-root .fa-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--fa-muted);
+  margin-bottom: var(--space-2);
+}
+.fa-root .fa-empty { margin: 0; font-size: var(--fs-sm); color: var(--fa-muted); }
+.fa-root .fa-list { list-style: none; margin: 0; padding: 0; max-height: 230px; overflow: auto; }
+.fa-root .fa-list label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 4px;
+  font-size: var(--fs-sm);
+  color: var(--fa-text);
+  border-bottom: 1px solid var(--fa-line);
+  cursor: pointer;
+}
+.fa-root .fa-list label.is-dim { opacity: .5; cursor: not-allowed; }
+.fa-root .fa-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fa-root .fa-list em {
+  font-style: normal;
+  font-size: 10px;
+  letter-spacing: .04em;
+  color: var(--fa-muted);
+  flex-shrink: 0;
+}
+.fa-root .fa-note {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-xs);
+  color: var(--fa-muted);
+  background: var(--fa-note-bg);
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+}
+.fa-root .fa-attached { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.fa-root .fa-chip {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--fa-chip-text);
+  background: var(--fa-chip-bg);
+  border: 1px solid var(--fa-chip-line);
+  border-radius: var(--radius-pill);
+  padding: 2px 9px;
+}
+.fa-root .fa-notice { font-size: var(--fs-xs); color: var(--fa-muted); }

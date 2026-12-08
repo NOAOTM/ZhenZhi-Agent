@@ -317,6 +317,8 @@ export interface JobStatusInfo {
   /** 后端该任务实际采用的墙上预算（秒），用于前端熔断与进度面板提示 */
   budget_seconds?: number | null;
   content_chars?: number | null;
+  /** 终态任务才回：整段正文（最多 CONTENT_SNAPSHOT_CAP 字），刷新后靠它还原卡片与报告 */
+  content?: string | null;
   /** DataFlow 任务的思考协议快照（backend fold_thinking 的原样输出），老 kind 不带。
    *  结构见 lib/thinking.ts 的 ThinkGraph；这里保持松类型以免 api ↔ thinking 互相引用。 */
   thinking?: Record<string, unknown> | null;
@@ -366,7 +368,17 @@ export async function fetchJobStatus(id: string): Promise<JobStatusInfo> {
   return jsonOrThrow(await fetch(`${API_BASE}/api/jobs/${id}/status`, { cache: 'no-store' }));
 }
 
-export async function fetchJobs(status?: JobStatus, kind?: JobKind, limit?: number): Promise<{ id: string; kind: JobKind; status: JobStatus }[]> {
+/** `/api/jobs` 的列表行：后端本来就返回 payload 与时间戳，之前只是没写进类型 */
+export interface JobSummary {
+  id: string;
+  kind: JobKind;
+  status: JobStatus;
+  payload?: Record<string, unknown>;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export async function fetchJobs(status?: JobStatus, kind?: JobKind, limit?: number): Promise<JobSummary[]> {
   const p = new URLSearchParams();
   if (status) p.set('status', status);
   if (kind) p.set('kind', kind);

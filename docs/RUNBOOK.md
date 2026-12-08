@@ -137,6 +137,13 @@ curl -s localhost:8100/health | python -m json.tool
 | 扫描件 PDF 在阅读面板里一片空白 | `GET /api/files/{id}/text` 的 `notice` | 抽不出文本时 `text=""` 是**如实结果**，面板应显示「该文件尚未解析出文本…请用 PDF 原样预览阅读」+「改看 PDF 原件」。直接渲染空白才是不诚实 |
 | 阅读面板左侧 iframe 一点就下载 | `/api/files/{id}/view` 的 `content-disposition` | 必须是 `inline`。用 `/download` 那条路由填 iframe 就会变成下载，属主校验两边是同一条 `_own_file`，别为省事先给 iframe 指到 `/download` |
 | 学术检索那栏一片白 | 浏览器控制台里 chongbuluo 域名的响应头 | 站方是否允许内嵌我们看不见（跨域），所以 8 秒没确认加载就提示「可能是站方禁止内嵌」+ 新窗口打开，绝不说成「加载失败」也绝不假装加载好了 |
+| 灵感前沿五条方向看着都一样（全是「用 XX 模型做 Y」） | 该任务正文的 `discipline` 字段有无重复 | 契约写在 `SKILL_SYSTEM["inspiration"]`：五个母学科必须互不相同。删这段措辞 = 模块退化成同质建议。用户侧的补救是点「换一批学科」，它会把本轮学科写进 `extra` 要求避开 |
+| 灵感前沿卡片全空、只剩「（模型未给出卖点）」 | 后端日志有没有「模型未输出结构化列表，正在用格式化模型按 schema 补全 JSON」 | 说明模型没吐 ```json 围栏，`format` 节点在补。补完仍不合法才报「模型返回格式异常」。前端此时会显示 `parseError` 提示并保留原始正文导出，别把它当成模型没跑 |
+| 深挖档右侧没有进度条 / 卡片挤成一团 | 该 job 的 `kind` 是否仍是 `inspiration` | 深挖**不换 kind**（换了任务中心就裂成两栏），只把步骤表换成 `DRILL_PLAN`（attach→reason→export，无 format/audit）。产物名是 `inspiration-drill.md`，与整批的 `inspiration.md` 区分 |
+| 灵感前沿深挖任务被判 timeout，但后端还在正常输出 | `budget_kind("inspiration", payload)` 是否返回 `inspiration-drill` | 三张表（`STEP_PLANS` / `node_timeouts` / `job_budget`）各写各的，漂一个名字看门狗就按整档预算放行或按缺省误杀。`test_every_step_id_has_a_node_timeout` 与 `test_drill_uses_its_own_budget_but_keeps_its_kind` 是这道闸门 |
+| 勾了附件但回答里毫无文档痕迹 | 事件流里有没有 `attach` 步骤与那条 notice | 两条诚实路径：抽到正文 → 系统提示词尾部追加「一律以摘录为准 / 摘录未提供的写『附件未提供』」；抽不出 → 只发 notice「本次回答不含文档依据」且**不加**那句话。两者都没有才是附件没传上来（检查 `file_ids` 是否 ≤5 且属于当前用户） |
+| 附件选择器里某一行是灰的 | `GET /api/files` 的 `index_status` 与扩展名 | 不可检索的文件（图片/扫描件/不支持格式）如实标「不可检索」，不让用户勾了才发现没内容。任意类型都能上传，能否抽正文以后端解析结果为准 |
+| 灵感卡片「复制」按钮点了没反应 | 是不是用 `http://局域网IP` 打开的 | 非安全上下文里 `navigator.clipboard` 会被浏览器拒绝，这时前端明说「浏览器拒绝了剪贴板写入，请改用『下载这条』」，不假装复制成功。要剪贴板就走 `localhost` 或 HTTPS |
 
 ## 5 离线复现（不用启服务）
 

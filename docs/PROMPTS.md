@@ -77,10 +77,36 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
 `reflect` 的 `section` 必须落在 `SECTION_TITLES` 里，否则视为无效结论不补写；
 `need_rewrite=false` 是**期望结果**——补写要多花一次模型调用，不值得就别花。
 
-## 5 改模板时的检查清单
+## 5 主题板块的提示词（知识前沿 / 美食推荐 / 灵感前沿）
+
+这三块 + `lit-guide` 的提示词不在 `prompts.py`，而是 [backend/app/jobs.py](file:///D:/Backup/Python/Competition/backend/app/jobs.py)
+顶部的四张表——它们与 `run_doc` 的执行计划绑在一起，拆开会漂：
+
+| 表 | 作用 | 关键点 |
+|---|---|---|
+| `SKILL_SYSTEM[kind]` | 主题模式的系统提示词 | 灵感前沿写死了「五个方向母学科必须互不相同」「禁止两条落在同一母学科」「『用深度学习做 X』不算灵感」——把这条删了，模块就退化成一堆同质建议 |
+| `SKILL_TRACK[kind]` | 知识前沿「AI 实时追踪」：只许依据服务端取到的 arXiv 条目 | 素材在服务端落地，客户端改不动 |
+| `SKILL_DRILL[kind]` | 灵感前沿「深挖这一条」：从发散改为收敛 | 七段固定小标题（研究问题/最小可验证假设/数据与材料/三步走路线含止损条件/对照组与基线/最可能卡住的一环/退选题目），≤700 字，「不得假造已有数据集」 |
+| `STRUCTURED[kind]` | `(key, json_schema, 补全提示词)`：正文散文 + 一个 ```json 围栏 | 缺围栏时另开一次 `format` 调用按 schema 补全，并把围栏**追加下发**，所以流式正文与模型原生成功逐字一致 |
+
+`STRUCTURED` 的字段名就是前端卡片读的键名（`discipline/hook/motivation/method/validation/risk/odds`），
+改一个字母整张卡就只剩占位文案——[tests/unit/test_inspiration_brainstorm.py](file:///D:/Backup/Python/Competition/tests/unit/test_inspiration_brainstorm.py)
+`test_direction_schema_matches_the_card_fields` 专门钉这条对齐。
+
+深挖档**不换 `job.kind`**（任务中心会裂成两栏），只换三样：步骤表用 `DRILL_PLAN`（无 `format`/`audit`）、
+预算档用 `inspiration-drill`、产物名 `inspiration-drill.md`。`budget_kind()` 是唯一的重键入口。
+
+附件通道的措辞也是契约的一部分：抽出摘录后系统提示词尾部追加「一律以摘录为准 / 摘录未提供的写
+「附件未提供」，不得用记忆补」，抽不出正文则**只发 notice 不加这句话**——让模型以为自己有依据更糟。
+
+## 6 改模板时的检查清单
 
 1. 动了 `SECTION_HINT` 的标题措辞 → 同步 `evidence.REF_HEADING`、`pdf_report.strip_reference_section` 的正则、前端报告渲染的分节解析；
 2. 动了 `SECTION_TITLES` 顺序 → `reflect_node` 的定位与 `PDF_REPORT.md` §2 的编号口径一起失效；
 3. 动了 `REPORT_WORDS` → 同步 `MAX_TOKENS_REPORT`，否则模型写到一半被截断；
 4. 新增长 prompt → 放 `prompts.py`，节点里只做拼装与降级；
-5. 任何模板都不得写进密钥、内部绝对路径、真实用户名（§3.3）。
+5. 任何模板都不得写进密钥、内部绝对路径、真实用户名（§3.3）；
+6. 动 `STEP_PLANS` / `DRILL_PLAN` 的步骤名 → 必须同步 `Settings.node_timeouts()` 与
+   `Settings.job_budget()`（[backend/app/config.py](file:///D:/Backup/Python/Competition/backend/app/config.py)）。
+   这是三张各写各的表，漂一个名字看门狗就按缺省算预算，会把正常在跑的任务当僵尸回收；
+   `test_every_step_id_has_a_node_timeout` 就是拦这个的。

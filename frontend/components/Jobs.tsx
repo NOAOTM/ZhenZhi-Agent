@@ -269,6 +269,9 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
           steps: j.steps.length ? j.steps : (st.steps || []).map(s => ({ ...s, startedAt: null })),
           progress: st.progress || j.progress,
           artifacts: j.artifacts.length ? j.artifacts : (st.artifacts || []),
+          // 终态任务下面立刻 stop()，SSE 重放很可能一个字都没到；正文只能从快照取。
+          // 取更长的那份：重放已经攒了一半时不能被更短的快照覆盖掉。
+          content: (st.content && st.content.length >= j.content.length) ? st.content : j.content,
           thinking: j.thinking || thinkingFromSnapshot(st.thinking) || null,
           error: j.error || st.error || null,
         }));

@@ -12,6 +12,7 @@ import Library from '@/components/skills/Library';
 import TodayClass from '@/components/skills/TodayClass';
 import KnowledgeBlog from '@/components/skills/KnowledgeBlog';
 import FoodFeed from '@/components/skills/FoodFeed';
+import InspirationLab from '@/components/skills/InspirationLab';
 import ImageStudio from '@/components/skills/ImageStudio';
 import Surface3D from '@/components/skills/Surface3D';
 
@@ -28,7 +29,7 @@ export default function SkillPage() {
     case 'lit-guide': return <SkillRunner kind="lit-guide" />;
     case 'knowledge-front': return <KnowledgeBlog />;
     case 'food': return <FoodFeed />;
-    case 'inspiration': return <SkillRunner kind="inspiration" />;
+    case 'inspiration': return <InspirationLab />;
     case 'data-chart': return <DataChart />;
     case 'library': return <Library />;
     case 'today-class': return <TodayClass />;

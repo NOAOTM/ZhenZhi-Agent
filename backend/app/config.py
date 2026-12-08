@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     excel_native_types: bool = False
     # 深度分析链路：plan/section/reflect 三个新节点的开关（fast = 完全等于升级前的五节点）
     research_mode: str = "deep"
+    # 报告骨架：reviewer = 顶刊审稿人三段式（核心痛点与流派对立 / 方法论批判 / 未来演进）；
+    # classic = 升级前的文献总结四段，逐字回滚用的就是它
+    research_report_style: str = "reviewer"
     # 子问题数量硬上限：每多一个子问题就多一次检索 + 一次小模型调用，8G 机器上很贵
     research_max_subquestions: int = 3
     # 反思补写的轮数上限（0 = 不反思）。只允许 0 或 1：再多轮就是拿用户的机器赌气
@@ -223,6 +226,9 @@ class Settings(BaseSettings):
             errors.append("TAVILY_RAW_CONTENT_CHARS 不得为负（0 = 只留摘要不取原文）")
         if self.research_mode not in ("deep", "fast"):
             errors.append("RESEARCH_MODE 必须为 deep|fast（fast 完全等于升级前的五节点链路）")
+        if self.research_report_style not in ("reviewer", "classic"):
+            errors.append("RESEARCH_REPORT_STYLE 必须为 reviewer|classic"
+                          "（classic = 升级前的文献总结四段骨架）")
         if not 1 <= self.research_max_subquestions <= 5:
             errors.append("RESEARCH_MAX_SUBQUESTIONS 必须在 1~5 之间（每个子问题都要多跑一次检索）")
         if not 0 <= self.research_reflect_rounds <= 1:

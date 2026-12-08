@@ -15,6 +15,9 @@ from app.agent import research_graph as rg
 
 class Settings:
     research_mode = "deep"
+    # 这份替身报告写的是四段文献总结的标题，所以整条链路钉在 classic 骨架上；
+    # 默认的 reviewer 三段骨架由 test_reviewer_style_... 单独覆盖。
+    research_report_style = "classic"
     research_max_subquestions = 3
     research_reflect_rounds = 1
     max_tokens_report = 1200
@@ -50,7 +53,8 @@ MERMAID = "flowchart TD\n  A[输入] --> B[模型]\n  B --> C[结论]\n  C --> D
 def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """把图的外部依赖全部换成可控替身。"""
     box: dict[str, Any] = {"search": [], "chat": [], "stream": [], "emitted": [],
-                           "artifacts": [], "cancel": False, "pdf_raises": None}
+                           "artifacts": [], "cancel": False, "pdf_raises": None,
+                           "streamed": []}
 
     async def fake_search(q: str) -> dict:
         box["search"].append(q)
@@ -74,6 +78,7 @@ def env(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     async def fake_stream(task: str, messages: list, level: str, override: Any,
                           tr: Any, **kw: Any) -> tuple[str, str, str, str]:
         box["stream"].append(task)
+        box["streamed"].append((task, messages))
         if task == "reflect":
             return "前提 → $E = mc^2$ → 证据 [1]。", "", "fake", "ok"
         return REPORT, "", "fake-model", "ok"
@@ -120,9 +125,12 @@ async def _empty_coro() -> str:
     return ""
 
 
-def ctx_of(box: dict, mode: str = "deep", state: dict | None = None) -> rg.RunCtx:
+def ctx_of(box: dict, mode: str = "deep", state: dict | None = None,
+           style: str | None = None) -> rg.RunCtx:
     s = Settings()
     s.research_mode = mode
+    if style:
+        s.research_report_style = style
     return rg.RunCtx(jid="j-1", tr=_Tracker(), service=box["service"], settings=s, uid="u-1",
                      stream=box["stream_fn"], emit=lambda ev: box["emitted"].append(ev),
                      state=dict({"query": "主问题", "file_ids": ["f-1"]}, **(state or {})))
@@ -163,6 +171,24 @@ async def test_deep_chain_produces_a_full_deliverable(env) -> None:
     assert st["citations"]["ok"] is True
     assert st["evidence"][0]["id"] == "E1"
     assert "$E = mc^2$" in st["markdown"], "deep 档应当真的把弱节补写进去"
+
+
+async def test_reviewer_skeleton_reaches_the_model(env) -> None:
+    """默认档（reviewer）必须真的把三段审稿骨架发给模型——只改常量不改调用点是假升级。"""
+    await rg.run_research(ctx_of(env, "deep", style="reviewer"))
+    reason = [(t, m) for t, m in env["streamed"] if t == "reason"]
+    assert reason, "reason 节点没被调用"
+    system, user = reason[0][1][0]["content"], reason[0][1][1]["content"]
+    assert "## 一、核心痛点与流派对立" in system and "## 二、方法论批判" in system
+    assert "## 三、未来演进" in system and "## 一、文献核心结论" not in system
+    assert "交叉对比" in system, "审稿人版要求拿检索来源与材料对撞"
+    assert "联网检索结果" in user, "喂给模型的材料一个字都不能少"
+
+
+async def test_classic_style_still_sends_the_pre_upgrade_skeleton(env) -> None:
+    await rg.run_research(ctx_of(env, "fast", style="classic"))
+    system = [m for t, m in env["streamed"] if t == "reason"][0][0]["content"]
+    assert "## 四、局限与可拓展方向" in system and "核心痛点" not in system
 
 
 async def test_fast_chain_is_the_pre_upgrade_five_nodes(env) -> None:

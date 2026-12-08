@@ -200,6 +200,7 @@ async def health():
                    "image": image_gen.status(),
                    "excel": storage.excel_settings(),
                    "research": {"mode": settings.research_mode,
+                                "report_style": settings.research_report_style,
                                 "subquestions": settings.research_max_subquestions,
                                 "reflect_rounds": settings.research_reflect_rounds},
                    "surface3d": plot_3d.status(),

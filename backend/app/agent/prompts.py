@@ -4,9 +4,10 @@
 deep 模式还要再加拆题、分节补写、自查三段。集中在这里，模板与编排分离，
 改措辞不用碰图，改图不用读 prompt。
 
-红线：`fast` 档的输出必须与升级前**逐字一致**。所以 `ANALYZE_SYSTEM` /
-`DIAGRAM_SYSTEM` / `SECTION_HINT` 是从 `research_graph.py` 原样搬来的，
-连标点与换行都没动；新增段只服务 `deep` 档。
+红线：`RESEARCH_REPORT_STYLE=classic` 档的输出必须与升级前**逐字一致**。所以 `ANALYZE_SYSTEM` /
+`DIAGRAM_SYSTEM` / `SECTION_HINT` 是从 `research_graph.py` 原样搬来的，连标点与换行都没动。
+默认档是 `reviewer`（顶刊审稿人三段式）：它只替换系统提示词与分节标题，用户消息的拼装顺序、
+截断长度与 classic 逐字相同，两套骨架共用同一批调用函数，不存在"另一条链路"。
 """
 from __future__ import annotations
 
@@ -35,6 +36,60 @@ SECTION_TITLES = (
     "三、与相关工作的关系",
     "四、局限与可拓展方向",
 )
+
+# ── 顶刊审稿人口径（RESEARCH_REPORT_STYLE=reviewer，默认）─────────────────────
+# 原来的四段是「文献总结」：读完只知道别人做了什么。审稿人口径逼它回答三个
+# 更能拿去写 proposal 的问题——这个领域在争什么、这套方法的要害在哪、接下来三年
+# 谁会怎么做。三段是硬约束，缺一即判不合格重写。
+REVIEW_HINT = (
+    "## 一、核心痛点与流派对立\n"
+    "## 二、方法论批判\n"
+    "## 三、未来演进\n"
+    "## 参考文献")
+
+REVIEW_TITLES = (
+    "一、核心痛点与流派对立",
+    "二、方法论批判",
+    "三、未来演进",
+)
+
+REVIEW_SYSTEM = (
+    "你是《Nature》/《Science》级别的资深审稿人，正在为一份研究材料写审稿意见（referee report），"
+    "不是文献综述，也不是内容摘要。严格使用如下四个二级标题、顺序与措辞不得更改：\n"
+    f"{REVIEW_HINT}\n"
+    "硬性要求：\n"
+    f"1) 全文正文不超过 {REPORT_WORDS} 字（不含标题与参考文献）：只输出审稿判断，"
+    "不复述原文段落，每节 3-6 句。\n"
+    "2) 第一章写「谁在反对谁」：指出这份材料想解决的核心痛点是什么、学界分成哪几个对立流派"
+    "（各方的主张与代表路线要能落到检索来源或材料里的具体对象上），"
+    "并说明本文站在哪一方、它真正推进了哪一步。只写「该方法受到广泛关注」视为不合格。\n"
+    "3) 第二章做方法论批判，这是审稿意见的主战场。按「假设是否成立 → 关键步骤是否可复现 → "
+    "对照是否公平 → 指标是否撑得住结论」四问逐条过，指出最致命的一条并说明它会怎样改变结论。"
+    "关键公式用 $...$ 行内 LaTeX。材料没给的实验条件、样本量、基线，就写「材料未提供，无法判断」，"
+    "不得编造作者、年份、DOI、数值。\n"
+    "4) 必须交叉对比外部文献：第三章之前，把材料的主张与「联网检索结果」逐条对照，"
+    "点名写出与它冲突或互相印证的来源编号（如 [3][5]）。检索结果与材料说法矛盾时，"
+    "以矛盾为主线写下去，不许为了好看抹平分歧；没有可对照的检索来源就写「缺少外部交叉证据」。\n"
+    "5) 第三章写「未来演进」：给出 2-3 条可证伪的下一步（谁在什么条件下会做出什么结果、"
+    "如果失败说明什么），每条都要能被一个实验或一组数据推翻，禁止「值得进一步研究」这类空话。\n"
+    "6) 参考文献章节列出全部联网检索来源（标题 + URL），文献自身的引用如原文可见则一并保留；"
+    "正文引用一律用 [1][2] 方括号编号，每个编号都要在参考文献里出现。\n"
+    "7) 口吻克制、具体、敢下判断；一次性写完，不要输出「由于篇幅限制…」之类的中断说明。")
+
+#: 两套骨架共用一个表，research_graph 只认 settings.research_report_style 这一个字符串。
+REPORT_STYLES = {
+    "classic": (SECTION_HINT, SECTION_TITLES, "ANALYZE"),
+    "reviewer": (REVIEW_HINT, REVIEW_TITLES, "REVIEW"),
+}
+
+
+def report_style(name: str) -> tuple[str, tuple[str, ...], str]:
+    """取骨架：未知值一律回落 reviewer，但绝不回落成「没有标题」——标题丢了 PDF 就没法分节。"""
+    return REPORT_STYLES.get(name, REPORT_STYLES["reviewer"])
+
+
+def section_titles(name: str) -> tuple[str, ...]:
+    return report_style(name)[1]
 
 ANALYZE_SYSTEM = (
     "你是资深科研文献分析师。基于给定材料撰写一份可直接交付的中文科研报告，"
@@ -88,15 +143,20 @@ REFLECT_SYSTEM = (
     "补写要多花一次模型调用，不值得就别花。\n"
     "4) 不得输出章节列表之外的名字，不得编造新的数值或结论。")
 
-SECTION_SYSTEM = (
-    "你是科研报告补写器。只重写指定的一节，其余章节一字不动。\n"
-    "规则：\n"
-    f"1) 输出不超过 {int(REPORT_WORDS / len(SECTION_TITLES)) + 4} 字的纯正文，"
-    "不要输出章节标题、不要 Markdown 标题、不要解释。\n"
-    "2) 必须用上给定证据里的对象、方法名或数值；证据没有的信息写"
-    "「原文与检索结果未提供」，禁止编造作者、年份、DOI、数值。\n"
-    "3) 引用来源沿用 [1][2] 方括号编号，编号必须落在给出的来源清单范围内。\n"
-    "4) 口吻与前文一致，克制、具体，不复述原文段落。")
+def _section_system(titles: tuple[str, ...]) -> str:
+    """补写器的字数跟着骨架走：三段版每段该写的字数比四段版多，写死就把审稿意见截短了。"""
+    return (
+        "你是科研报告补写器。只重写指定的一节，其余章节一字不动。\n"
+        "规则：\n"
+        f"1) 输出不超过 {int(REPORT_WORDS / len(titles)) + 4} 字的纯正文，"
+        "不要输出章节标题、不要 Markdown 标题、不要解释。\n"
+        "2) 必须用上给定证据里的对象、方法名或数值；证据没有的信息写"
+        "「原文与检索结果未提供」，禁止编造作者、年份、DOI、数值。\n"
+        "3) 引用来源沿用 [1][2] 方括号编号，编号必须落在给出的来源清单范围内。\n"
+        "4) 口吻与前文一致，克制、具体，不复述原文段落。")
+
+
+SECTION_SYSTEM = _section_system(SECTION_TITLES)
 
 
 def plan_messages(query: str, file_names: list[str], limit: int) -> list[dict]:
@@ -107,49 +167,57 @@ def plan_messages(query: str, file_names: list[str], limit: int) -> list[dict]:
             {"role": "user", "content": user}]
 
 
-def analyze_messages(query: str, sources_block: str, literature_text: str) -> list[dict]:
-    """fast 档的主调用：与升级前 `analyze_node` 的拼装顺序、截断长度逐字一致。"""
+def analyze_messages(query: str, sources_block: str, literature_text: str,
+                     style: str = "classic") -> list[dict]:
+    """主调用：`classic` 档与升级前 `analyze_node` 的拼装顺序、截断长度逐字一致；
+    `reviewer` 档只换系统提示词的骨架，用户消息一个字节都不动。"""
     parts = [sources_block]
     parts.append("用户上传文献的相关摘录（节选，非全文）：\n\n" + literature_text
                  if literature_text else
                  "（本次没有可用文献摘录，请仅基于联网检索结果与模型知识分析，"
                  "并明确说明哪些结论缺少原文支撑。）")
     parts.append("用户的分析请求：" + (query or ""))
-    return [{"role": "system", "content": ANALYZE_SYSTEM},
+    system = REVIEW_SYSTEM if report_style(style)[2] == "REVIEW" else ANALYZE_SYSTEM
+    return [{"role": "system", "content": system},
             {"role": "user", "content": "\n\n".join(p for p in parts if p)[:INPUT_CHAR_BUDGET]}]
 
 
 def deep_analyze_messages(query: str, sources_block: str, literature_text: str,
-                          subq_block: str) -> list[dict]:
+                          subq_block: str, style: str = "classic") -> list[dict]:
     """deep 档主调用：在 fast 的基础上多一段「子问题 → 来源」映射。
 
     fast 档的正文上限是 9000 字，直接前置会把用户的原问题挤出窗口——
     所以这里把上限抬高「映射自身的长度」，保证原问题与原摘录一段不少。
     """
-    messages = analyze_messages(query, sources_block, literature_text)
+    messages = analyze_messages(query, sources_block, literature_text, style)
     if subq_block:
         body = messages[1]["content"]
         messages[1]["content"] = (subq_block + "\n\n" + body)[:INPUT_CHAR_BUDGET + len(subq_block)]
     return messages
 
 
-def reflect_messages(query: str, markdown: str, source_count: int) -> list[dict]:
-    """自查：喂全文（上限 4000 字）与来源条数，让它判断哪一节最弱。"""
+def reflect_messages(query: str, markdown: str, source_count: int,
+                     style: str = "classic") -> list[dict]:
+    """自查：喂全文（上限 4000 字）与来源条数，让它判断哪一节最弱。
+
+    章节列表必须跟着骨架走——审稿人版只有三段，还拿四段的老列表去找「最弱的一节」
+    就会定位不到，reflect 白跑一次调用。
+    """
     user = (f"研究问题：{query[:200]}\n"
             f"可用联网来源：{source_count} 条\n"
-            f"章节列表：{' / '.join(SECTION_TITLES)}\n\n"
+            f"章节列表：{' / '.join(section_titles(style))}\n\n"
             f"报告全文：\n{markdown[:4000]}")
     return [{"role": "system", "content": REFLECT_SYSTEM}, {"role": "user", "content": user}]
 
 
 def section_messages(query: str, section: str, sources_block: str,
-                     evidence: str, weakness: str) -> list[dict]:
+                     evidence: str, weakness: str, style: str = "classic") -> list[dict]:
     """定向补写：只给这一节需要的材料，别把整份报告再喂一遍。"""
     lead = f"检索到的证据：\n{evidence[:2500]}\n\n" if evidence else ""
     user = (f"要重写的章节：{section}\n"
             f"上一版的问题：{weakness[:200] or '证据不足'}\n\n"
             f"{lead}{sources_block}\n\n研究问题：{query[:300]}")
-    return [{"role": "system", "content": SECTION_SYSTEM},
+    return [{"role": "system", "content": _section_system(section_titles(style))},
             {"role": "user", "content": user[:7000]}]
 
 

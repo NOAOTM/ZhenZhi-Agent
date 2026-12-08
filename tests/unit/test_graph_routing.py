@@ -18,8 +18,12 @@ from app.agent import research_graph as rg
 class FakeSettings:
     """只放图会用到的字段；缺一个就是测试该改，而不是让产品代码去 getattr 兜底。"""
 
-    def __init__(self, mode: str = "fast", subquestions: int = 3, reflect: int = 1) -> None:
+    def __init__(self, mode: str = "fast", subquestions: int = 3, reflect: int = 1,
+                 style: str = "classic") -> None:
+        # 这批老用例是围绕四段文献总结骨架写的，所以显式钉 classic；
+        # 生产默认已经是 reviewer（三段审稿人），由下面的用例专门覆盖。
         self.research_mode = mode
+        self.research_report_style = style
         self.research_max_subquestions = subquestions
         self.research_reflect_rounds = reflect
         self.max_tokens_report = 1200
@@ -87,10 +91,11 @@ class FakeStream:
 
 
 def make_ctx(state: dict | None = None, mode: str = "deep", service: Any = None,
-             stream: Any = None, settings: FakeSettings | None = None) -> rg.RunCtx:
+             stream: Any = None, settings: FakeSettings | None = None,
+             style: str = "classic") -> rg.RunCtx:
     tr = FakeTracker()
     return rg.RunCtx(jid="j-1", tr=tr, service=service or FakeService(),
-                     settings=settings or FakeSettings(mode), uid="u-1", level="deep",
+                     settings=settings or FakeSettings(mode, style=style), uid="u-1", level="deep",
                      stream=stream or FakeStream(), emit=lambda ev: tr.emits.append(ev),
                      state=dict(state or {}))
 
@@ -370,6 +375,49 @@ async def test_search_node_respects_web_preference(
     await rg.search_node(ctx)
     assert ctx.state["sources"] == []
     assert "研究偏好" in ctx.state["error"]
+
+
+REVIEW_MD = "\n\n".join([
+    "# 审稿意见",
+    "## 一、核心痛点与流派对立",
+    "站在扩散派一边 [1]。",
+    "## 二、方法论批判",
+    "只有结论没有对照。",
+    "## 参考文献",
+    "- https://a.dev",
+])
+
+
+def test_reviewer_is_the_default_skeleton_and_classic_stays_untouched() -> None:
+    """默认档换骨架，但 classic 的对象与文字必须一个字节都没动——那是逐字回滚的依据。"""
+    classic = prompts.analyze_messages("q", "SOURCES", "LIT")
+    reviewer = prompts.analyze_messages("q", "SOURCES", "LIT", "reviewer")
+    assert reviewer[0]["content"] is prompts.REVIEW_SYSTEM
+    assert classic[0]["content"] is prompts.ANALYZE_SYSTEM
+    assert reviewer[1]["content"] == classic[1]["content"], "只该换骨架，不该动喂给模型的材料"
+    for h in ["## 一、核心痛点与流派对立", "## 二、方法论批判", "## 三、未来演进", "## 参考文献"]:
+        assert h in prompts.REVIEW_SYSTEM
+    assert "交叉对比" in prompts.REVIEW_SYSTEM, "审稿人版必须逼它拿检索来源对撞材料"
+    assert prompts.section_titles("reviewer") == prompts.REVIEW_TITLES
+    assert prompts.section_titles("classic") == prompts.SECTION_TITLES
+    assert prompts.section_titles("随便写的") == prompts.REVIEW_TITLES, "未知值回落默认档而不是没标题"
+    assert "不是文献综述" in prompts.REVIEW_SYSTEM, "口径是审稿意见，不是内容摘要"
+
+
+async def test_reflect_node_matches_reviewer_headings() -> None:
+    """骨架换成三段后，reflect 必须拿三段的标题去找弱节；沿用老列表会永远定位不到。"""
+    svc = FakeService({"reflect": json.dumps({"section": "二、方法论批判",
+                                              "weakness": "缺公平对照",
+                                              "need_rewrite": True})})
+    stream = FakeStream("补写：对照组用了弱基线，结论会被推翻。")
+    ctx = make_ctx({"query": "q", "markdown": REVIEW_MD, "sources": [{"url": "https://a.dev"}]},
+                   service=svc, stream=stream, style="reviewer")
+    await rg.reflect_node(ctx)
+    assert ctx.state["reflect"]["action"] == "rewrote"
+    assert "对照组用了弱基线" in ctx.state["markdown"]
+    assert "站在扩散派一边" in ctx.state["markdown"], "其它章节必须原样保留"
+    system = stream.calls[0][1][0]["content"]
+    assert "337 字" in system, "三段骨架下每段的字数预算要跟着段数走"
 
 
 async def test_reflect_node_rewrites_only_the_weak_section() -> None:

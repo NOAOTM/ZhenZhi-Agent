@@ -331,18 +331,25 @@ def _sources_block(sources: list[dict]) -> str:
     return evidence.sources_block(sources)
 
 
+def _report_style(ctx: RunCtx) -> str:
+    """报告骨架：默认审稿人三段式，classic 用于逐字回滚。ctx.settings 可能为 None（离线复现）。"""
+    return getattr(ctx.settings, "research_report_style", "reviewer") or "reviewer"
+
+
 def _reason_messages(ctx: RunCtx) -> list[dict]:
     """拼装主调用的消息。fast 档与升级前逐字一致，deep 档才追加原文与子问题映射。"""
     st = ctx.state
     block = evidence.sources_block(st.get("sources") or [])
+    style = _report_style(ctx)
     if not _deep(ctx):
         return prompts.analyze_messages(st.get("query", ""), block,
-                                        st.get("literature_text", ""))
+                                        st.get("literature_text", ""), style)
     return prompts.deep_analyze_messages(
         st.get("query", ""), block, st.get("literature_text", ""),
         prompts.subquestion_block(st.get("subquestion_map") or {})
         + ("\n\n" + evidence.documents_block(st.get("documents") or [])
-           if st.get("documents") else ""))
+           if st.get("documents") else ""),
+        style)
 
 
 async def analyze_node(ctx: RunCtx) -> None:
@@ -454,7 +461,8 @@ async def reflect_node(ctx: RunCtx) -> None:
         res = await with_timeout(
             ctx.service.chat("reflect",
                              prompts.reflect_messages(st.get("query", ""), st["markdown"],
-                                                      len(st.get("sources") or [])),
+                                                      len(st.get("sources") or []),
+                                                      _report_style(ctx)),
                              level="instant", override="fast", num_predict=240),
             "reflect", budget)
     except asyncio.TimeoutError:
@@ -468,7 +476,7 @@ async def reflect_node(ctx: RunCtx) -> None:
         return
     data = prompts.parse_json_object(str((res or {}).get("content") or "")) or {}
     section = str(data.get("section") or "").strip()
-    matched = next((t for t in prompts.SECTION_TITLES
+    matched = next((t for t in prompts.section_titles(_report_style(ctx))
                     if t and (t in section or section in t)), "")
     if not data.get("need_rewrite") or not matched or not _section_span(st["markdown"], matched):
         st["reflect"] = {"rounds": 1, "action": "none", "section": matched,
@@ -486,7 +494,7 @@ async def reflect_node(ctx: RunCtx) -> None:
         st.get("query", ""), matched,
         evidence.sources_block(st.get("sources") or []),
         evidence.documents_block(st.get("documents") or []),
-        str(data.get("weakness") or ""))
+        str(data.get("weakness") or ""), _report_style(ctx))
     s = ctx.settings
     try:
         content, _r, _m, _st = await with_timeout(

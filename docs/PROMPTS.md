@@ -12,12 +12,18 @@
 
 | 常量 / 构造函数 | 用在哪个节点 | 模型档位 | 输出契约 | 解析失败时 |
 |---|---|---|---|---|
-| `ANALYZE_SYSTEM` + `analyze_messages()` | `reason`（fast 主调用） | 主力模型 | 五个固定二级标题的中文报告，正文 ≤1000 字 | 无降级——`reason` 是唯一致命节点 |
-| `deep_analyze_messages()` | `reason`（deep 主调用） | 主力模型 | 同上，多一段「检索分工」映射 | 同上 |
+| `REVIEW_SYSTEM` + `analyze_messages(..., "reviewer")` | `reason`（**默认档**） | 主力模型 | 顶刊审稿人意见：三段固定标题（核心痛点与流派对立 / 方法论批判 / 未来演进）+ 参考文献，正文 ≤1000 字 | 无降级——`reason` 是唯一致命节点 |
+| `ANALYZE_SYSTEM` + `analyze_messages(..., "classic")` | `reason`（`RESEARCH_REPORT_STYLE=classic`） | 主力模型 | 升级前的文献总结：五个固定二级标题，正文 ≤1000 字 | 同上 |
+| `deep_analyze_messages()` | `reason`（deep 主调用） | 主力模型 | 骨架同上，多一段「检索分工」映射 | 同上 |
 | `DIAGRAM_SYSTEM` | `diagram` | 主力模型 | 纯 Mermaid，首行 `flowchart TD`，6–10 节点、≤14 行 | `diagram_error`，正文照常交付 |
 | `PLAN_SYSTEM` + `plan_messages()` | `plan` | 小模型 | `{"subquestions": ["…"]}` | 跳过拆题，主问题自己当唯一子问题 |
 | `REFLECT_SYSTEM` + `reflect_messages()` | `reflect` | 小模型 | `{"section","weakness","need_rewrite"}` | 视为「不补写」，保留原版正文 |
-| `SECTION_SYSTEM` + `section_messages()` | `reflect`（补写那一节） | 主力模型 | ≤254 字纯正文，不带标题 | 保留原节，不覆盖成空 |
+| `_section_system(titles)` + `section_messages()` | `reflect`（补写那一节） | 主力模型 | ≤337 字纯正文（三段）/ ≤254 字（四段），不带标题 | 保留原节，不覆盖成空 |
+
+两套骨架由 `RESEARCH_REPORT_STYLE` 选择，共用同一批构造函数：`style` 只影响系统提示词与
+`section_titles()` 返回的标题列表，**用户消息的拼装顺序与截断长度逐字相同**。
+reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用老的 `SECTION_TITLES`
+会让三段版永远匹配不到标题、白花一次调用。
 
 `plan` / `reflect` 用小模型是有意的：拆题和自查都只是「一次结构化输出」，
 在 CPU 上换一次主力模型加载要花掉 1~2 分钟（`OLLAMA_MAX_LOADED_MODELS=1`，换模必然重载）。
@@ -28,7 +34,7 @@
 |---|---|---|
 | `REPORT_WORDS` | 1000 | 与 `MAX_TOKENS_REPORT=1200` 同源。7B 一轮写太多必然被 `num_ctx=4096` 截断，得到半句话 |
 | `INPUT_CHAR_BUDGET` | 9000 | 用户消息总上限，与升级前 `analyze_node` 的 `[:9000]` 一致 |
-| `SECTION_HINT` | 5 个固定标题 | 顺序与措辞参与下游解析：`strip_reference_section` 靠「参考文献」这个标题定位，`reflect` 靠它定位最弱的一节 |
+| `SECTION_HINT` / `REVIEW_HINT` | 各 4 个固定标题（含参考文献） | 顺序与措辞参与下游解析：`strip_reference_section` 靠「参考文献」这个标题定位（两套骨架都有它），`reflect` 靠 `section_titles()` 定位最弱的一节 |
 | `evidence.documents_block(per_doc=900, total=2400)` | 每条原文 900 字、合计 2400 字 | `include_raw_content` 唯一的出口。整页塞进提示词会把推理空间吃光 |
 | `reflect_messages` 正文 | `[:4000]` | 自查只需要判断「哪一节最弱」，不需要逐字重读 |
 | `section_messages` | 证据 2500 + 总 7000 | 只给这一节需要的材料，别把整份报告再喂一遍 |

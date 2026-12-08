@@ -113,3 +113,6 @@ reflect 定位「最弱的一节」用的是 `section_titles(style)`——沿用
    新增预算子桶（如 `inspiration-drill`）时要一并加进 `jobs.SUB_BUCKETS`——
    `/health` 的 `limits.job_budget` 现在从 `KINDS ∪ SUB_BUCKETS` 生成，不再手抄名单，
    漏抄会让排障的人对着 /health 以为深挖档走的是整档预算。
+7. 新增 `artifact` 的 `kind`（如出图通道附带的 `code`）→ 三处一起改：`docs/api.yaml` 的 artifact 形状说明、
+   画廊里按 kind 分支的渲染（`DataChart.tsx` / `Surface3D.tsx`）、`/status` 终态快照的 `artifacts` 恢复。
+   `JobArtifact.kind` 是 `string`，加一类不需要动类型；只加 emit 不加渲染，等于产物躺在磁盘上没人知道。

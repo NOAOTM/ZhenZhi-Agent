@@ -133,6 +133,8 @@ export default function Surface3D() {
   // 每张图的标题优先用后端 emit 的中文名（平滑曲面/等高线投影/线框），拿不到才退回请求里的视图口径
   const pngTitle = views === 'triptych' ? '三视图合成' : '平滑曲面';
   const vectors = (job?.artifacts || []).filter(a => a.kind === 'svg' || a.kind === 'pdf');
+  // 后端在渲染同一次任务里另存了一段本机可运行的绘图脚本；生成失败时它只是缺席，不影响图片
+  const code = (job?.artifacts || []).find(a => a.kind === 'code');
 
   const submit = useCallback(async () => {
     setError(null);
@@ -431,7 +433,17 @@ export default function Surface3D() {
                     <Icon name="doc" size={14} /> 下载 {a.kind.toUpperCase()}
                   </a>
                 ))}
+                {code && (
+                  <a className="btn-secondary" href={artifactUrl(code.url)} download={code.name}>
+                    <Icon name="doc" size={14} /> 📥 下载本地绘图脚本 (.py)
+                  </a>
+                )}
               </div>
+              {code && (
+                <p className="chat-notice">
+                  下载后请将原数据文件放在同一目录下，安装依赖后可直接运行。支持本地 Origin 驱动。
+                </p>
+              )}
             </>
           )}
         </div>

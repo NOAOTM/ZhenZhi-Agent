@@ -1938,6 +1938,20 @@ async def run_dataflow(jid: str, p: dict, service) -> None:   # noqa: ARG001 - �
     flow.tool("chart.export", {"chart_id": spec["chart_id"], "format": "json"},
               lambda: {"format": "json", "url": json_url, "chart_id": spec["chart_id"]})
     jobs_mod.emit(jid, {"type": "artifact", "kind": "json", "name": "chart.json", "url": json_url})
+    # 本机脚本读的是 spec（已通过五项校验的那一份），不是前端回传的东西：
+    # 列名、聚合口径、缺失计数全与网页上这张图同源，用户改不动依据。
+    script_url = jobs_mod.local_plot_chart_script(
+        jid, file_name=str(ir["source"].get("name") or "data.csv"),
+        ext=str(ir["source"].get("ext") or "csv"),
+        x_field=spec["x"]["field"], y_field=spec["y"]["field"],
+        x_label=spec["axis"]["x"]["name"], y_label=spec["axis"]["y"]["name"],
+        chart_type=spec["chart_type"], title=spec["title"],
+        rows_total=int(ir["row_count"]), rows_used=len(spec["data"]["categories"]),
+        aggregate=spec["aggregate"]["mode"], sort_mode=spec["sort"]["mode"],
+        checksum=spec["checksum"], missing_cells=int(spec["missing"]["cell_count"]))
+    if script_url:
+        flow.tool("chart.export", {"chart_id": spec["chart_id"], "format": "py"},
+                  lambda: {"format": "py", "url": script_url, "chart_id": spec["chart_id"]})
     if dropped:
         msg = (f"位图通道不支持断点：PNG 跳过了 {dropped} 个缺失类别，"
                "ECharts option 里仍以 null 保留。")
@@ -1952,11 +1966,13 @@ async def run_dataflow(jid: str, p: dict, service) -> None:   # noqa: ARG001 - �
     flow.edge("p2", "p5", RELATION_CONTEXT, "done")
     flow.edge("p1", "p4", RELATION_FEASIBLE, "done")
     flow.edge("answer", f"cand:{spec['chart_type']}", RELATION_EXTEND, "done")
-    flow.decision(f"导出完成：chart.png + chart.json，校验 "
-                  f"{'全绿' if verify['passed'] else '有未通过项'}")
+    flow.decision("导出完成：" + " + ".join(
+        ["chart.png", "chart.json"] + (["local_plot_script.py"] if script_url else []))
+        + f"，校验 {'全绿' if verify['passed'] else '有未通过项'}")
     tr.close(terminal=True)
     jobs_mod.emit(jid, {"type": "final", "step": 5, "phase": "verify", "status": "done",
                         "chart_id": spec["chart_id"], "download_url": url, "json_url": json_url,
+                        "script_url": script_url,
                         "chart_type": spec["chart_type"], "spec": spec,
                         "echarts_option": option, "verify": verify, "notices": notices,
                         "dataset_id": ir["dataset_id"]})

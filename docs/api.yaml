@@ -408,10 +408,14 @@ paths:
         "200":
           description: |
             在原有 meta/reasoning/content/notice/artifact/done/error/cancelled 之外新增：
-            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md), name, url, title}：
+            artifact 事件的形状是 {type:"artifact", kind(png|svg|pdf|mmd|md|code), name, url, title}：
             kind=png 且一次渲染多张时（views=gallery）会连发三条，title 是中文画面名
             （平滑曲面/等高线投影/线框），前端拿它当图片标题；/status 折叠快照同样带 title，
             所以刷新页面后任务中心不会退化成一串 -2-contour.png 这种机器名。
+            kind=code 是 chart / dataflow / surface3d 三条出图通道额外给的「本机绘图脚本」
+            （name 固定 local_plot_script.py）：由同一次解析的列名/口径拼成，服务端只 compile
+            不执行，用户在本地 pip 后即可运行，可选驱动本机 Origin。生成失败只发一条 notice，
+            图片与任务状态不受影响。
             {type:"step", stepId, stepName, status(pending|running|done|error|skipped),
              stepIndex, stepTotal, elapsed, message}
             {type:"progress", currentStep, totalSteps, percent, etaSeconds}

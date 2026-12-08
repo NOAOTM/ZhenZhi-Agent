@@ -151,6 +151,8 @@ export default function DataChart() {
 
   const png = job?.artifacts.find(a => a.kind === 'png');
   const json = job?.artifacts.find(a => a.kind === 'json');
+  // 后端在出图同一次解析里另存了一段本机可运行的绘图脚本；生成失败时它只是缺席，不影响图片
+  const code = job?.artifacts.find(a => a.kind === 'code');
   const graph: ThinkGraph | null = job?.thinking || null;
 
   return (
@@ -306,7 +308,17 @@ export default function DataChart() {
                     <Icon name="doc" size={14} /> 下载 chart.json
                   </a>
                 )}
+                {code && (
+                  <a className="btn-secondary" href={artifactUrl(code.url)} download={code.name}>
+                    <Icon name="doc" size={14} /> 📥 下载本地绘图脚本 (.py)
+                  </a>
+                )}
               </div>
+              {code && (
+                <p className="chat-notice">
+                  下载后请将原数据文件放在同一目录下，安装依赖后可直接运行。支持本地 Origin 驱动。
+                </p>
+              )}
             </>
           )}
         </div>

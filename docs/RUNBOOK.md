@@ -125,6 +125,8 @@ curl -s localhost:8100/health | python -m json.tool
 | 悬浮窗停在「等待 X 返回…」不动 | 该事件的 `phase.awaiting_tool` 之后有没有 `tool.result` | 占位事件是刻意设计（工具参数阶段非流式）。真悬着就是该工具超时/异常：`tool.result` 的 `status=error` 里带中文原因，按对应 `NODE_TIMEOUT_*` 处置 |
 | PNG 每次渲染刷几十行 `findfont` 警告 | 是否有人往 `plt.rcParams["font.family"]` 塞了未安装字体名 | `jobs._png_font_stack()` 只写 matplotlib 真能解析到的名字（探测结果进程内缓存）；字体没装是 `fonts-noto-cjk` 的事，不是渲染代码的事 |
 | 刷新后悬浮窗退回线性视图、下载按钮没了 | `/api/jobs/{id}/status` 里有没有 `thinking` / `artifacts` | 终态任务的恢复只能靠快照（SSE 已不再连），`Jobs.tsx` 的 TERMINAL 分支必须把 `thinking`、`artifacts`、`elapsed_seconds` 都补上；快照有而页面没有才是前端问题 |
+| 图出来了但画廊下没有「下载本地绘图脚本 (.py)」 | 该 job 的 `notices` 与后端日志 `本地绘图脚本生成失败` | 三条出图通道都在图片之后拼一段 `local_plot_script.py`；文件名带路径/控制字符、`compile()` 不过或落盘失败都只降级成一句 notice，图片与任务状态照常成功（测试 `tests/unit/test_local_plot_script.py::test_script_failure_does_not_sink_the_chart` 钉住这条）。服务端**从不执行**这段脚本，用户本机跑不出来先看脚本头注释里的列名与实际文件名是否同名 |
+| 用户说脚本在自己电脑上报「找不到数据文件」 | 脚本顶部 `数据文件：` 那行与他下载的数据文件名是否一致 | 脚本按上传原名读文件，必须与 `.py` 放同一目录；粘贴/数组入参那次没有文件，脚本里是内嵌 `POINTS`，此时若还提示找文件就是生成通道选错了 |
 | 「工具日志」行数比 `/status` 的 `console` 多 | `thinking.last_seq` 是否随快照返回 | 快照已折过的事件必须按 `seq<=lastSeq` 丢弃，否则 SSE 从 `from_seq=1` 重放时控制台会被拼两遍（节点/连线幂等，追加语义的只有控制台与 reasoning） |
 | 轴标签像「批 / 次」这样把列名拆了 | `ir.fields[].unit` 与 `spec.x.unit` | `extract_unit()` 对汉字单位要求前面有分隔符（`_tail_unit_ok`）；出现词尾误剥说明单位表加了不该加的词，宁可少剥也别拆列名 |
 | 报告还是「一、文献核心结论」四段总结 | `/health` 的 `config.research.report_style` | 默认已是 `reviewer`（三段审稿意见）。还在出四段说明跑的是旧镜像，或 `.env` 里写了 `RESEARCH_REPORT_STYLE=classic` |

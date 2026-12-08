@@ -12,7 +12,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import dataflow, db, diagrams, image_gen, plot_3d, storage
+from . import dataflow, db, diagrams, image_gen, local_plot, plot_3d, storage
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -1285,10 +1285,12 @@ def _surface_rows(text: str) -> list[dict]:
     return rows
 
 
-def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
+def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str, dict]:
     """把三种入参形态（file_id / text / x,y,z 数组）统一成 Surface3DRequest。
 
     渲染层只认一个数据结构，接口、聊天、技能页才能共用同一套护栏与同一张图。
+    第三个返回值是**真实列名**：xlabel 可能是前端缺省出来的 "X"，本地脚本要读用户自己的
+    CSV，就必须知道当初到底是哪三列被挑中（自动选列时用户根本没见过列名）。
     """
     method = str(p.get("method") or "cubic").strip().lower()
     if method not in ("cubic", "linear", "nearest"):
@@ -1331,13 +1333,15 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
         picked, note = lists_from_rows(rows, f"数据源：{f['name']} · {str(f['ext']).upper()}"
                                        + ("（超大文件已截断）" if cut else ""))
         return plot_3d.Surface3DRequest(x=picked["x"], y=picked["y"], z=picked["z"],
-                                        **common), f"{note} · {picked['rows']} 行"
+                                        **common), f"{note} · {picked['rows']} 行", \
+            dict(picked.get("columns") or {})
 
     if p.get("text"):
         rows = _surface_rows(str(p["text"]))
         picked, note = lists_from_rows(rows, "数据源：粘贴的表格")
         return plot_3d.Surface3DRequest(x=picked["x"], y=picked["y"], z=picked["z"],
-                                        **common), f"{note} · {picked['rows']} 行"
+                                        **common), f"{note} · {picked['rows']} 行", \
+            dict(picked.get("columns") or {})
 
     pts = p.get("points")
     if isinstance(pts, list) and pts:
@@ -1358,7 +1362,7 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
             ys.append(float(num[1]))
             zs.append(float(num[2]))
         return plot_3d.Surface3DRequest(x=xs, y=ys, z=zs, **common), \
-            f"数据源：{len(xs)} 个 (x,y,z) 点"
+            f"数据源：{len(xs)} 个 (x,y,z) 点", {}
 
     raw = {"x": p.get("x"), "y": p.get("y"), "z": p.get("z")}
     if all(isinstance(v, list) and v for v in raw.values()):
@@ -1369,7 +1373,7 @@ def _surface_request(p: dict) -> tuple[plot_3d.Surface3DRequest, str]:
                 raise plot_3d.SurfaceError(f"{axis.upper()} 数组里含非数值元素")
             out[axis] = [float(v) for v in nums]
         return plot_3d.Surface3DRequest(x=out["x"], y=out["y"], z=out["z"], **common), \
-            f"数据源：前端传入的 {len(out['z'])} 个点"
+            f"数据源：前端传入的 {len(out['z'])} 个点", {}
 
     raise plot_3d.SurfaceError("没有收到数据：请上传 CSV、粘贴表格文本，或直接提供 x/y/z 三列数值")
 
@@ -1385,7 +1389,7 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "surface3d")
     tr.start("load")
     try:
-        req, src_note = _surface_request(p)
+        req, src_note, src_cols = _surface_request(p)
     except plot_3d.SurfaceError as exc:
         tr.fail("load", str(exc)[:160])
         raise ValueError(str(exc))
@@ -1419,6 +1423,20 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
                        "url": eurl})
     filled = int(info.get("extrapolated_cells") or 0)
     panels = int(info.get("panels") or 1)
+    # 本地脚本与网页上的三张图同源：同一批点、同一个插值档位、同一组视图。
+    # 粘贴/数组入参没有对应文件，就把真实点集写进脚本，用户不需要再准备 CSV。
+    src_file = db.get_file(str(p["file_id"])) if p.get("file_id") else None
+    script_url = _emit_local_script(jid, lambda: local_plot.surface_script(
+        method=req.method, grid=req.grid_resolution, cmap=req.cmap, title=req.title,
+        # 列名优先取解析时真正选中的那三列：xlabel 可能是前端缺省的 "X"，
+        # 拿它去读用户的 CSV 就会 KeyError
+        x_label=str(src_cols.get("x") or req.xlabel or "X"),
+        y_label=str(src_cols.get("y") or req.ylabel or "Y"),
+        z_label=str(src_cols.get("z") or req.zlabel or "Z"),
+        views=req.views, elev=req.view_elev, azim=req.view_azim,
+        file_name=str(src_file["name"]) if src_file else "",
+        ext=str(src_file["ext"]) if src_file else "",
+        points=None if src_file else list(zip(req.x, req.y, req.z))))
     # note 里是「cubic 补了多少格 / 哪些格是外推 / 矢量件有没有失败」这类必须让人看见的实话。
     # 写进步骤摘要而不是只塞 done 事件：/status 会回steps，刷新后这段话才不会丢。
     detail = str(info.get("note") or "").strip()
@@ -1432,7 +1450,7 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
                           # 摘要里再抄一遍同样的话只是把 400 字的额度吃光。
                           + (f" · {detail[:420]}" if detail else ""))
     tr.start("save")
-    tr.finish("save", "已写入历史记录")
+    tr.finish("save", "已写入历史记录" + (" · 附本机绘图脚本" if script_url else ""))
     tr.close(terminal=True)
     emit(jid, {"type": "done", "model": f"scipy+{info.get('engine_used') or 'matplotlib'}",
                "status": "ok", "url": url,
@@ -1448,6 +1466,37 @@ async def run_surface3d(jid: str, p: dict, service) -> None:
                "exports": exports, "export_errors": list(info.get("export_errors") or []),
                "note": info.get("note", ""),
                "elapsed_seconds": info["elapsed_seconds"]})
+
+
+def _emit_local_script(jid: str, make: Callable[[], str]) -> str | None:
+    """把生成的本机脚本落成产物并 emit；拼装、语法闸门、写文件任何一步失败都只发一条 notice。
+
+    入参是工厂而不是成品字符串：列名/文件名不合模板的校验发生在拼装当场，而那时图已经画完了。
+    服务端从头到尾没有执行过这段代码——compile 只产出代码对象，不 import、不画图、不碰磁盘；
+    脚本跑不跑得起来是用户本机的事，所以它也不能把一个已经成功的出图任务判成失败（任务书硬约束）。
+    """
+    name = "local_plot_script.py"
+    try:
+        src = make()
+        local_plot.assert_runnable(src)
+        url = storage.write_artifact(jid, name, src)
+    except Exception as exc:                       # noqa: BLE001 - 降级路径，任何失败都要报出来
+        logger.error("[JOB %s] 本地绘图脚本生成失败：%s", jid, exc)
+        emit(jid, {"type": "notice",
+                   "message": f"本地绘图脚本没能生成（{str(exc)[:80]}），图片不受影响。"})
+        return None
+    emit(jid, {"type": "artifact", "kind": "code", "name": name, "url": url,
+               "title": "本机绘图脚本"})
+    return url
+
+
+def local_plot_chart_script(jid: str, **kw) -> str | None:
+    """dataflow 用的门面：拼二维图脚本 → 落盘 → emit；失败返回 None，图片与 chart.json 不受影响。
+
+    dataflow 只能延迟导入 jobs（反向会成环），所以这条通道由 jobs 提供入口，
+    免得那边再攒一份只在自己那儿用的降级逻辑，两处口径迟早分家。
+    """
+    return _emit_local_script(jid, lambda: local_plot.chart_script(**kw))
 
 
 async def run_chart(jid: str, p: dict, service) -> None:
@@ -1496,7 +1545,12 @@ async def run_chart(jid: str, p: dict, service) -> None:
     tr.start("export")
     url = storage.write_artifact(jid, "chart.png", png)
     emit(jid, {"type": "artifact", "kind": "png", "name": "chart.png", "url": url})
-    tr.finish("export", "chart.png")
+    # 本地脚本与服务端渲染同源（同一份行、同一套配色），但生成失败绝不能反过来吃掉已经画好的图
+    note = _emit_local_script(jid, lambda: local_plot.chart_script(
+        file_name=str(f["name"]), ext=str(f["ext"]), x_field=x_col, y_field=y_col,
+        x_label=x_col, y_label=y_col, chart_type=kind,
+        title=str(p.get("title") or f["name"]), rows_total=len(rows), rows_used=len(rows)))
+    tr.finish("export", "chart.png" + (" + local_plot_script.py" if note else ""))
     tr.close(terminal=True)
     emit(jid, {"type": "done", "model": "matplotlib", "status": "ok"})
 

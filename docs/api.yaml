@@ -506,6 +506,62 @@ paths:
       summary: 删除一条生图记录与文件
       responses: { "200": { description: ok }, "404": { description: 已删除或不属于当前用户 } }
 
+  # ===== 美食推荐 UGC：瀑布流 / 点赞 / 收藏 / 评论 / 排行榜（全部落库，按账户隔离） =====
+  /api/food/posts:
+    get:
+      summary: 我的美食瀑布流
+      parameters:
+        - { in: query, name: tag, schema: { type: string, default: "" } }
+        - { in: query, name: q, schema: { type: string, default: "" } }
+        - { in: query, name: limit, schema: { type: integer, default: 30, maximum: 100 } }
+        - { in: query, name: offset, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: |
+            [{id,title,body,cover,tags,source,job_id,created_at,
+              like_count,fav_count,comment_count,i_liked,i_faved}]
+            四个计数由 SQL 数真实行得到，不是模型自报的「人气」。
+    post:
+      summary: 发布一条笔记，或把 AI 推荐存进瀑布流
+      description: |
+        source=user 表示自己写；source=ai 表示收录模型推荐，此时 job_id 用来溯源并做「已收录」去重。
+        cover 只接受站内两类：/food/xxx.jpg（随包素材）与 /api/images/xxx（本人生成图），
+        其它 URL 一律 422——放开等于把瀑布流变成第三方内容入口。
+      responses: { "201": { description: 新建记录（计数为 0） }, "422": { description: 标题为空 / source 非法 / 封面非站内 } }
+  /api/food/posts/{pid}:
+    delete:
+      summary: 删除笔记，连带它的反应与评论
+      description: 连接未开 PRAGMA foreign_keys，所以删除由 db.delete_food_post 显式补齐，不依赖级联。
+      responses: { "200": { description: "{ok:true}" }, "404": { description: 不存在或不属于当前用户 } }
+  /api/food/posts/{pid}/reaction:
+    put:
+      summary: 点赞 / 收藏（幂等开关）
+      description: |
+        body={kind:"like"|"fav", on:true|false}。重复点同一边不会把计数刷上去；
+        返回该帖最新计数，前端用它覆盖本地状态，不做乐观加减。
+      responses: { "200": { description: "{like_count,fav_count,comment_count}" }, "422": { description: kind 非法 } }
+  /api/food/posts/{pid}/comments:
+    get:
+      summary: 笔记评论（按时间正序，带作者名）
+      responses: { "200": { description: "[{id,post_id,content,created_at,author}]" } }
+    post:
+      summary: 发表评论
+      responses: { "201": { description: 新建评论 }, "422": { description: 内容为空 } }
+  /api/food/comments/{cid}:
+    delete:
+      summary: 删除评论（需同时是评论作者与笔记作者）
+      responses: { "200": { description: ok }, "404": { description: 评论或笔记不属于当前用户 } }
+  /api/food/rankings:
+    get:
+      summary: 按真实互动排序的排行榜
+      description: |
+        kind=likes|favorites|comments；同票按「新的在前」破平，与瀑布流默认排序口径一致。
+        只统计自己的笔记（数据按账户隔离），不读模型输出里的任何「热度」字段。
+      parameters:
+        - { in: query, name: kind, schema: { type: string, enum: [likes, favorites, comments], default: likes } }
+        - { in: query, name: limit, schema: { type: integer, default: 8, maximum: 50 } }
+      responses: { "200": { description: "[{rank,id,title,count,tags}]" }, "422": { description: kind 非法 } }
+
   # ===== 模块十二：科研级 3D 平滑曲面（scipy 插值 + matplotlib，与 sd-cpp 完全分流） =====
   /api/generate-3d-surface:
     post:

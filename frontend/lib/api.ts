@@ -595,6 +595,100 @@ export async function deleteImage(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/images/${id}`, { method: 'DELETE' }));
 }
 
+/* ==================== 美食推荐：瀑布流 UGC（点赞/收藏/评论/排行榜全部落库） ==================== */
+
+export interface FoodPost {
+  id: string;
+  title: string;
+  body: string;
+  cover: string;
+  /** 后端存的是逗号分隔串，展示前自行 split */
+  tags: string;
+  /** user=自己发布，ai=把 AI 推荐存进瀑布流 */
+  source: 'user' | 'ai' | string;
+  job_id: string;
+  created_at: number;
+  like_count: number;
+  fav_count: number;
+  comment_count: number;
+  i_liked: boolean;
+  i_faved: boolean;
+  author?: string;
+}
+
+export interface FoodComment {
+  id: string;
+  post_id: string;
+  content: string;
+  created_at: number;
+  author: string;
+}
+
+export interface FoodRankItem {
+  rank: number;
+  id: string;
+  title: string;
+  count: number;
+  tags: string;
+}
+
+export type FoodReactionKind = 'like' | 'fav';
+export type FoodRankKind = 'likes' | 'favorites' | 'comments';
+
+export async function listFoodPosts(opts: { tag?: string; q?: string; limit?: number; offset?: number } = {}): Promise<FoodPost[]> {
+  const p = new URLSearchParams();
+  if (opts.tag) p.set('tag', opts.tag);
+  if (opts.q) p.set('q', opts.q);
+  p.set('limit', String(opts.limit ?? 60));
+  p.set('offset', String(opts.offset ?? 0));
+  return jsonOrThrow(await fetch(`${API_BASE}/api/food/posts?${p}`, { cache: 'no-store' }));
+}
+
+export async function createFoodPost(input: {
+  title: string; body?: string; cover?: string; tags?: string;
+  source?: 'user' | 'ai'; job_id?: string;
+}): Promise<FoodPost> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/food/posts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  }));
+}
+
+export async function deleteFoodPost(id: string): Promise<void> {
+  await jsonOrThrow(await fetch(`${API_BASE}/api/food/posts/${id}`, { method: 'DELETE' }));
+}
+
+/** 幂等开关：服务端返回该帖的最新计数，前端直接覆盖本地状态，不做乐观加减 */
+export async function setFoodReaction(id: string, kind: FoodReactionKind, on: boolean):
+  Promise<{ like_count: number; fav_count: number; comment_count: number }> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/food/posts/${id}/reaction`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind, on }),
+  }));
+}
+
+export async function listFoodComments(id: string): Promise<FoodComment[]> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/food/posts/${id}/comments`, { cache: 'no-store' }));
+}
+
+export async function addFoodComment(id: string, content: string): Promise<FoodComment> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/food/posts/${id}/comments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  }));
+}
+
+export async function deleteFoodComment(cid: string): Promise<void> {
+  await jsonOrThrow(await fetch(`${API_BASE}/api/food/comments/${cid}`, { method: 'DELETE' }));
+}
+
+export async function listFoodRankings(kind: FoodRankKind, limit = 8): Promise<FoodRankItem[]> {
+  return jsonOrThrow(await fetch(`${API_BASE}/api/food/rankings?kind=${kind}&limit=${limit}`, { cache: 'no-store' }));
+}
+
 /* ==================== 模块十二：3D 平滑曲面（scipy 插值 + matplotlib，非 sd-cpp） ==================== */
 
 export interface Surface3DReq {

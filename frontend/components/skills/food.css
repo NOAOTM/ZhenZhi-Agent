@@ -15,7 +15,7 @@
   font-family: var(--font-sans);
 }
 
-.food-top { display: flex; justify-content: center; margin-bottom: 16px; }
+.food-top { display: flex; justify-content: center; align-items: center; gap: 12px; margin-bottom: 16px; }
 .food-search {
   display: flex; align-items: center; gap: 8px;
   width: min(560px, 100%);
@@ -79,19 +79,20 @@
 .food-body { display: flex; gap: 18px; align-items: flex-start; }
 .food-main { flex: 1; min-width: 0; }
 
+/* 有右栏（排行榜 / AI 总结）时瀑布流少一列，否则卡片被挤到看不清标题 */
 .food-masonry { column-count: 4; column-gap: 14px; }
-.food-root.with-ai .food-masonry { column-count: 3; }
+.food-body.with-rail .food-masonry { column-count: 3; }
 @media (max-width: 1400px) {
   .food-masonry { column-count: 3; }
-  .food-root.with-ai .food-masonry { column-count: 2; }
+  .food-body.with-rail .food-masonry { column-count: 2; }
 }
 @media (max-width: 1000px) {
   .food-masonry { column-count: 2; }
-  .food-root.with-ai .food-masonry { column-count: 2; }
+  .food-body.with-rail .food-masonry { column-count: 2; }
 }
 @media (max-width: 620px) {
   .food-masonry { column-count: 1; }
-  .food-root.with-ai .food-masonry { column-count: 1; }
+  .food-body.with-rail .food-masonry { column-count: 1; }
 }
 
 .food-card {
@@ -229,5 +230,132 @@
 
 @media (max-width: 900px) {
   .food-body { flex-direction: column; }
-  .food-ai { width: 100%; position: static; max-height: none; }
+  .food-ai, .food-rail { width: 100%; position: static; max-height: none; }
 }
+
+/* ───────── 右栏：排行榜 / AI 总结 ───────── */
+.food-rail {
+  width: 340px; flex: none; position: sticky; top: 16px;
+  display: flex; flex-direction: column; gap: 14px;
+  max-height: calc(100vh - 120px); overflow-y: auto;
+}
+.food-panel {
+  background: var(--f-surface); border: 1px solid var(--f-border); border-radius: 16px;
+  padding: 16px; display: flex; flex-direction: column; gap: 12px;
+}
+.food-panel-head { display: flex; justify-content: space-between; align-items: center; }
+.food-panel-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 14px; }
+.food-panel-title svg { color: var(--f-accent); }
+.food-panel-note { font-size: 12px; color: var(--f-sub); line-height: 1.7; }
+.food-panel-foot { font-size: 11px; color: var(--f-faint); margin: 0; line-height: 1.6; }
+
+.food-seg {
+  display: inline-flex; gap: 2px; padding: 3px;
+  background: var(--f-surface2); border: 1px solid var(--f-border); border-radius: 999px;
+}
+.food-seg-btn {
+  border: none; background: none; color: var(--f-sub); border-radius: 999px;
+  padding: 5px 12px; font-size: 12.5px; font-family: inherit;
+  display: inline-flex; align-items: center; gap: 5px;
+}
+.food-seg-btn:hover { color: var(--f-text); }
+.food-seg-btn.active { background: var(--f-accent); color: #fff; font-weight: 600; }
+.food-seg-btn.food-clear { margin-left: auto; color: var(--f-faint); }
+
+.food-rank { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.food-rank-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  background: none; border: none; border-radius: 10px; padding: 8px 6px;
+  color: var(--f-text); font-family: inherit; font-size: 13px; text-align: left;
+}
+.food-rank-row:hover { background: var(--f-surface2); }
+.food-rank-no {
+  width: 20px; height: 20px; flex: none; border-radius: 6px; font-size: 11px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--f-surface2); color: var(--f-faint);
+}
+.food-rank-no.top { background: var(--f-accent-soft); color: var(--f-accent); }
+.food-rank-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.food-rank-count { flex: none; color: var(--f-accent); font-weight: 600; font-size: 12px; }
+
+/* ───────── 卡片角标与底部计数 ───────── */
+.food-src-badge {
+  display: inline-block; margin-right: 6px; padding: 1px 5px; border-radius: 5px;
+  background: var(--f-accent-soft); color: var(--f-accent);
+  font-size: 10px; font-weight: 700; vertical-align: 2px; letter-spacing: .3px;
+}
+.food-foot-spacer { flex: 1; }
+.food-save {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  border: 1px solid var(--f-border); background: var(--f-surface2); color: var(--f-sub);
+  border-radius: 999px; padding: 3px 10px; font-size: 12px; font-family: inherit;
+}
+.food-save:hover:not(:disabled) { border-color: var(--f-accent); color: var(--f-accent); }
+.food-save.saved { color: #2ecc71; border-color: rgba(46, 204, 113, .4); background: rgba(46, 204, 113, .1); }
+.food-save:disabled { cursor: default; }
+.food-card-foot .food-price { font-size: 12px; }
+.food-card-foot .food-stars svg { width: 12px; height: 12px; }
+.food-time { font-size: 11.5px; color: var(--f-faint); flex: none; }
+.food-count { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--f-sub); }
+
+/* ───────── 按钮主次 ───────── */
+.food-btn.is-primary { background: var(--f-accent); border-color: transparent; color: #fff; font-weight: 600; }
+.food-btn.is-primary:hover { color: #fff; filter: brightness(1.08); }
+.food-btn.is-primary:disabled { opacity: .5; cursor: not-allowed; filter: none; }
+.food-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ───────── 表单（发布笔记） ───────── */
+.food-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.food-label { font-size: 12px; color: var(--f-sub); }
+.food-input, .food-textarea {
+  background: var(--f-surface2); border: 1px solid var(--f-border); border-radius: 10px;
+  color: var(--f-text); font-family: inherit; font-size: 13.5px; padding: 9px 12px; width: 100%;
+  box-sizing: border-box;
+}
+.food-textarea { resize: vertical; line-height: 1.7; }
+.food-input:focus, .food-textarea:focus { outline: none; border-color: var(--f-accent); }
+.food-cover-preview {
+  width: 100%; max-height: 220px; object-fit: cover; border-radius: 12px;
+  margin-bottom: 14px; display: block;
+}
+.food-cover-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.food-cover-cell {
+  padding: 0; border: 2px solid var(--f-border); background: var(--f-surface2);
+  border-radius: 10px; overflow: hidden; aspect-ratio: 3 / 4;
+}
+.food-cover-cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.food-cover-cell:hover { border-color: var(--f-faint); }
+.food-cover-cell.active { border-color: var(--f-accent); }
+.food-gen { display: flex; flex-direction: column; gap: 10px; }
+.food-gen-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.food-gen-tip { font-size: 11.5px; color: var(--f-faint); }
+.food-gen-result { display: flex; align-items: center; gap: 12px; }
+.food-gen-result .food-cover-preview { width: 120px; margin: 0; flex: none; }
+.food-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px; }
+
+/* ───────── 详情：操作条 + 评论区 ───────── */
+.food-detail-actions {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  border-top: 1px solid var(--f-border); border-bottom: 1px solid var(--f-border);
+  padding: 12px 0; margin-bottom: 14px;
+}
+.food-act {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid var(--f-border); background: var(--f-surface2); color: var(--f-text);
+  border-radius: 999px; padding: 6px 14px; font-size: 13px; font-family: inherit;
+}
+.food-act:hover:not(:disabled) { border-color: var(--f-accent); color: var(--f-accent); }
+.food-act.active { background: var(--f-accent-soft); border-color: transparent; color: var(--f-accent); font-weight: 600; }
+.food-act.is-danger { color: var(--f-sub); }
+.food-act.is-danger:hover { color: #ff8080; border-color: rgba(255, 80, 80, .5); }
+.food-act:disabled { opacity: .5; cursor: not-allowed; }
+.food-from-job { font-size: 11px; color: var(--f-faint); }
+.food-cmt-head { margin-bottom: 8px; }
+.food-cmt { border-bottom: 1px dashed var(--f-border); padding: 10px 0; }
+.food-cmt-meta { display: flex; align-items: center; gap: 8px; }
+.food-cmt-text { margin: 6px 0 0; font-size: 13.5px; line-height: 1.7; white-space: pre-wrap; }
+.food-cmt-del { background: none; border: none; color: var(--f-faint); padding: 2px; display: flex; }
+.food-cmt-del:hover { color: #ff8080; }
+.food-cmt-form { display: flex; gap: 8px; margin-top: 12px; }
+.food-cmt-form .food-input { flex: 1; }
+.food-modal-meta .food-author { flex: none; }

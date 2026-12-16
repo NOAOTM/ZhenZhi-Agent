@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import db, diagrams, pdf_report, ppt_report, storage
+from .chart_data import formula_rows, read_table
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -501,19 +502,24 @@ def _num(v: str) -> float | None:
 async def run_chart(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "chart")
     tr.start("load")
-    f = db.get_file(p.get("file_id", ""))
-    if not f:
+    formula = (p.get("formula") or "").strip()
+    f = db.get_file(p.get("file_id", "")) if p.get("file_id") else None
+    if formula and not f:
+        rows = formula_rows(formula, float(p.get("x_min", -5)), float(p.get("x_max", 5)))
+        f = {"name": formula, "ext": "formula"}
+        p = {**p, "x_col": "x", "y_col": "y", "z_col": "z"}
+    elif f:
+        if f["ext"] not in ("csv", "xlsx"):
+            tr.fail("load", "仅支持 CSV/XLSX")
+            raise ValueError("数据图表仅支持 CSV/XLSX 文件")
+        rows = await run_in_threadpool(read_table, str(f["path"]), f["ext"])
+    else:
         tr.fail("load", "未找到数据文件")
-        raise ValueError("请先上传 CSV 数据文件")
-    if f["ext"] != "csv":
-        tr.fail("load", "仅支持 CSV")
-        raise ValueError("数据图表仅支持 CSV 文件")
-    text, cut = storage.read_head(str(f["path"]), 8 * 1024 * 1024)
-    rows = list(csv.DictReader(io.StringIO(text)))
+        raise ValueError("请先上传 CSV/XLSX 数据文件，或输入公式")
     if not rows:
-        tr.fail("load", "CSV 无数据行")
-        raise ValueError("CSV 无数据行")
-    tr.finish("load", f"{len(rows)} 行" + ("（超大文件已截断前 8MB）" if cut else ""))
+        tr.fail("load", "无数据行")
+        raise ValueError("数据文件无数据行")
+    tr.finish("load", f"{len(rows)} 行")
     cols = list(rows[0].keys())
     x_col = p.get("x_col") or cols[0]
     y_col = p.get("y_col") or (cols[1] if len(cols) > 1 else cols[0])
@@ -555,7 +561,7 @@ async def run_chart(jid: str, p: dict, service) -> None:
                            "（请安装 fonts-noto-cjk）")
         plt.rcParams["axes.unicode_minus"] = False
         palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
-        title = p.get("title") or f["name"]
+        title = p.get("title") or (f"${formula}$" if formula else f["name"])
         if kind in ("scatter3d", "surface3d"):
             fig = plt.figure(figsize=(8, 6), dpi=150)
             ax = fig.add_subplot(111, projection="3d")

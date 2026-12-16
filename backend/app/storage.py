@@ -10,7 +10,7 @@ from xml.etree.ElementTree import XMLPullParser
 from . import db
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
-ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "docx", "png", "jpg", "jpeg", "webp"}
+ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "docx", "xlsx", "png", "jpg", "jpeg", "webp"}
 TEXT_EXT = {"txt", "md", "csv", "json", "tex"}
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp"}
 MAX_UPLOAD = 5 * 1024 ** 3
@@ -250,6 +250,10 @@ def read_document(path: str, ext: str) -> tuple[list[str], bool]:
         if len(text.strip()) < 40:
             raise ValueError("DOCX 解析结果为空：文档可能是纯图片或受保护内容，请另存为文字版")
         return _split_plain(text), False
+    if ext == "xlsx":
+        from .chart_data import read_table
+        rows=read_table(path,ext)
+        return ["\n".join(", ".join(f"{k}={v}" for k,v in r.items()) for r in rows[:200])], len(rows)>200
     if ext in IMAGE_EXT:
         return [], False
     raw = Path(path).read_text(encoding="utf-8", errors="replace")

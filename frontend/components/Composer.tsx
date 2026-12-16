@@ -40,7 +40,7 @@ const MODEL_OPTS: { id: 'auto' | 'fast' | 'big'; label: string; desc: string }[]
 const MAX_ATTACH = 5;
 /** 一次点 10 个文件也要能并行推进，但不如全部并发：索引在服务端是 CPU 活 */
 const CONCURRENCY = 2;
-const ACCEPT = '.txt,.md,.csv,.json,.tex,.pdf,.docx';
+const ACCEPT = '.txt,.md,.csv,.xlsx,.json,.tex,.pdf,.docx';
 
 interface UpTask {
   key: string;

@@ -7,8 +7,8 @@ import { Icon } from '../Icons';
 import { Modal } from '../Modals';
 import './library.css';
 
-const ACCEPT = '.pdf,.txt,.md,.csv,.json,.tex,.png,.jpg,.jpeg,.webp';
-const TEXT_EXTS = ['pdf', 'txt', 'md', 'csv', 'json', 'tex'];
+const ACCEPT = '.pdf,.txt,.md,.csv,.xlsx,.json,.tex,.png,.jpg,.jpeg,.webp';
+const TEXT_EXTS = ['pdf', 'txt', 'md', 'csv', 'xlsx', 'json', 'tex'];
 
 type TypeTab = 'all' | 'pdf' | 'text' | 'data' | 'image';
 type SortKey = 'new' | 'old' | 'az';
@@ -17,7 +17,7 @@ const TYPE_TABS: { key: TypeTab; label: string; exts: string[] | null; icon: str
   { key: 'all', label: '全部文献', exts: null, icon: 'book' },
   { key: 'pdf', label: 'PDF', exts: ['pdf'], icon: 'doc' },
   { key: 'text', label: '文本', exts: ['txt', 'md', 'tex'], icon: 'doc' },
-  { key: 'data', label: '数据', exts: ['csv', 'json'], icon: 'chart' },
+  { key: 'data', label: '数据', exts: ['csv', 'xlsx', 'json'], icon: 'chart' },
   { key: 'image', label: '图片', exts: ['png', 'jpg', 'jpeg', 'webp', 'gif'], icon: 'figure' },
 ];
 
@@ -36,7 +36,7 @@ function fmtDate(ts: number): string {
 }
 
 function typeIcon(ext: string): string {
-  if (['csv', 'json'].includes(ext)) return 'chart';
+  if (['csv', 'xlsx', 'json'].includes(ext)) return 'chart';
   if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) return 'figure';
   return 'doc';
 }

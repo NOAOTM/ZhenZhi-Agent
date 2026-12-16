@@ -56,30 +56,31 @@ export default function DataChart() {
   const [yCol, setYCol] = useState('');
   const [chartType, setChartType] = useState('line');
   const [title, setTitle] = useState('');
+  const [formula, setFormula] = useState('');
   const [jobId, setJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const loadFiles = useCallback(() => {
-    listFiles().then(fs => setFiles(fs.filter(f => f.ext === 'csv'))).catch(() => {});
+    listFiles().then(fs => setFiles(fs.filter(f => ['csv','xlsx'].includes(f.ext)))).catch(() => {});
   }, []);
   useEffect(loadFiles, [loadFiles]);
 
   const loadCols = useCallback(async (fid: string) => {
     try {
-      const r = await fetch(fileDownloadUrl(fid), { cache: 'no-store' });
+      const r = await fetch(`/api/files/${fid}/table`, { cache: 'no-store' });
       if (!r.ok) throw new Error(`读取文件失败 (${r.status})`);
-      const text = await r.text();
-      const header = parseHeader(text.split(/\r?\n/)[0] || '').filter(Boolean);
-      setRows(parseCsv(text));
-      if (!header.length) throw new Error('CSV 首行为空，无法识别列');
+      const data = await r.json();
+      const header = (data.columns || []).filter(Boolean);
+      setRows(data.rows || []);
+      if (!header.length) throw new Error('表头为空，无法识别列');
       setCols(header);
       setXCol(header[0]);
       setYCol(header[1] || header[0]);
       setZCol(header[2] || header[1] || header[0]);
     } catch (e: any) {
-      setError(e?.message || '无法解析 CSV 列');
+      setError(e?.message || '无法解析数据列');
       setCols([]);
     }
   }, []);
@@ -126,17 +127,17 @@ export default function DataChart() {
 
   const submit = useCallback(async () => {
     setError(null);
-    if (!fileId) { setError('请先上传或选择一个 CSV 文件。'); return; }
-    if (!cols.length) { setError('尚未识别到 CSV 列，请重新选择文件。'); return; }
+    if (!fileId && !formula.trim()) { setError('请先上传 CSV/XLSX/XLSX，或输入公式。'); return; }
+    if (fileId && !cols.length && !formula.trim()) { setError('尚未识别到数据列，请重新选择文件。'); return; }
     try {
       const id = await start('chart', {
-        file_id: fileId, x_col: xCol, y_col: yCol, z_col: zCol, chart_type: chartType, title,
+        file_id: fileId, x_col: xCol, y_col: yCol, z_col: zCol, chart_type: chartType, title, formula,
       });
       setJobId(id);
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
     }
-  }, [fileId, cols, xCol, yCol, zCol, chartType, title, start]);
+  }, [fileId, cols, xCol, yCol, zCol, chartType, title, formula, start]);
 
   const png = job?.artifacts.find(a => a.kind === 'png');
   const points3d: Point3D[] = chartType === 'scatter3d'
@@ -150,14 +151,14 @@ export default function DataChart() {
         <span className="skill-head-icon"><Icon name="chart" size={20} /></span>
         <div>
           <h1 className="skill-head-title">数据图表</h1>
-          <p className="skill-head-desc">上传 CSV，选择列与图表类型，后端 matplotlib 渲染出版级 PNG；3D 散点还可在页面里拖拽旋转查看。</p>
+          <p className="skill-head-desc">上传 CSV/XLSX/XLSX 或输入公式（如 sin(x)/x），选择列与图表类型，后端 matplotlib 渲染出版级 PNG；3D 散点还可在页面里拖拽旋转查看。</p>
         </div>
       </div>
 
       <div className="skill-card">
-        <div className="skill-field-label">CSV 数据文件</div>
+        <div className="skill-field-label">CSV/XLSX 数据文件</div>
         <div className="skill-files">
-          {files.length === 0 && <div className="skill-empty">暂无 CSV 文件，请上传。</div>}
+          {files.length === 0 && <div className="skill-empty">暂无 CSV/XLSX 文件，请上传。</div>}
           {files.map(f => (
             <button
               key={f.id}
@@ -173,10 +174,10 @@ export default function DataChart() {
           ))}
         </div>
         <label className="btn-secondary skill-upload">
-          <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传 CSV'}
+          <Icon name="plus" size={14} /> {uploading ? '上传中……' : '上传 CSV/XLSX'}
           <input
             type="file"
-            accept=".csv,text/csv"
+            accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             style={{ display: 'none' }}
             disabled={uploading}
             onChange={e => { const f = e.target.files?.[0]; if (f) void onUpload(f); e.target.value = ''; }}
@@ -184,6 +185,7 @@ export default function DataChart() {
         </label>
         {uploadNotice && <div className="chat-notice">{uploadNotice}</div>}
 
+        <label className="skill-field"><span className="skill-field-label">公式绘图（可选，y=f(x)）</span><input className="skill-input" value={formula} placeholder="例如 sin(x) / x" onChange={e => setFormula(e.target.value)} /></label>
         {cols.length > 0 && (
           <div className="chart-controls">
             <label className="skill-field">
@@ -221,7 +223,7 @@ export default function DataChart() {
 
         <div className="skill-toolbar">
           <span className="skill-toolbar-hint">Y 列必须为数值；饼图以 X 列为标签。</span>
-          <button className="send-btn skill-run" type="button" disabled={running || !fileId} onClick={() => void submit()}>
+          <button className="send-btn skill-run" type="button" disabled={running || (!fileId && !formula.trim())} onClick={() => void submit()}>
             <Icon name="send" size={14} /> {running ? '渲染中……' : '生成图表'}
           </button>
         </div>

@@ -5,6 +5,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
 from .. import db, storage
+from ..chart_data import read_table
 from ..auth import current_user
 
 logger = logging.getLogger("keyan.routes.files")
@@ -58,6 +59,13 @@ def list_files(request: Request):
     u = current_user(request)
     return [storage.meta_from_record(f) for f in db.list_files(u["id"])]
 
+
+@router.get("/api/files/{fid}/table")
+def table(fid: str, request: Request):
+    u=current_user(request); f=_own_file(fid,u)
+    try: rows=read_table(f["path"],f["ext"])
+    except Exception as exc: raise HTTPException(422,str(exc))
+    return {"columns":list(rows[0]) if rows else [],"rows":rows[:2000]}
 
 @router.get("/api/files/{fid}/download")
 def download(fid: str, request: Request):

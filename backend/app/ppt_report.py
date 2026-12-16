@@ -23,8 +23,34 @@ def _clean(text: str) -> str:
     return text.strip(" -*#\t")
 
 
+def _unwrap_outer_markdown_fence(markdown: str) -> str:
+    """剥掉整篇外层的 ```markdown / ```md 围栏。
+
+    模型常把整份讲解包进一个 markdown 代码块；不剥的话解析器会把正文
+    当代码跳过，PPT 只剩空标题页，内层 mermaid 围栏还会把开关状态搅乱。
+    只剥首尾两行，内层 mermaid 等围栏原样保留。
+    """
+    lines = (markdown or "").splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if len(lines) < 2:
+        return markdown or ""
+    if not re.match(r"^(?:`{3,}|~{3,})\s*(?:markdown|md)\s*$",
+                    lines[0].strip(), re.IGNORECASE):
+        return markdown or ""
+    if re.match(r"^(?:`{3,}|~{3,})\s*$", lines[-1].strip()):
+        lines = lines[1:-1]
+    else:
+        # 外层围栏未闭合（输出被截断）：只剥开头，正文照常解析
+        lines = lines[1:]
+    return "\n".join(lines)
+
+
 def parse_sections(markdown: str) -> tuple[str, list[tuple[str, list[str]]], list[str]]:
     """拆 Markdown 为 (标题, [(小节, 要点)], 逻辑图节点链)。"""
+    markdown = _unwrap_outer_markdown_fence(markdown)
     title = "文献汇报"
     sections: list[tuple[str, list[str]]] = []
     chain: list[str] = []

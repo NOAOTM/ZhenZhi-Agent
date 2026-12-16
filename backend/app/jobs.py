@@ -10,7 +10,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, diagrams, ppt_report, storage
+from . import db, diagrams, pdf_report, ppt_report, storage
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -531,7 +531,17 @@ async def run_chart(jid: str, p: dict, service) -> None:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
+        # 不能写死 "Noto Sans CJK SC"：fonts-noto-cjk 是 TTC 集合，
+        # matplotlib 只注册其中一个字面（通常是 JP），写死 SC 会
+        # findfont 失败、中文全变豆腐块。先探测实际可用的中文字体，
+        # 再按 font.family=sans-serif + font.sans-serif 列表设置。
+        cjk_font = pdf_report.pick_cjk_font()
+        if cjk_font:
+            plt.rcParams["font.family"] = "sans-serif"
+            plt.rcParams["font.sans-serif"] = [cjk_font, "DejaVu Sans"]
+        else:
+            logger.warning("未找到可用中文字体，图表中文可能出现方块"
+                           "（请安装 fonts-noto-cjk）")
         plt.rcParams["axes.unicode_minus"] = False
         palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
         title = p.get("title") or f["name"]

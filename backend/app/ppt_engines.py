@@ -90,10 +90,10 @@ def slide_spec(title: str, subtitle: str, sections: list, chain: list,
     slides = [{"layout": "cover", "title": title,
                "subtitle": subtitle or "文献讲解 · 组会汇报"}]
     for page, (name, items) in zip(spec["pages"], sections):
-        for i in range(0, len(items), 3):
+        for i in range(0, len(items), 4):
             slides.append({"layout": page["layout"], "title": name,
-                           "bullets": items[i:i + 3],
-                           "notes": "；".join(items[i:i + 3])})
+                           "bullets": items[i:i + 4],
+                           "notes": "；".join(items[i:i + 4])})
     for im in (images or [])[:6]:
         slides.append({"layout": "image_full_caption", "title": "原文证据图",
                        "subtitle": im.get("caption") or "文献原图",
@@ -130,10 +130,10 @@ def marp_markdown(title: str, subtitle: str, sections: list, chain: list,
            f"# {title}", "", subtitle or "文献讲解 · 组会汇报", "",
            "<!-- 开场：先一句话说清解决什么问题 -->"]
     for name, items in sections:
-        for i in range(0, len(items), 3):
-            chunk = items[i:i + 3]
+        for i in range(0, len(items), 4):
+            chunk = items[i:i + 4]
             out += ["", "---", "", f"## {name}", ""]
-            out += [f"- {re.sub(r'[*_`]', '', b)[:80]}" for b in chunk]
+            out += [f"- {re.sub(r'[*_`]', '', b)[:190]}" for b in chunk]
             out += ["", f"<!-- {'；'.join(chunk)} -->"]
     if formulas:
         out += ["", "---", "", "## 关键公式", ""]

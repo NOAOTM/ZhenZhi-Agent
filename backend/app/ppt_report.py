@@ -24,21 +24,58 @@ def _shorten(text: str, limit: int = 42) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def _sanitize_mathtext(formula: str) -> str:
+    """把常见 LaTeX 转成 matplotlib mathtext 能渲染的形式。"""
+    s = (formula or "").strip().strip("$").strip()
+    s = re.sub(r"\\\\(?=[A-Za-z])", r"\\", s)  # 双反斜杠命令折叠
+    s = re.sub(r"\\begin\{(?:aligned|align\*?|equation\*?|split)\}", "", s)
+    s = re.sub(r"\\end\{(?:aligned|align\*?|equation\*?|split)\}", "", s)
+    s = s.replace("\\\\", r"\quad ").replace("&", " ")
+    s = re.sub(r"\\[dt]frac", r"\\frac", s)
+    s = re.sub(r"\\(?:operatorname|text|textbf|textit)\{([^{}]*)\}",
+               lambda m: r"\mathrm{" + m.group(1).replace(" ", r"\ ") + "}", s)
+    s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)(?=[()\[\]{}|.])", "", s)
+    s = s.replace(r"\dfrac", r"\frac").replace(r"\limits", "")
+    for uni, cmd in (("Φ", r"\Phi"), ("φ", r"\phi"), ("λ", r"\lambda"),
+                     ("μ", r"\mu"), ("†", r"^{\dagger}"), ("≈", r"\approx"),
+                     ("≤", r"\leq"), ("≥", r"\geq"), ("×", r"\times"),
+                     ("·", r"\cdot"), ("∞", r"\infty"), ("∂", r"\partial"),
+                     ("→", r"\rightarrow"), ("∝", r"\propto")):
+        s = s.replace(uni, cmd)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _formula_png(formula: str) -> bytes | None:
-    """LaTeX 公式 → mathtext 渲染 PNG；失败返回 None（页面退回文本）。"""
+    """LaTeX 公式 → mathtext 渲染 PNG；失败返回 None（页面退回可读文本）。"""
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        fig = plt.figure(figsize=(10, 1.6))
-        fig.text(0.5, 0.5, f"${formula}$", fontsize=26, ha="center", va="center")
+        fig = plt.figure(figsize=(12, 2.2))
+        fig.text(0.5, 0.5, f"${_sanitize_mathtext(formula)}$",
+                 fontsize=30, ha="center", va="center", color="#0F2A43")
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=200, bbox_inches="tight",
-                    transparent=True)
+        fig.savefig(buf, format="png", dpi=220, bbox_inches="tight",
+                    pad_inches=0.12, transparent=True)
         plt.close(fig)
         return buf.getvalue()
     except Exception:
         return None
+
+
+def _fit_picture(slide, data: bytes, x, y, w, h):
+    """按原始宽高比把图片放进框内居中，绝不拉伸变形（公式乱码主因）。"""
+    from pptx.util import Inches
+    try:
+        from PIL import Image
+        iw, ih = Image.open(io.BytesIO(data)).size
+    except Exception:
+        iw, ih = 16, 9
+    scale = min(w / iw, h / ih)
+    pw, ph = iw * scale, ih * scale
+    return slide.shapes.add_picture(
+        io.BytesIO(data), Inches(x + (w - pw) / 2), Inches(y + (h - ph) / 2),
+        width=Inches(pw), height=Inches(ph))
 
 
 def audit_pptx(data: bytes) -> dict:
@@ -63,7 +100,10 @@ def audit_pptx(data: bytes) -> dict:
                                "msg": f"第{i}页形状越界: {shape.shape_type}"})
             if shape.has_text_frame:
                 chars += len(shape.text_frame.text)
-        if chars > 420:
+                if re.search(r"\$\$|\\[A-Za-z]{2,}", shape.text_frame.text):
+                    issues.append({"level": "high",
+                                   "msg": f"第{i}页残留裸 LaTeX（公式乱码）"})
+        if chars > 950:
             issues.append({"level": "medium",
                            "msg": f"第{i}页文字 {chars} 字超预算，宜拆页"})
         if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
@@ -172,68 +212,91 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
     notes(s, f"开场：这篇文献讲《{title}》。先用一句话说清它解决什么问题，"
              "再按 问题→方法→证据→结论 展开，图都是原文证据。")
 
+    # 汇报路线页：先给听众地图，避免逐页孤立
+    if len(sections) >= 2:
+        s = prs.slides.add_slide(blank)
+        header(s, "汇报路线：从问题到证据", "路线")
+        route = [n for n, _ in sections if "逻辑图" not in n][:10]
+        for i, name in enumerate(route):
+            col, row = divmod(i, 5)
+            x, y = 0.8 + col * 6.1, 1.75 + row * 1.0
+            chip = s.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE,
+                                      Inches(x), Inches(y), Inches(5.6), Inches(0.78))
+            chip.fill.solid(); chip.fill.fore_color.rgb = C("EEF4F1" if i % 2 else "E8EEF5")
+            chip.line.color.rgb = C(_pal["accent"])
+            box(s, x + 0.25, y + 0.18, 5.1, 0.45, f"{i + 1:02d}  {name}", 19, _BG, True)
+        notes(s, "路线：" + " → ".join(route) + "。先讲问题与直觉，再讲方法、公式和证据。")
+
     fig_i = 0
-    for name, items in sections:
-        # claim-led：页面只放 3 条短要点，完整解释进备注
-        for i in range(0, len(items), 3):
-            chunk = items[i:i + 3]
+    for sec_idx, (name, items) in enumerate(sections):
+        if "逻辑图" in name:
+            continue
+        # 信息丰富版：每页 4 张编号卡，完整解释上页（不再只放短句）
+        for i in range(0, len(items), 4):
+            chunk = items[i:i + 4]
             s = prs.slides.add_slide(blank)
             header(s, name + ("（续）" if i else ""), "讲解")
-            if _design["pages"][sections.index((name, items))]["layout"] == "cards" and len(chunk) > 1:
-                for ci, b in enumerate(chunk):
-                    card = s.shapes.add_shape(
-                        MSO_SHAPE.ROUNDED_RECTANGLE,
-                        Inches(0.7 + ci * 4.2), Inches(2.1),
-                        Inches(3.9), Inches(3.6))
-                    card.fill.solid()
-                    card.fill.fore_color.rgb = C("EEF4F1")
-                    card.line.color.rgb = C(_pal["accent"])
-                    box(s, 0.95 + ci * 4.2, 2.4, 3.4, 3.0,
-                        _shorten(b, 90), 19)
-            else:
-                box(s, 0.9, 1.9, 11.5, 4.6,
-                    "\n".join(f"• {_shorten(b, 64)}" for b in chunk), 24)
+            for ci, b in enumerate(chunk):
+                col, row = ci % 2, ci // 2
+                x, y = 0.7 + col * 6.05, 1.65 + row * 2.55
+                card = s.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE,
+                                          Inches(x), Inches(y),
+                                          Inches(5.85), Inches(2.3))
+                card.fill.solid()
+                card.fill.fore_color.rgb = C("EEF4F1" if ci % 2 == 0 else "F3F6FA")
+                card.line.color.rgb = C(_pal["accent"])
+                box(s, x + 0.25, y + 0.15, 0.75, 0.45, f"{i + ci + 1:02d}",
+                    20, _ACCENT, True)
+                box(s, x + 0.95, y + 0.18, 4.65, 1.95,
+                    _shorten(b, 190), 17 if len(b) > 105 else 19)
             notes(s, "讲者备注（完整解释）：\n" + "\n".join(f"- {b}" for b in chunk)
                   + "\n讲法：先说结论，再用生活类比解释术语，最后指回原文证据。")
-        # figure-dominant：大图 65% + 窄解读栏，来源贴图
+        # figure-dominant：大图保比例 + 本节要点解读栏，来源贴图
         if fig_i < len(figs) and any(
                 k in name for k in ("方法", "证据", "结果", "原理")):
             im = figs[fig_i]; fig_i += 1
             s = prs.slides.add_slide(blank)
-            header(s, f"原文证据图 {fig_i}", "证据")
-            s.shapes.add_picture(io.BytesIO(im["data"]), Inches(0.6),
-                                 Inches(1.6), width=Inches(8.6),
-                                 height=Inches(5.1))
+            header(s, f"原文证据图 {fig_i}：对照本节结论看", "证据")
+            _fit_picture(s, im["data"], 0.5, 1.55, 8.7, 5.25)
             cap = im.get("caption") or "文献原图，请对照原文图注理解"
-            box(s, 9.5, 1.7, 3.2, 4.8,
-                "怎么看这张图\n• 先看坐标轴与图例\n• 再看趋势/分组差异\n"
-                "• 最后对回结论\n\n" + _shorten(cap, 120), 15, _INK)
+            side = "本节解读\n" + "\n".join(
+                f"• {_shorten(b, 105)}" for b in items[:3])
+            side += "\n\n怎么看：坐标轴/图例 → 趋势或分组 → 对回结论\n\n" + _shorten(cap, 130)
+            box(s, 9.45, 1.6, 3.25, 5.2, side, 14, _INK)
             notes(s, f"来源：{cap}。讲解时逐项指认面板、坐标轴、图例，"
                      "说明这张图支撑哪条结论；不要把图当装饰。")
     while fig_i < len(figs):
         im = figs[fig_i]; fig_i += 1
         s = prs.slides.add_slide(blank)
         header(s, f"原文证据图 {fig_i}", "证据")
-        s.shapes.add_picture(io.BytesIO(im["data"]), Inches(1.4), Inches(1.6),
-                             width=Inches(10.5), height=Inches(5.1))
+        _fit_picture(s, im["data"], 0.9, 1.5, 11.5, 5.15)
         cap = im.get("caption") or "文献原图"
         box(s, 0.9, 6.75, 11.5, 0.35, _shorten(cap, 110), 12, _MUTED)
         notes(s, f"来源：{cap}")
 
     if formulas:
-        s = prs.slides.add_slide(blank)
-        header(s, "关键公式（先看懂每个符号）", "公式")
-        y = 1.8
-        for f in formulas[:3]:
+        from .ppt_legacy import latex_to_text
+        explain = [b for n, it in sections if "公式" in n for b in it if len(b) > 14]
+        for fi, f in enumerate(formulas[:4]):
+            s = prs.slides.add_slide(blank)
+            header(s, f"关键公式 {fi + 1}：先看懂每个符号", "公式")
+            panel = s.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE,
+                                       Inches(0.9), Inches(1.65),
+                                       Inches(11.5), Inches(1.9))
+            panel.fill.solid(); panel.fill.fore_color.rgb = C("F3F6FA")
+            panel.line.color.rgb = C(_pal["accent"])
             png = _formula_png(f)
             if png:
-                s.shapes.add_picture(io.BytesIO(png), Inches(1.2), Inches(y),
-                                     width=Inches(10.9), height=Inches(1.1))
+                _fit_picture(s, png, 1.2, 1.8, 10.9, 1.6)
             else:
-                box(s, 1.2, y, 10.9, 1.0, f, 24, _BG, True, PP_ALIGN.CENTER)
-            y += 1.45
-        notes(s, "公式原文：\n" + "\n".join(formulas)
-              + "\n讲法：逐个符号解释代表什么，再说公式的直觉含义。")
+                box(s, 1.2, 2.15, 10.9, 1.0, latex_to_text("$" + f + "$"),
+                    28, _BG, True, PP_ALIGN.CENTER)
+            chunk = explain[fi * 3:(fi + 1) * 3] or explain[:3]
+            body = "\n".join(f"• {_shorten(b, 170)}" for b in chunk) or \
+                "• 先认左边被求的量，再看右边每一项的来源\n• 参数变大/变小时，观察结果往哪边走"
+            box(s, 1.0, 3.9, 11.3, 2.8, "符号与直觉\n" + body, 19)
+            notes(s, f"公式原文（LaTeX）：{f}\n讲法：逐个符号解释代表什么，"
+                     "再说公式的直觉含义与参数变化方向。")
 
     if chain:
         s = prs.slides.add_slide(blank)

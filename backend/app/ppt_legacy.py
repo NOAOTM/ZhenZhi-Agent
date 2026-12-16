@@ -16,11 +16,68 @@ _INK = "1F2937"
 _MUTED = "6B7280"
 
 
+_GREEK = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ",
+    "epsilon": "ε", "zeta": "ζ", "eta": "η", "theta": "θ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π",
+    "rho": "ρ", "sigma": "σ", "tau": "τ", "phi": "φ", "chi": "χ",
+    "psi": "ψ", "omega": "ω", "Gamma": "Γ", "Delta": "Δ",
+    "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ",
+    "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω", "dagger": "†",
+    "supset": "⊃", "approx": "≈", "simeq": "≃", "leq": "≤",
+    "geq": "≥", "neq": "≠", "times": "×", "cdot": "·",
+    "infty": "∞", "partial": "∂", "nabla": "∇", "sum": "Σ",
+    "prod": "Π", "int": "∫", "rightarrow": "→", "to": "→",
+    "leftarrow": "←", "Rightarrow": "⇒", "propto": "∝",
+    "sim": "∼", "pm": "±", "mp": "∓", "ell": "ℓ",
+}
+_SUB = str.maketrans("0123456789+-=()aehijklmnoprstuvx",
+                     "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ")
+_SUP = str.maketrans("0123456789+-=()in",
+                     "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ")
+
+
+def latex_to_text(text: str) -> str:
+    """把正文里的 LaTeX 转成可读 Unicode，杜绝页面出现 $$/\\Phi 乱码。
+
+    块公式 $$...$$ 本身由公式页渲染成图，正文只保留其前后的解释文字；
+    行内 $...$ 转符号（如 $\\lambda_{13}$ → λ₁₃）。
+    """
+    text = re.sub(r"\$\$.+?\$\$", " ", text or "", flags=re.S)
+
+    def _inline(m):
+        s = m.group(1)
+        s = re.sub(r"\\(?:d?frac|tfrac)\{([^{}]+)\}\{([^{}]+)\}",
+                   r"(\1)/(\2)", s)
+        s = re.sub(r"\\(?:mathrm|text|operatorname)\{([^{}]*)\}", r"\1", s)
+        s = re.sub(r"\\([A-Za-z]+)",
+                   lambda mm: _GREEK.get(mm.group(1), mm.group(1)), s)
+        s = re.sub(r"_\{([^{}]+)\}",
+                   lambda mm: mm.group(1).translate(_SUB)
+                   if all(c in "0123456789+-=()aehijklmnoprstuvx"
+                          for c in mm.group(1)) else "_" + mm.group(1), s)
+        s = re.sub(r"\^\{([^{}]+)\}",
+                   lambda mm: mm.group(1).translate(_SUP)
+                   if all(c in "0123456789+-=()in" for c in mm.group(1))
+                   else "^" + mm.group(1), s)
+        s = re.sub(r"_([0-9A-Za-z])", lambda mm: mm.group(1).translate(_SUB), s)
+        s = re.sub(r"\^([0-9A-Za-z])", lambda mm: mm.group(1).translate(_SUP), s)
+        return s.replace("{", "").replace("}", "").replace("\\", "")
+
+    text = re.sub(r"\$([^$\n]+)\$", _inline, text)
+    # 残留的裸命令（如未加 $ 的 \Phi）同样转符号
+    text = re.sub(r"\\([A-Za-z]+)",
+                  lambda mm: _GREEK.get(mm.group(1), mm.group(1)), text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _clean(text: str) -> str:
+    text = latex_to_text(text)
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = text.replace("**", "").replace("__", "")
     text = re.sub(r"`([^`]+)`", r"\1", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
-    return text.strip(" -*#\t")
+    return text.strip(" -*#\t：:")
 
 
 def _unwrap_outer_markdown_fence(markdown: str) -> str:
@@ -94,11 +151,11 @@ def parse_sections(markdown: str) -> tuple[str, list[tuple[str, list[str]]], lis
         item = re.sub(r"^(?:[-*+]|\d+[.、)])\s*", "", line)
         item = _clean(item)
         if item:
-            # 长段落按句拆，避免一页塞满整段
-            parts = re.split(r"(?<=[。；;])", item) if len(item) > 90 else [item]
-            cur_items.extend(p.strip()[:160] for p in parts if p.strip())
+            # 长段落按句拆但保留完整解释（页面信息量优先，不再截成短句）
+            parts = re.split(r"(?<=[。；;])", item) if len(item) > 240 else [item]
+            cur_items.extend(p.strip()[:260] for p in parts if p.strip())
     flush()
-    return title, sections[:14], chain[:12]
+    return title, sections[:16], chain[:12]
 
 
 def _slide_xml(title: str, bullets: list[str], *, cover: bool = False,
@@ -326,7 +383,8 @@ def build_pptx(markdown: str, subtitle: str = "",
         fig_i += 1
     if formulas:
         slides.append((_slide_xml("关键公式（先看懂每个符号）",
-                                   [f"公式：{f}" for f in formulas]), None))
+                                   [f"公式：{latex_to_text('$' + f + '$')}"
+                                    for f in formulas]), None))
     if chain:
         slides.append((_chain_slide_xml(chain), None))
     slides.append((_slide_xml("讨论", ["这项工作对我们的课题有什么启发？",

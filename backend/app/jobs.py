@@ -485,6 +485,16 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
                 emit(jid, {"type": "artifact", "kind": "pptx",
                            "name": "report.pptx", "url": purl})
                 done += " + report.pptx"
+                # 多引擎产出：JSON spec（PptxGenJS/openwebui 式）+ Marp Markdown
+                for _name, _data, _kind in (
+                        ("slides.json",
+                         ppt_report.build_slide_spec(content, images=figs), "json"),
+                        ("slides.marp.md",
+                         ppt_report.build_marp_markdown(content), "md")):
+                    _url = storage.write_artifact(jid, _name, _data)
+                    emit(jid, {"type": "artifact", "kind": _kind,
+                               "name": _name, "url": _url})
+                    done += f" + {_name}"
             except Exception as exc:  # PPT 失败不拖垮讲解正文
                 logger.warning("汇报 PPT 生成失败: %s", exc)
                 emit(jid, {"type": "notice", "message": "汇报 PPT 生成失败，讲解正文不受影响"})

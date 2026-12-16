@@ -10,6 +10,7 @@ import re
 import zipfile
 
 # 复用旧解析（围栏剥离/小节/公式抽取逻辑不变）
+from . import ppt_engines
 from .ppt_legacy import (  # noqa: F401
     _unwrap_outer_markdown_fence, build_pptx as _legacy_build,
     extract_formulas, parse_sections)
@@ -76,6 +77,27 @@ def audit_pptx(data: bytes) -> dict:
             "notes": notes, "issues": issues}
 
 
+def build_slide_spec(markdown, subtitle="", images=None):
+    title, sections, chain = parse_sections(markdown)
+    return ppt_engines.spec_json(title, subtitle, sections, chain,
+                                 extract_formulas(markdown), images)
+
+
+def build_marp_markdown(markdown, subtitle=""):
+    title, sections, chain = parse_sections(markdown)
+    return ppt_engines.marp_markdown(title, subtitle, sections, chain,
+                                     extract_formulas(markdown))
+
+
+def _add_transition(slide):
+    """ppt-master 式原生转场：淡入（OOXML p:transition）。"""
+    from pptx.oxml.ns import qn
+    from lxml import etree
+    el = etree.SubElement(slide._element, qn("p:transition"))
+    el.set("spd", "med")
+    etree.SubElement(el, qn("p:fade"))
+
+
 def build_pptx(markdown: str, subtitle: str = "",
                images: list[dict] | None = None) -> bytes:
     data, _audit = build_pptx_with_audit(markdown, subtitle, images)
@@ -97,6 +119,8 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
 
     title, sections, chain = parse_sections(markdown)
     formulas = extract_formulas(markdown)
+    _design = ppt_engines.design_spec(title, sections)
+    _pal = _design["palette"]
     figs = [im for im in (images or [])
             if im.get("data") and im.get("ext") in ("png", "jpg", "jpeg")][:6]
     prs = Presentation()
@@ -155,8 +179,20 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
             chunk = items[i:i + 3]
             s = prs.slides.add_slide(blank)
             header(s, name + ("（续）" if i else ""), "讲解")
-            box(s, 0.9, 1.9, 11.5, 4.6,
-                "\n".join(f"• {_shorten(b, 64)}" for b in chunk), 24)
+            if _design["pages"][sections.index((name, items))]["layout"] == "cards" and len(chunk) > 1:
+                for ci, b in enumerate(chunk):
+                    card = s.shapes.add_shape(
+                        MSO_SHAPE.ROUNDED_RECTANGLE,
+                        Inches(0.7 + ci * 4.2), Inches(2.1),
+                        Inches(3.9), Inches(3.6))
+                    card.fill.solid()
+                    card.fill.fore_color.rgb = C("EEF4F1")
+                    card.line.color.rgb = C(_pal["accent"])
+                    box(s, 0.95 + ci * 4.2, 2.4, 3.4, 3.0,
+                        _shorten(b, 90), 19)
+            else:
+                box(s, 0.9, 1.9, 11.5, 4.6,
+                    "\n".join(f"• {_shorten(b, 64)}" for b in chunk), 24)
             notes(s, "讲者备注（完整解释）：\n" + "\n".join(f"- {b}" for b in chunk)
                   + "\n讲法：先说结论，再用生活类比解释术语，最后指回原文证据。")
         # figure-dominant：大图 65% + 窄解读栏，来源贴图
@@ -236,6 +272,32 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
                 ar.line.fill.background()
         notes(s, "因果链：" + " → ".join(nodes) + "。逐步讲清每一步为什么成立。")
 
+    # ppt-master 原生深度：原生表格页 + 原生图表页（可编辑数据）
+    s = prs.slides.add_slide(blank)
+    header(s, "证据一览（原生表格）", "证据")
+    rows = [(n, str(len(it))) for n, it in sections][:8]
+    tbl_shape = s.shapes.add_table(len(rows) + 1, 2, Inches(1.2),
+                                   Inches(1.8), Inches(10.9), Inches(4.6))
+    tbl = tbl_shape.table
+    for j, htxt in enumerate(("小节", "要点数")):
+        tbl.cell(0, j).text = htxt
+    for i, (a, b) in enumerate(rows, 1):
+        tbl.cell(i, 0).text, tbl.cell(i, 1).text = a, b
+    notes(s, "原生表格：可在 PowerPoint 中直接改数，讲解时指认证据分布。")
+    try:
+        from pptx.chart.data import CategoryChartData
+        from pptx.enum.chart import XL_CHART_TYPE
+        cd = CategoryChartData()
+        cd.categories = [n[:10] for n, _ in sections][:8]
+        cd.add_series("要点数", [len(it) for _, it in sections][:8])
+        s = prs.slides.add_slide(blank)
+        header(s, "讲解结构分布（原生图表）", "结构")
+        s.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1.2),
+                           Inches(1.8), Inches(10.9), Inches(4.8), cd)
+        notes(s, "原生图表：数据为各小节要点数，可在 PowerPoint 中编辑数据。")
+    except Exception:
+        pass
+
     s = prs.slides.add_slide(blank)
     header(s, "讨论", "讨论")
     box(s, 0.9, 1.9, 11.5, 4.0,
@@ -243,6 +305,12 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
         "• 下一步可以借鉴或改进的点是什么？", 24)
     notes(s, "收尾：复述一句话结论，抛出讨论问题，邀请听众质疑证据强度。")
 
+    for slide in prs.slides:
+        _add_transition(slide)
     buf = io.BytesIO(); prs.save(buf)
     data = buf.getvalue()
-    return data, audit_pptx(data)
+    audit = audit_pptx(data)
+    audit["design"] = _design
+    audit["evaluation"] = ppt_engines.evaluate_design(audit, _design)
+    audit["engines"] = ppt_engines.ENGINES
+    return data, audit

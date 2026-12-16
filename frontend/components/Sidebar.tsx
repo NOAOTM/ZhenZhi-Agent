@@ -47,7 +47,7 @@ export default function Sidebar({ onNavigate }: { onNavigate: () => void }) {
     [convs, query],
   );
 
-  const navItems: { key: ModuleKey | 'prefs'; label: string; icon: React.ReactNode; path: string; accent: string }[] = [
+  const navItems: { key: ModuleKey | 'prefs' | 'openui'; label: string; icon: React.ReactNode; path: string; accent: string }[] = [
     ...(['agent', 'figure', 'polish', 'translate'] as ModuleKey[]).map(k => ({
       key: k,
       label: MODULES[k].navLabel,
@@ -57,6 +57,7 @@ export default function Sidebar({ onNavigate }: { onNavigate: () => void }) {
       path: MODULES[k].path,
       accent: NAV_ACCENTS[k],
     })),
+    { key: 'openui', label: '界面生成', icon: <Icon name="sparkle" size={18} />, path: '/openui', accent: 'var(--color-primary)' },
     { key: 'prefs', label: '研究偏好', icon: <Icon name="prefs" size={18} />, path: '/prefs', accent: 'var(--color-settings)' },
   ];
 
@@ -83,7 +84,7 @@ export default function Sidebar({ onNavigate }: { onNavigate: () => void }) {
           {navItems.map(item => (
             <Link
               key={item.key}
-              href={item.key === 'prefs' ? item.path
+              href={item.key === 'prefs' || item.key === 'openui' ? item.path
                 : `${item.path}${moduleConv[item.key] ? `?c=${moduleConv[item.key]}` : ''}`}
               className={`nav-item ${isActive(item.path) ? 'active' : ''}`}
               style={{ '--nav-accent': item.accent } as React.CSSProperties}

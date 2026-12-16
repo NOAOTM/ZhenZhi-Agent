@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     image_width: int = 768
     image_height: int = 768
 
+    # ===== 模块十二：OpenUI 界面生成（wandb/openui sidecar）=====
+    # compose 网络内地址，例：http://openui:7878。留空 = 未启用，接口如实报错。
+    # OpenUI 无强鉴权，禁止公网裸暴露；对外经 /api/openui/proxy 登录后访问。
+    openui_url: str = "http://openui:7878"
+    openui_timeout: int = 180
+
     frontend_port: int = 3100
     backend_port: int = 8100
     cors_origins: str = "http://localhost:3100"
@@ -118,6 +124,10 @@ class Settings(BaseSettings):
             errors.append("MIN_FREE_MEM_MB 不得为负")
         if self.image_backend_url and not self.image_backend_url.startswith("http"):
             errors.append("IMAGE_BACKEND_URL 必须是 http(s)://host:port 或留空")
+        if self.openui_url and not self.openui_url.startswith("http"):
+            errors.append("OPENUI_URL 必须是 http(s)://host:port 或留空")
+        if self.openui_timeout <= 0:
+            errors.append("OPENUI_TIMEOUT 必须为正（秒）")
         if self.image_timeout <= 0:
             errors.append("IMAGE_TIMEOUT 必须为正（秒）")
         if errors:

@@ -1,0 +1,22 @@
+# LiteLLM model list for ZhenZhi-Agent. Keys come from instance env only.
+model_list:
+  - model_name: local-qwen3-4b
+    litellm_params:
+      model: ollama_chat/qwen3:4b
+      api_base: http://host.docker.internal:11434
+  - model_name: local-deepseek-r1-7b
+    litellm_params:
+      model: ollama_chat/deepseek-r1:7b
+      api_base: http://host.docker.internal:11434
+  # Free cloud model (Agnes flash only; Pro variants are paid - do not add).
+  # Uncomment after the owner sets AGNES_API_KEY on the instance.
+  # - model_name: agnes-flash
+  #   litellm_params:
+  #     model: openai/agnes-3.0-flash
+  #     api_base: https://api.agnes-ai.cn/v1
+  #     api_key: os.environ/AGNES_API_KEY
+
+litellm_settings:
+  drop_params: true
+  num_retries: 1
+  request_timeout: 300

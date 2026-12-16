@@ -1,0 +1,10 @@
+# Minimal SearXNG settings: JSON API on, loopback/private use only.
+# Replace secret_key on the instance before first start; do not commit the real one.
+use_default_settings: true
+server:
+  secret_key: "CHANGE_ME_ON_INSTANCE"
+  limiter: false
+search:
+  formats:
+    - html
+    - json

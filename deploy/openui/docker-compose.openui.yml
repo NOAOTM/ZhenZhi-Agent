@@ -1,0 +1,65 @@
+# ZhenZhi-Agent OpenUI sidecar overlay (additive, does not replace main compose)
+# Usage on the Aliyun instance, from the ZhenZhi-Agent checkout:
+#   docker compose -f docker-compose.yml -f deploy/openui/docker-compose.openui.yml up -d openui
+# Optional profiles (start one at a time on the 4C/8GB instance):
+#   --profile gateway   LiteLLM unified model gateway (loopback only)
+#   --profile search    SearXNG free JSON search (loopback only)
+# Docling is intentionally NOT included: its CPU image is ~4.4GB and the
+# instance disk was 81% used (7.2GB free) at last check. Revisit after cleanup.
+services:
+  openui:
+    image: ghcr.io/wandb/openui:latest
+    container_name: zhenzhi-openui
+    restart: unless-stopped
+    # Loopback only: OpenUI has no strong built-in auth. Expose via the
+    # existing frontend/reverse proxy or an SSH tunnel, never raw 0.0.0.0.
+    ports:
+      - "127.0.0.1:${OPENUI_PORT:-7878}:7878"
+    environment:
+      # Host Ollama (deepseek-r1:7b / qwen3:4b already on the instance).
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      # Optional free-model keys, filled by the owner on the instance only.
+      # Never commit real keys to GitHub.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    mem_limit: 1g
+    networks: [keyan-net]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: zhenzhi-litellm
+    profiles: [gateway]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in instance .env}
+    volumes:
+      - ../litellm/config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    mem_limit: 1g
+    networks: [keyan-net]
+
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: zhenzhi-searxng
+    profiles: [search]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${SEARXNG_PORT:-8888}:8080"
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:${SEARXNG_PORT:-8888}/
+    volumes:
+      - ../searxng/settings.yml:/etc/searxng/settings.yml:ro
+    mem_limit: 512m
+    networks: [keyan-net]
+
+networks:
+  keyan-net:
+    external: true
+    name: keyan-net

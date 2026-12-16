@@ -23,7 +23,7 @@ def test_ppt_embeds_figure_formula_and_diagram():
     assert "ppt/media/image1.png" in z.namelist()
     xml = b"".join(z.read(n) for n in z.namelist()
                    if n.startswith("ppt/slides/slide")).decode()
-    for k in ("原文证据图", "关键公式", "原理解释图"):
+    for k in ("原文证据图", "关键公式", "论证链地图"):
         assert k in xml
 
 def test_extract_formulas():
@@ -57,7 +57,7 @@ A["问题"] --> B["方法"] --> C["结论"]
     xml = b"".join(z.read(n) for n in z.namelist()
                    if n.startswith("ppt/slides/slide")).decode()
     assert "$$" not in xml and "\\Phi" not in xml and "\\lambda" not in xml
-    assert "Φ" in xml and "λ₁₃" in xml and "汇报路线" in xml
+    assert "Φ" in xml and "λ₁₃" in xml and "论证链地图" in xml
     assert audit["ok"], audit["issues"]
     assert ppt_report._sanitize_mathtext(r"\dfrac{1}{\sqrt{14}}\text{ GeV}") \
         == r"\frac{1}{\sqrt{14}}\mathrm{\ GeV}"

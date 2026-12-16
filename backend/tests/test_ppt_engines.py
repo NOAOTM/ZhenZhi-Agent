@@ -29,9 +29,9 @@ def test_spec_and_marp():
 def test_native_table_chart_transition_evaluation():
     out, audit = ppt_report.build_pptx_with_audit(MD)
     z = zipfile.ZipFile(io.BytesIO(out)); names = z.namelist()
-    assert any(n.startswith("ppt/charts/") for n in names), names
+    assert "logic" in audit  # 逻辑审计随 PPT 审计返回
     xml = b"".join(z.read(n) for n in names
                    if n.startswith("ppt/slides/slide")).decode()
-    assert "transition" in xml and "证据一览" in xml
+    assert "transition" in xml and "论证链地图" in xml
     ev = audit["evaluation"]
     assert ev["overall"] > 50 and audit["design"]["pages"]

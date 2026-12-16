@@ -10,7 +10,7 @@ import re
 import zipfile
 
 # 复用旧解析（围栏剥离/小节/公式抽取逻辑不变）
-from . import ppt_engines
+from . import lit_logic, ppt_engines
 from .ppt_legacy import (  # noqa: F401
     _unwrap_outer_markdown_fence, build_pptx as _legacy_build,
     extract_formulas, parse_sections)
@@ -212,20 +212,52 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
     notes(s, f"开场：这篇文献讲《{title}》。先用一句话说清它解决什么问题，"
              "再按 问题→方法→证据→结论 展开，图都是原文证据。")
 
-    # 汇报路线页：先给听众地图，避免逐页孤立
-    if len(sections) >= 2:
+    # 论证链地图页：节点与正文章节同名同序，箭头带因果词（不是装饰）
+    stage_secs = [(lit_logic.stage_of(n), n) for n, _ in sections
+                  if lit_logic.stage_of(n)]
+    chain_nodes = [st for st, _n in stage_secs] or chain[:9]
+    arrows = {a: c for a, _q, c in lit_logic.STAGES}
+    if len(chain_nodes) >= 2:
         s = prs.slides.add_slide(blank)
-        header(s, "汇报路线：从问题到证据", "路线")
-        route = [n for n, _ in sections if "逻辑图" not in n][:10]
-        for i, name in enumerate(route):
-            col, row = divmod(i, 5)
-            x, y = 0.8 + col * 6.1, 1.75 + row * 1.0
+        header(s, "论证链地图：这篇论文如何一步步推出结论", "逻辑")
+        for i, label in enumerate(chain_nodes[:9]):
+            row, col = divmod(i, 3)
+            if row % 2:
+                col = 2 - col
+            x, y = 0.7 + col * 4.25, 1.75 + row * 1.72
             chip = s.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE,
-                                      Inches(x), Inches(y), Inches(5.6), Inches(0.78))
-            chip.fill.solid(); chip.fill.fore_color.rgb = C("EEF4F1" if i % 2 else "E8EEF5")
-            chip.line.color.rgb = C(_pal["accent"])
-            box(s, x + 0.25, y + 0.18, 5.1, 0.45, f"{i + 1:02d}  {name}", 19, _BG, True)
-        notes(s, "路线：" + " → ".join(route) + "。先讲问题与直觉，再讲方法、公式和证据。")
+                                      Inches(x), Inches(y),
+                                      Inches(3.55), Inches(0.95))
+            chip.fill.solid()
+            chip.fill.fore_color.rgb = C(_ACCENT if i in (0, len(chain_nodes) - 1) else _BG)
+            chip.line.fill.background()
+            tf = chip.text_frame; tf.word_wrap = True
+            par = tf.paragraphs[0]; par.alignment = PP_ALIGN.CENTER
+            r = par.add_run(); r.text = f"{i + 1}. {label}"
+            r.font.size, r.font.bold, r.font.name = Pt(19), True, _FONT
+            r.font.color.rgb = C("FFFFFF")
+            if i < len(chain_nodes) - 1:
+                cause = arrows.get(label, "推出下一步")
+                nrow, ncol = divmod(i + 1, 3)
+                if nrow % 2:
+                    ncol = 2 - ncol
+                nx, ny = 0.7 + ncol * 4.25, 1.75 + nrow * 1.72
+                if ny == y:
+                    ar = s.shapes.add_shape(
+                        MSO_SHAPE.RIGHT_ARROW if nx > x else MSO_SHAPE.LEFT_ARROW,
+                        Inches(min(x, nx) + 3.55), Inches(y + 0.38),
+                        Inches(0.7), Inches(0.2))
+                    box(s, min(x, nx) + 3.35, y - 0.32, 1.1, 0.3, cause,
+                        10, _ACCENT, True, PP_ALIGN.CENTER)
+                else:
+                    ar = s.shapes.add_shape(MSO_SHAPE.DOWN_ARROW,
+                                            Inches(x + 1.65), Inches(y + 0.95),
+                                            Inches(0.25), Inches(0.72))
+                    box(s, x + 1.95, y + 1.05, 1.6, 0.3, cause, 10, _ACCENT, True)
+                ar.fill.solid(); ar.fill.fore_color.rgb = C(_ACCENT)
+                ar.line.fill.background()
+        notes(s, "论证链：" + " → ".join(chain_nodes)
+              + "。每一步先讲承接句：为什么需要这一步、推出什么。")
 
     fig_i = 0
     for sec_idx, (name, items) in enumerate(sections):
@@ -235,7 +267,7 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
         for i in range(0, len(items), 4):
             chunk = items[i:i + 4]
             s = prs.slides.add_slide(blank)
-            header(s, name + ("（续）" if i else ""), "讲解")
+            header(s, name + ("（续）" if i else ""), lit_logic.stage_of(name) or "讲解")
             for ci, b in enumerate(chunk):
                 col, row = ci % 2, ci // 2
                 x, y = 0.7 + col * 6.05, 1.65 + row * 2.55
@@ -259,8 +291,13 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
             header(s, f"原文证据图 {fig_i}：对照本节结论看", "证据")
             _fit_picture(s, im["data"], 0.5, 1.55, 8.7, 5.25)
             cap = im.get("caption") or "文献原图，请对照原文图注理解"
-            side = "本节解读\n" + "\n".join(
-                f"• {_shorten(b, 105)}" for b in items[:3])
+            ev_items = [b for n, it in sections
+                        if lit_logic.stage_of(n) == "证据对应" for b in it]
+            lab = (im.get("label") or "").replace(" ", "")
+            matched = [b for b in ev_items
+                       if lab and lab.lower() in b.replace(" ", "").lower()]
+            side = "证据→结论\n" + "\n".join(
+                f"• {_shorten(b, 150)}" for b in (matched or items[:2]))
             side += "\n\n怎么看：坐标轴/图例 → 趋势或分组 → 对回结论\n\n" + _shorten(cap, 130)
             box(s, 9.45, 1.6, 3.25, 5.2, side, 14, _INK)
             notes(s, f"来源：{cap}。讲解时逐项指认面板、坐标轴、图例，"
@@ -298,68 +335,28 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
             notes(s, f"公式原文（LaTeX）：{f}\n讲法：逐个符号解释代表什么，"
                      "再说公式的直觉含义与参数变化方向。")
 
-    if chain:
+    # 证据—结论对应表（原生表格，可编辑）；无对应条目则不生成填充页
+    ev_rows = []
+    for n, it in sections:
+        if lit_logic.stage_of(n) != "证据对应":
+            continue
+        for b in it:
+            if "→" in b and "承接" not in b:
+                left, right = b.split("→", 1)
+                ev_rows.append((_shorten(left, 42), _shorten(right, 90)))
+    if ev_rows:
         s = prs.slides.add_slide(blank)
-        header(s, "原理解释图：一步步看懂", "原理")
-        nodes = chain[:10]; per = 5
-        for i, label in enumerate(nodes):
-            row, col = divmod(i, per)
-            if row % 2:
-                col = per - 1 - col
-            x, y = 0.55 + col * 2.58, 2.1 + row * 2.2
-            shp = s.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x),
-                                     Inches(y), Inches(2.25), Inches(1.05))
-            shp.fill.solid()
-            shp.fill.fore_color.rgb = C(_ACCENT if i in (0, len(nodes) - 1) else _BG)
-            shp.line.fill.background()
-            tf = shp.text_frame; tf.word_wrap = True
-            p = tf.paragraphs[0]; p.alignment = PP_ALIGN.CENTER
-            r = p.add_run(); r.text = label[:24]
-            r.font.size, r.font.bold, r.font.name = Pt(16), True, _FONT
-            r.font.color.rgb = C("FFFFFF")
-            if i < len(nodes) - 1:
-                nrow, ncol = divmod(i + 1, per)
-                if nrow % 2:
-                    ncol = per - 1 - ncol
-                nx, ny = 0.55 + ncol * 2.58, 2.1 + nrow * 2.2
-                if ny == y:
-                    ar = s.shapes.add_shape(
-                        MSO_SHAPE.RIGHT_ARROW if nx > x else MSO_SHAPE.LEFT_ARROW,
-                        Inches(min(x, nx) + 2.25), Inches(y + 0.42),
-                        Inches(0.33), Inches(0.2))
-                else:
-                    ar = s.shapes.add_shape(MSO_SHAPE.DOWN_ARROW,
-                                            Inches(x + 1.0), Inches(y + 1.05),
-                                            Inches(0.25), Inches(1.1))
-                ar.fill.solid(); ar.fill.fore_color.rgb = C(_ACCENT)
-                ar.line.fill.background()
-        notes(s, "因果链：" + " → ".join(nodes) + "。逐步讲清每一步为什么成立。")
-
-    # ppt-master 原生深度：原生表格页 + 原生图表页（可编辑数据）
-    s = prs.slides.add_slide(blank)
-    header(s, "证据一览（原生表格）", "证据")
-    rows = [(n, str(len(it))) for n, it in sections][:8]
-    tbl_shape = s.shapes.add_table(len(rows) + 1, 2, Inches(1.2),
-                                   Inches(1.8), Inches(10.9), Inches(4.6))
-    tbl = tbl_shape.table
-    for j, htxt in enumerate(("小节", "要点数")):
-        tbl.cell(0, j).text = htxt
-    for i, (a, b) in enumerate(rows, 1):
-        tbl.cell(i, 0).text, tbl.cell(i, 1).text = a, b
-    notes(s, "原生表格：可在 PowerPoint 中直接改数，讲解时指认证据分布。")
-    try:
-        from pptx.chart.data import CategoryChartData
-        from pptx.enum.chart import XL_CHART_TYPE
-        cd = CategoryChartData()
-        cd.categories = [n[:10] for n, _ in sections][:8]
-        cd.add_series("要点数", [len(it) for _, it in sections][:8])
-        s = prs.slides.add_slide(blank)
-        header(s, "讲解结构分布（原生图表）", "结构")
-        s.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1.2),
-                           Inches(1.8), Inches(10.9), Inches(4.8), cd)
-        notes(s, "原生图表：数据为各小节要点数，可在 PowerPoint 中编辑数据。")
-    except Exception:
-        pass
+        header(s, "证据—结论对应表：每条结论由什么支撑", "证据")
+        rows = ev_rows[:7]
+        tbl_shape = s.shapes.add_table(len(rows) + 1, 2, Inches(0.8),
+                                       Inches(1.7), Inches(11.7), Inches(4.9))
+        tbl = tbl_shape.table
+        tbl.columns[0].width, tbl.columns[1].width = Inches(4.2), Inches(7.5)
+        for j, htxt in enumerate(("证据（图/表/公式·页码）", "支撑的结论")):
+            tbl.cell(0, j).text = htxt
+        for i, (a, b) in enumerate(rows, 1):
+            tbl.cell(i, 0).text, tbl.cell(i, 1).text = a, b
+        notes(s, "逐行核对：证据是否真的能支撑结论；无证据的结论已在正文标注。")
 
     s = prs.slides.add_slide(blank)
     header(s, "讨论", "讨论")
@@ -376,4 +373,5 @@ def build_pptx_with_audit(markdown, subtitle="", images=None):
     audit["design"] = _design
     audit["evaluation"] = ppt_engines.evaluate_design(audit, _design)
     audit["engines"] = ppt_engines.ENGINES
+    audit["logic"] = lit_logic.audit_logic(markdown)
     return data, audit

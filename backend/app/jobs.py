@@ -10,7 +10,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, diagrams, pdf_report, ppt_report, storage
+from . import db, diagrams, lit_logic, pdf_report, ppt_report, storage
 from .chart_data import formula_rows, read_table
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
@@ -26,24 +26,7 @@ LEVELS = {"instant", "light", "standard", "deep", "research", "ultra"}
 OVERRIDES = {None, "fast", "big"}
 
 SKILL_SYSTEM = {
-    "lit-guide": (
-        "你是文献讲解专家，像组会汇报人一样讲清这篇文献。仅依据用户提供的文献摘录输出 Markdown，"
-        "面向知识小白讲解：先用生活类比建立直觉，再讲细节，术语首次出现必须用一句话解释。"
-        "依次用二级标题分节：一句话讲清、小白类比（一个生活化比喻讲清核心思想）、研究背景与问题、"
-        "原理解释（因果链一步步推导为什么这样做就有效）、方法拆解（按步骤编号）、"
-        "关键公式（原文核心公式用 $$...$$ 写出，逐个解释每个符号代表什么、公式的直觉含义，"
-        "原文无公式则写「原文未提及」）、关键证据与结果（指出对应原文哪张图/表、图里看什么）、"
-        "结论与贡献、局限与存疑、组会可讲要点、听众可能追问（附基于原文的回答要点）、论证逻辑图。"
-        "最后一节只放一个 ```mermaid 代码块：flowchart TD，节点不超过 10 个，标签不超过 12 字且"
-        "用双引号包裹（如 A[\"研究问题\"] --> B[\"核心方法\"]），标签内禁用括号、冒号、分号。"
-        "内容必须丰富、能直接上台讲：每节写 5-7 条要点，每条 60-120 字，"
-        "依次覆盖「是什么/为什么/怎么做/证据或数值/对小白的直觉解释/意义」，"
-        "关键数值、参数、图号、公式编号只要原文有就写进要点，不要只写结论短句。"
-        "关键公式节：每个公式单独一行 $$...$$，其后逐符号解释（符号—含义—量级或作用），"
-        "再补一句公式直觉和一个极端情形/参数变化时结果如何变。"
-        "关键证据节逐张图说明横纵轴、曲线或分组、关键数值与支撑的结论。"
-        "正文除块公式外不要写 LaTeX 命令，符号直接用 Unicode（如 Φ、λ、μ）。"
-        "不得编造文本中不存在的数据或结论；文本信息不足的项写明「原文未提及」。"),
+    "lit-guide": lit_logic.PROMPT,
     "knowledge-front": (
         "你是学科前沿博客专栏作者。基于你的模型知识（非实时检索）围绕用户的研究方向撰写 3-4 篇前沿随笔。"
         "输出格式：先一行说明「基于模型知识，非实时文献检索」，随后输出一个 ```json 代码块，内容为 "
@@ -388,28 +371,25 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
             raise ValueError(meta["index_error"] or "文件解析失败，请改用文字版 PDF 或粘贴文本")
         tr.finish("index", meta["notice"].replace("✅ ", ""))
         tr.start("retrieve")
-        query = (p.get("question") or p.get("topic") or
-                 "研究背景 方法 关键技术 实验结果 结论 局限性").strip()
-        picked = await run_in_threadpool(storage.retrieve, f, query, 2600)
-        if not picked:
+        # 按论证链分阶段取原文（旧逻辑只取≤8段/2600token，模型只能套模板）
+        chunks = await run_in_threadpool(storage.load_chunks, f)
+        body = lit_logic.argument_context(chunks)
+        if not body:
             tr.fail("retrieve", "没有检索到可用片段")
             raise ValueError("文献没有可检索到的正文片段")
         loc = "页" if f["ext"] == "pdf" else "块"
-        tr.finish("retrieve", f"取用 {len(picked)} 段（共 {meta['chunks']} 段）")
-        head = (f"文献《{f['name']}》共 {meta['pages']} {loc}，本次按问题节选 "
-                f"{len(picked)} 段相关原文（非全文）：")
-        body = "\n\n".join(f"〔第 {c.get('page', '?')} {loc}〕\n{c.get('text', '')}" for c in picked)
-        return head + "\n\n" + body
+        tr.finish("retrieve", f"按论证链分阶段节选（共 {meta['chunks']} 段）")
+        head = f"文献《{f['name']}》共 {meta['pages']} {loc}。"
+        q = (p.get("question") or "").strip()
+        return head + ("\n用户问题：" + q if q else "") + "\n\n" + body
     text = (p.get("text") or "").strip()
     if len(text) < 40:
         raise ValueError("文献文本过短（<40 字），无法讲解；请上传文字版 PDF 或粘贴全文")
     tr.skip("index", "使用粘贴文本")
     tr.start("retrieve")
-    picked = await run_in_threadpool(
-        storage.select_from_text, text, (p.get("question") or "研究背景 方法 结果 结论"), 2600)
-    tr.finish("retrieve", f"取用 {len(picked)} 段")
-    return "用户粘贴的文献原文（按相关性节选）：\n\n" + "\n\n".join(
-        f"〔片段 {i + 1}〕\n{c['text']}" for i, c in enumerate(picked))
+    chunks = storage.build_chunks(storage._split_plain(text))
+    tr.finish("retrieve", f"按论证链分阶段节选（共 {len(chunks)} 段）")
+    return "用户粘贴的文献原文。\n\n" + lit_logic.argument_context(chunks)
 
 
 async def run_doc(jid: str, p: dict, service, kind: str) -> None:
@@ -440,6 +420,31 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
     if not content:
         tr.fail("reason", "模型未返回内容")
         raise ValueError("模型未返回内容")
+
+    if kind == "lit-guide":
+        # 逻辑审计：缺阶段/承接/证据对应时让模型按审计意见修复一轮
+        logic = lit_logic.audit_logic(content)
+        if not logic["ok"]:
+            emit(jid, {"type": "notice",
+                       "message": "逻辑审计未通过，正在按论证链修复讲解结构"})
+            try:
+                res = await service.chat(
+                    "reason",
+                    [{"role": "system", "content": lit_logic.PROMPT},
+                     {"role": "user", "content":
+                      "下面是初稿与逻辑审计意见。保留初稿中源自原文的事实，"
+                      "按审计意见重排章节顺序、补承接句、补证据→结论对应与页码，"
+                      "输出完整修订稿，不要解释。\n审计意见："
+                      + "；".join(i["msg"] for i in logic["issues"])
+                      + "\n\n初稿：\n" + content[:16000]}],
+                    level=level)
+                fixed = (res.get("text") or res.get("content") or "").strip()
+                if fixed and lit_logic.audit_logic(fixed)["ok"]:
+                    content = fixed
+                    emit(jid, {"type": "content", "delta": "\n\n（已按逻辑审计修复结构）"})
+            except Exception as exc:
+                logger.warning("逻辑审计修复失败: %s", exc)
+        logger.info("逻辑审计: %s", lit_logic.audit_logic(content))
 
     spec = STRUCTURED.get(kind)
     if spec:
@@ -492,6 +497,13 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
                 emit(jid, {"type": "artifact", "kind": "pptx",
                            "name": "report.pptx", "url": purl})
                 done += " + report.pptx"
+                _la = lit_logic.audit_logic(content)
+                _aurl = storage.write_artifact(
+                    jid, "lit-audit.json",
+                    json.dumps({"logic": _la, "ppt": audit},
+                               ensure_ascii=False, indent=2))
+                emit(jid, {"type": "artifact", "kind": "json",
+                           "name": "lit-audit.json", "url": _aurl})
                 # 多引擎产出：JSON spec（PptxGenJS/openwebui 式）+ Marp Markdown
                 for _name, _data, _kind in (
                         ("slides.json",

@@ -514,3 +514,43 @@ def read_head(path: str, limit_bytes: int) -> tuple[str, bool]:
     with p.open("rb") as fh:
         raw = fh.read(limit_bytes)
     return raw.decode("utf-8", errors="replace"), cut
+
+
+def extract_pdf_figures(rec: dict, max_n: int = 4) -> list[dict]:
+    """抽 PDF 内嵌位图作 PPT 文献原图。矢量图无内嵌位图时返回空，不硬凑。
+
+    过滤小图标/装饰图（<15KB），去重，按页序取最大的 max_n 张。
+    返回 [{data, ext, caption}]，失败静默返回 []（PPT 无图也能生成）。
+    """
+    if rec.get("ext") != "pdf":
+        return []
+    try:
+        import hashlib
+        from pypdf import PdfReader
+        reader = PdfReader(str(rec["path"]))
+        seen, found = set(), []
+        for page_no, page in enumerate(reader.pages[:PDF_MAX_PAGES], 1):
+            try:
+                imgs = list(page.images)
+            except Exception:
+                continue
+            for im in imgs:
+                try:
+                    data = im.data
+                except Exception:
+                    continue
+                ext = (im.name.rsplit(".", 1)[-1].lower()
+                       if "." in (im.name or "") else "")
+                if ext not in ("png", "jpg", "jpeg") or not (15_000 <= len(data) <= 3_000_000):
+                    continue
+                h = hashlib.md5(data).hexdigest()
+                if h in seen:
+                    continue
+                seen.add(h)
+                found.append({"data": data, "ext": ext, "page": page_no,
+                              "caption": f"文献原图 · 出自《{rec['name']}》第 {page_no} 页，"
+                                         "请对照原文图注理解（图为原文，未做改动）"})
+        found.sort(key=lambda d: -len(d["data"]))
+        return sorted(found[:max_n], key=lambda d: d["page"])
+    except Exception:
+        return []

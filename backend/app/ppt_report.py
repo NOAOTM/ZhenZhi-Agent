@@ -213,19 +213,125 @@ def _rels(pairs: list[tuple[str, str, str]]) -> str:
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 
-def build_pptx(markdown: str, subtitle: str = "") -> bytes:
-    """Markdown → .pptx 字节。内容为空时也产出标题+讨论两页，不抛错。"""
+def extract_formulas(markdown: str) -> list[str]:
+    """抽 $$...$$ 块公式与含等号的行内公式，供公式页大字展示。"""
+    md = _unwrap_outer_markdown_fence(markdown or "")
+    out = [re.sub(r"\s+", " ", f).strip()[:220]
+           for f in re.findall(r"\$\$(.+?)\$\$", md, re.S)]
+    if not out:
+        out = [f.strip()[:220] for f in re.findall(r"\$([^$\n]*=[^$\n]*)\$", md)]
+    return [f for f in out if f][:6]
+
+
+def _pic_slide_xml(title: str, caption: str, rid: str) -> str:
+    pic = (f'<p:pic><p:nvPicPr><p:cNvPr id="10" name="Figure"/>'
+           f'<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/>'
+           f'</p:nvPicPr><p:blipFill><a:blip r:embed="{rid}"/>'
+           f'<a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+           f'<p:spPr><a:xfrm><a:off x="1371600" y="1188720"/>'
+           f'<a:ext cx="9448800" cy="4389120"/></a:xfrm>'
+           f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>')
+    head = _slide_xml(title, [])
+    # 复用普通页骨架：去掉默认要点框，插入图片与图注
+    head = re.sub(r'<p:sp>(?:(?!</p:sp>).)*（本节无要点）.*?</p:sp>', '', head, flags=re.S)
+    cap = (f'<p:sp><p:nvSpPr><p:cNvPr id="11" name="Caption"/>'
+           f'<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>'
+           f'<a:xfrm><a:off x="685800" y="5669280"/><a:ext cx="10820400" cy="685800"/></a:xfrm>'
+           f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+           f'<p:txBody><a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr><a:lstStyle/>'
+           f'<a:p><a:r><a:rPr lang="zh-CN" sz="1400">'
+           f'<a:solidFill><a:srgbClr val="{_MUTED}"/></a:solidFill>'
+           f'<a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:rPr>'
+           f'<a:t>{escape(caption)}</a:t></a:r></a:p></p:txBody></p:sp>')
+    return head.replace('</p:spTree>', pic + cap + '</p:spTree>')
+
+
+def _chain_slide_xml(chain: list[str]) -> str:
+    """原理解释图：节点画成圆角框+箭头，两行蛇形排布，小白一眼看懂因果链。"""
+    nodes = chain[:10]
+    per = 5
+    shapes = []
+    bw, bh, gap, x0, y0 = 2011680, 914400, 228600, 457200, 1828800
+    for i, label in enumerate(nodes):
+        row, col = divmod(i, per)
+        if row % 2 == 1:
+            col = per - 1 - col
+        x, y = x0 + col * (bw + gap), y0 + row * (bh + 685800)
+        fill = _ACCENT if i in (0, len(nodes) - 1) else _BG
+        shapes.append(
+            f'<p:sp><p:nvSpPr><p:cNvPr id="{20 + i}" name="Node{i}"/>'
+            f'<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>'
+            f'<a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{bw}" cy="{bh}"/></a:xfrm>'
+            f'<a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>'
+            f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill></p:spPr>'
+            f'<p:txBody><a:bodyPr wrap="square" anchor="ctr"><a:normAutofit/></a:bodyPr>'
+            f'<a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r>'
+            f'<a:rPr lang="zh-CN" sz="1500" b="1">'
+            f'<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>'
+            f'<a:latin typeface="Microsoft YaHei"/><a:ea typeface="Microsoft YaHei"/></a:rPr>'
+            f'<a:t>{escape(label[:24])}</a:t></a:r></a:p></p:txBody></p:sp>')
+        if i < len(nodes) - 1:
+            nrow, ncol = divmod(i + 1, per)
+            if nrow % 2 == 1:
+                ncol = per - 1 - ncol
+            nx, ny = x0 + ncol * (bw + gap), y0 + nrow * (bh + 685800)
+            if ny == y:  # 同行箭头
+                ax = min(x, nx) + bw
+                shapes.append(
+                    f'<p:sp><p:nvSpPr><p:cNvPr id="{40 + i}" name="Arrow{i}"/>'
+                    f'<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>'
+                    f'<a:xfrm rot="{0 if nx > x else 10800000}">'
+                    f'<a:off x="{ax}" y="{y + bh // 2 - 91440}"/>'
+                    f'<a:ext cx="{gap}" cy="182880"/></a:xfrm>'
+                    f'<a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>'
+                    f'<a:solidFill><a:srgbClr val="{_ACCENT}"/></a:solidFill>'
+                    f'</p:spPr></p:sp>')
+            else:  # 换行下箭头
+                shapes.append(
+                    f'<p:sp><p:nvSpPr><p:cNvPr id="{40 + i}" name="Arrow{i}"/>'
+                    f'<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>'
+                    f'<a:xfrm><a:off x="{x + bw // 2 - 91440}" y="{y + bh}"/>'
+                    f'<a:ext cx="182880" cy="685800"/></a:xfrm>'
+                    f'<a:prstGeom prst="downArrow"><a:avLst/></a:prstGeom>'
+                    f'<a:solidFill><a:srgbClr val="{_ACCENT}"/></a:solidFill>'
+                    f'</p:spPr></p:sp>')
+    head = _slide_xml("原理解释图：一步步看懂", [])
+    head = re.sub(r'<p:sp>(?:(?!</p:sp>).)*（本节无要点）.*?</p:sp>', '', head, flags=re.S)
+    return head.replace('</p:spTree>', "".join(shapes) + '</p:spTree>')
+
+
+def build_pptx(markdown: str, subtitle: str = "",
+               images: list[dict] | None = None) -> bytes:
+    """Markdown → .pptx。images=[{data,ext,caption}] 为文献原图，逐张成页。"""
     title, sections, chain = parse_sections(markdown)
-    slides = [_slide_xml(title, [], cover=True, subtitle=subtitle)]
+    formulas = extract_formulas(markdown)
+    figs = [im for im in (images or [])
+            if im.get("data") and im.get("ext") in ("png", "jpg", "jpeg")][:6]
+    # slides: (xml, [media下标])；图片页的 rId2 指向对应 media
+    slides: list[tuple[str, int | None]] = [
+        (_slide_xml(title, [], cover=True, subtitle=subtitle), None)]
+    fig_i = 0
     for name, items in sections:
         for i in range(0, len(items), 6):
             suffix = "" if i == 0 else "（续）"
-            slides.append(_slide_xml(f"{name}{suffix}", items[i:i + 6]))
+            slides.append((_slide_xml(f"{name}{suffix}", items[i:i + 6]), None))
+        # 方法/证据/结果节后紧跟一张原图，图与讲解对照看
+        if fig_i < len(figs) and any(k in name for k in ("方法", "证据", "结果", "原理")):
+            cap = figs[fig_i].get("caption") or "文献原图，请对照原文图注理解"
+            slides.append((_pic_slide_xml(f"文献原图 {fig_i + 1}", cap, "rId2"), fig_i))
+            fig_i += 1
+    while fig_i < len(figs):
+        cap = figs[fig_i].get("caption") or "文献原图，请对照原文图注理解"
+        slides.append((_pic_slide_xml(f"文献原图 {fig_i + 1}", cap, "rId2"), fig_i))
+        fig_i += 1
+    if formulas:
+        slides.append((_slide_xml("关键公式（先看懂每个符号）",
+                                   [f"公式：{f}" for f in formulas]), None))
     if chain:
-        slides.append(_slide_xml("论证逻辑图", [" → ".join(chain)]))
-    slides.append(_slide_xml("讨论", ["这项工作对我们的课题有什么启发？",
+        slides.append((_chain_slide_xml(chain), None))
+    slides.append((_slide_xml("讨论", ["这项工作对我们的课题有什么启发？",
                                       "方法与结论中哪些需要进一步验证？",
-                                      "下一步可以借鉴或改进的点是什么？"]))
+                                      "下一步可以借鉴或改进的点是什么？"]), None))
     n = len(slides)
     overrides = "".join(
         f'<Override PartName="/ppt/slides/slide{i}.xml" '
@@ -236,6 +342,9 @@ def build_pptx(markdown: str, subtitle: str = "") -> bytes:
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Default Extension="png" ContentType="image/png"/>'
+        '<Default Extension="jpg" ContentType="image/jpeg"/>'
+        '<Default Extension="jpeg" ContentType="image/jpeg"/>'
         '<Override PartName="/ppt/presentation.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
         '<Override PartName="/ppt/slideMasters/slideMaster1.xml" '
@@ -274,9 +383,16 @@ def build_pptx(markdown: str, subtitle: str = "") -> bytes:
         z.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", _rels([
             ("rId1", f"{_R}/slideMaster", "../slideMasters/slideMaster1.xml")]))
         z.writestr("ppt/theme/theme1.xml", _THEME)
-        for i, xml in enumerate(slides, 1):
+        for j, im in enumerate(figs):
+            ext = "jpg" if im["ext"] in ("jpg", "jpeg") else "png"
+            z.writestr(f"ppt/media/image{j + 1}.{ext}", im["data"])
+        for i, (xml, media_i) in enumerate(slides, 1):
             z.writestr(f"ppt/slides/slide{i}.xml", xml)
-            z.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", _rels([
-                ("rId1", f"{_R}/slideLayout",
-                 "../slideLayouts/slideLayout1.xml")]))
+            rels = [("rId1", f"{_R}/slideLayout",
+                     "../slideLayouts/slideLayout1.xml")]
+            if media_i is not None:
+                ext = "jpg" if figs[media_i]["ext"] in ("jpg", "jpeg") else "png"
+                rels.append(("rId2", f"{_R}/image",
+                             f"../media/image{media_i + 1}.{ext}"))
+            z.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", _rels(rels))
     return buf.getvalue()

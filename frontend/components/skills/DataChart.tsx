@@ -12,6 +12,7 @@ const CHART_TYPES = [
   { id: 'scatter', label: '散点图' },
   { id: 'pie', label: '饼图' },
   { id: 'scatter3d', label: '3D 散点（可旋转）' },
+  { id: 'surface3d', label: '3D 曲面地形图' },
 ];
 
 function parseHeader(line: string): string[] {
@@ -203,7 +204,7 @@ export default function DataChart() {
                 {CHART_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
               </select>
             </label>
-            {chartType === 'scatter3d' && (
+            {(chartType === 'scatter3d' || chartType === 'surface3d') && (
               <label className="skill-field">
                 <span className="skill-field-label">Z 轴 / 数值列</span>
                 <select className="skill-input" value={zCol} onChange={e => setZCol(e.target.value)}>

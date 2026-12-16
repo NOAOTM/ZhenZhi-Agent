@@ -27,7 +27,11 @@ OVERRIDES = {None, "fast", "big"}
 SKILL_SYSTEM = {
     "lit-guide": (
         "你是文献讲解专家，像组会汇报人一样讲清这篇文献。仅依据用户提供的文献摘录输出 Markdown，"
-        "依次用二级标题分节：一句话讲清、研究背景与问题、方法拆解（按步骤编号）、关键证据与结果、"
+        "面向知识小白讲解：先用生活类比建立直觉，再讲细节，术语首次出现必须用一句话解释。"
+        "依次用二级标题分节：一句话讲清、小白类比（一个生活化比喻讲清核心思想）、研究背景与问题、"
+        "原理解释（因果链一步步推导为什么这样做就有效）、方法拆解（按步骤编号）、"
+        "关键公式（原文核心公式用 $$...$$ 写出，逐个解释每个符号代表什么、公式的直觉含义，"
+        "原文无公式则写「原文未提及」）、关键证据与结果（指出对应原文哪张图/表、图里看什么）、"
         "结论与贡献、局限与存疑、组会可讲要点、听众可能追问（附基于原文的回答要点）、论证逻辑图。"
         "最后一节只放一个 ```mermaid 代码块：flowchart TD，节点不超过 10 个，标签不超过 12 字且"
         "用双引号包裹（如 A[\"研究问题\"] --> B[\"核心方法\"]），标签内禁用括号、冒号、分号。"
@@ -467,7 +471,14 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         done = f"{kind}.md"
         if kind == "lit-guide":
             try:
-                pptx = await run_in_threadpool(ppt_report.build_pptx, content)
+                figs = []
+                if p.get("file_id"):
+                    rec = db.get_file(p["file_id"])
+                    if rec:
+                        figs = await run_in_threadpool(
+                            storage.extract_pdf_figures, rec)
+                pptx = await run_in_threadpool(
+                    lambda: ppt_report.build_pptx(content, images=figs))
                 purl = storage.write_artifact(jid, "report.pptx", pptx)
                 emit(jid, {"type": "artifact", "kind": "pptx",
                            "name": "report.pptx", "url": purl})
@@ -510,16 +521,16 @@ async def run_chart(jid: str, p: dict, service) -> None:
         if c not in cols:
             raise ValueError(f"列不存在：{c}；可用列：{', '.join(cols)}")
     kind = p.get("chart_type", "line")
-    if kind not in {"line", "bar", "scatter", "pie", "scatter3d"}:
+    if kind not in {"line", "bar", "scatter", "pie", "scatter3d", "surface3d"}:
         raise ValueError(f"未知图表类型：{kind}")
     ys = [_num(r[y_col]) for r in rows]
     if any(v is None for v in ys):
         raise ValueError(f"列「{y_col}」含非数值，无法绘图")
     z_col = p.get("z_col") or ""
     zs: list[float] = []
-    if kind == "scatter3d":
+    if kind in ("scatter3d", "surface3d"):
         if z_col not in cols:
-            raise ValueError(f"3D 散点需要 Z 列，可用列：{', '.join(cols)}")
+            raise ValueError(f"3D 图需要 Z 列，可用列：{', '.join(cols)}")
         zs = [_num(r[z_col]) for r in rows]
         if any(v is None for v in zs):
             raise ValueError(f"列「{z_col}」含非数值，无法绘图")
@@ -545,16 +556,38 @@ async def run_chart(jid: str, p: dict, service) -> None:
         plt.rcParams["axes.unicode_minus"] = False
         palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
         title = p.get("title") or f["name"]
-        if kind == "scatter3d":
-            fig = plt.figure(figsize=(7, 5.5), dpi=150)
+        if kind in ("scatter3d", "surface3d"):
+            fig = plt.figure(figsize=(8, 6), dpi=150)
             ax = fig.add_subplot(111, projection="3d")
             xs3 = [_num(v) for v in xs_raw]
             xs3 = xs3 if all(v is not None for v in xs3) else list(range(len(rows)))
-            sc = ax.scatter(xs3, ys, zs, s=26, c=zs, cmap="viridis", alpha=0.85)
+            order = sorted(range(len(rows)), key=lambda i: xs3[i])
+            ox = [xs3[i] for i in order]; oy = [ys[i] for i in order]
+            oz = [zs[i] for i in order]
+            if kind == "surface3d" and len(rows) >= 4:
+                # 三角剖分曲面：散点数据也能看清地形起伏
+                surf = ax.plot_trisurf(xs3, ys, zs, cmap="viridis",
+                                       alpha=0.85, linewidth=0.1,
+                                       antialiased=True)
+                sc = surf
+            else:
+                sc = ax.scatter(xs3, ys, zs, s=34, c=zs, cmap="viridis",
+                                alpha=0.9, edgecolors="white", linewidths=0.4)
+                ax.plot(ox, oy, oz, color="#b85c79", lw=1.2, alpha=0.7)
+                # 底面投影帮读数
+                zfloor = min(zs) - 0.05 * (max(zs) - min(zs) or 1)
+                ax.scatter(xs3, ys, [zfloor] * len(zs), s=10,
+                           c="gray", alpha=0.35)
+            for i in (oz.index(min(oz)), oz.index(max(oz))):
+                ax.text(ox[i], oy[i], oz[i],
+                        f"  {z_col}={oz[i]:.3g}", fontsize=9, color="#0f2a43")
             ax.set_xlabel(x_col); ax.set_ylabel(y_col); ax.set_zlabel(z_col)
-            ax.set_title(title)
-            ax.view_init(elev=22, azim=-55)
-            fig.colorbar(sc, shrink=0.6, label=z_col)
+            ax.set_title(title, fontsize=13)
+            ax.view_init(elev=24, azim=-52)
+            for pane in (ax.xaxis, ax.yaxis, ax.zaxis):
+                pane.pane.set_alpha(0.12)
+            ax.grid(alpha=0.35)
+            fig.colorbar(sc, shrink=0.6, pad=0.08, label=z_col)
             fig.tight_layout()
             buf = io.BytesIO()
             fig.savefig(buf, format="png")

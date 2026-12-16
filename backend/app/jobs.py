@@ -10,7 +10,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, diagrams, storage
+from . import db, diagrams, ppt_report, storage
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -26,8 +26,11 @@ OVERRIDES = {None, "fast", "big"}
 
 SKILL_SYSTEM = {
     "lit-guide": (
-        "你是文献导读专家。仅依据用户提供的文献摘录输出 Markdown 导读，结构为："
-        "一句话总结、研究背景、方法、关键技术、结果、展望、与相关研究的关联性。"
+        "你是文献讲解专家，像组会汇报人一样讲清这篇文献。仅依据用户提供的文献摘录输出 Markdown，"
+        "依次用二级标题分节：一句话讲清、研究背景与问题、方法拆解（按步骤编号）、关键证据与结果、"
+        "结论与贡献、局限与存疑、组会可讲要点、听众可能追问（附基于原文的回答要点）、论证逻辑图。"
+        "最后一节只放一个 ```mermaid 代码块：flowchart TD，节点不超过 10 个，标签不超过 12 字且"
+        "用双引号包裹（如 A[\"研究问题\"] --> B[\"核心方法\"]），标签内禁用括号、冒号、分号。"
         "不得编造文本中不存在的数据或结论；文本信息不足的项写明「原文未提及」。"),
     "knowledge-front": (
         "你是学科前沿博客专栏作者。基于你的模型知识（非实时检索）围绕用户的研究方向撰写 3-4 篇前沿随笔。"
@@ -87,7 +90,7 @@ STRUCTURED = {
 STEP_PLANS = {
     "chat": [("attach", "检索附件"), ("reason", "模型推理"), ("audit", "按需配图")],
     "lit-guide": [("index", "解析文献"), ("retrieve", "按需检索"),
-                  ("reason", "生成导读"), ("audit", "按需配图"), ("export", "导出产物")],
+                  ("reason", "生成讲解"), ("audit", "按需配图"), ("export", "导出产物")],
     "knowledge-front": [("reason", "模型推理"), ("format", "结构化补全"), ("audit", "按需配图"),
                         ("export", "导出产物")],
     "food": [("reason", "模型推理"), ("format", "结构化补全"), ("export", "导出产物")],
@@ -387,7 +390,7 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
         return head + "\n\n" + body
     text = (p.get("text") or "").strip()
     if len(text) < 40:
-        raise ValueError("文献文本过短（<40 字），无法导读；请上传文字版 PDF 或粘贴全文")
+        raise ValueError("文献文本过短（<40 字），无法讲解；请上传文字版 PDF 或粘贴全文")
     tr.skip("index", "使用粘贴文本")
     tr.start("retrieve")
     picked = await run_in_threadpool(
@@ -461,7 +464,18 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         tr.start("export")
         url = storage.write_artifact(jid, f"{kind}.md", content)
         emit(jid, {"type": "artifact", "kind": "md", "name": f"{kind}.md", "url": url})
-        tr.finish("export", f"{kind}.md")
+        done = f"{kind}.md"
+        if kind == "lit-guide":
+            try:
+                pptx = await run_in_threadpool(ppt_report.build_pptx, content)
+                purl = storage.write_artifact(jid, "report.pptx", pptx)
+                emit(jid, {"type": "artifact", "kind": "pptx",
+                           "name": "report.pptx", "url": purl})
+                done += " + report.pptx"
+            except Exception as exc:  # PPT 失败不拖垮讲解正文
+                logger.warning("汇报 PPT 生成失败: %s", exc)
+                emit(jid, {"type": "notice", "message": "汇报 PPT 生成失败，讲解正文不受影响"})
+        tr.finish("export", done)
     tr.close(terminal=True)
     emit(jid, {"type": "done", "model": model, "status": status})
 
@@ -496,11 +510,19 @@ async def run_chart(jid: str, p: dict, service) -> None:
         if c not in cols:
             raise ValueError(f"列不存在：{c}；可用列：{', '.join(cols)}")
     kind = p.get("chart_type", "line")
-    if kind not in {"line", "bar", "scatter", "pie"}:
+    if kind not in {"line", "bar", "scatter", "pie", "scatter3d"}:
         raise ValueError(f"未知图表类型：{kind}")
     ys = [_num(r[y_col]) for r in rows]
     if any(v is None for v in ys):
         raise ValueError(f"列「{y_col}」含非数值，无法绘图")
+    z_col = p.get("z_col") or ""
+    zs: list[float] = []
+    if kind == "scatter3d":
+        if z_col not in cols:
+            raise ValueError(f"3D 散点需要 Z 列，可用列：{', '.join(cols)}")
+        zs = [_num(r[z_col]) for r in rows]
+        if any(v is None for v in zs):
+            raise ValueError(f"列「{z_col}」含非数值，无法绘图")
     xs_raw = [r[x_col] for r in rows]
     xs_num = [_num(v) for v in xs_raw]
     tr.start("plot")
@@ -512,8 +534,23 @@ async def run_chart(jid: str, p: dict, service) -> None:
         plt.rcParams["font.family"] = ["Noto Sans CJK SC", "DejaVu Sans"]
         plt.rcParams["axes.unicode_minus"] = False
         palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
-        fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
         title = p.get("title") or f["name"]
+        if kind == "scatter3d":
+            fig = plt.figure(figsize=(7, 5.5), dpi=150)
+            ax = fig.add_subplot(111, projection="3d")
+            xs3 = [_num(v) for v in xs_raw]
+            xs3 = xs3 if all(v is not None for v in xs3) else list(range(len(rows)))
+            sc = ax.scatter(xs3, ys, zs, s=26, c=zs, cmap="viridis", alpha=0.85)
+            ax.set_xlabel(x_col); ax.set_ylabel(y_col); ax.set_zlabel(z_col)
+            ax.set_title(title)
+            ax.view_init(elev=22, azim=-55)
+            fig.colorbar(sc, shrink=0.6, label=z_col)
+            fig.tight_layout()
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png")
+            plt.close(fig)
+            return buf.getvalue()
+        fig, ax = plt.subplots(figsize=(7, 4.5), dpi=150)
         if kind == "pie":
             ax.pie(ys, labels=xs_raw, autopct="%1.1f%%",
                    colors=palette[:len(ys)], wedgeprops={"linewidth": 1, "edgecolor": "white"})

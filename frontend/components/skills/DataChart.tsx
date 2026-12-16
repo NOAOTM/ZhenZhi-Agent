@@ -4,12 +4,14 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { FileMeta, artifactUrl, fileDownloadUrl, listFiles, uploadFile } from '@/lib/api';
 import { useJobs } from '../Jobs';
 import { Icon } from '../Icons';
+import Rotatable3D, { Point3D } from './Rotatable3D';
 
 const CHART_TYPES = [
   { id: 'line', label: '折线图' },
   { id: 'bar', label: '柱状图' },
   { id: 'scatter', label: '散点图' },
   { id: 'pie', label: '饼图' },
+  { id: 'scatter3d', label: '3D 散点（可旋转）' },
 ];
 
 function parseHeader(line: string): string[] {
@@ -27,7 +29,19 @@ function parseHeader(line: string): string[] {
     else cur += ch;
   }
   out.push(cur.trim());
-  return out.filter(Boolean);
+  return out;
+}
+
+function parseCsv(text: string): Record<string, string>[] {
+  const lines = text.split(/\r?\n/).filter(l => l.trim());
+  if (lines.length < 2) return [];
+  const header = parseHeader(lines[0]);
+  return lines.slice(1, 2001).map(line => {
+    const cells = parseHeader(line);
+    const row: Record<string, string> = {};
+    header.forEach((h, i) => { row[h] = cells[i] ?? ''; });
+    return row;
+  });
 }
 
 export default function DataChart() {
@@ -35,6 +49,8 @@ export default function DataChart() {
   const [files, setFiles] = useState<FileMeta[]>([]);
   const [fileId, setFileId] = useState<string | null>(null);
   const [cols, setCols] = useState<string[]>([]);
+  const [rows, setRows] = useState<Record<string, string>[]>([]);
+  const [zCol, setZCol] = useState('');
   const [xCol, setXCol] = useState('');
   const [yCol, setYCol] = useState('');
   const [chartType, setChartType] = useState('line');
@@ -54,11 +70,13 @@ export default function DataChart() {
       const r = await fetch(fileDownloadUrl(fid), { cache: 'no-store' });
       if (!r.ok) throw new Error(`读取文件失败 (${r.status})`);
       const text = await r.text();
-      const header = parseHeader(text.split(/\r?\n/)[0] || '');
+      const header = parseHeader(text.split(/\r?\n/)[0] || '').filter(Boolean);
+      setRows(parseCsv(text));
       if (!header.length) throw new Error('CSV 首行为空，无法识别列');
       setCols(header);
       setXCol(header[0]);
       setYCol(header[1] || header[0]);
+      setZCol(header[2] || header[1] || header[0]);
     } catch (e: any) {
       setError(e?.message || '无法解析 CSV 列');
       setCols([]);
@@ -111,15 +129,19 @@ export default function DataChart() {
     if (!cols.length) { setError('尚未识别到 CSV 列，请重新选择文件。'); return; }
     try {
       const id = await start('chart', {
-        file_id: fileId, x_col: xCol, y_col: yCol, chart_type: chartType, title,
+        file_id: fileId, x_col: xCol, y_col: yCol, z_col: zCol, chart_type: chartType, title,
       });
       setJobId(id);
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
     }
-  }, [fileId, cols, xCol, yCol, chartType, title, start]);
+  }, [fileId, cols, xCol, yCol, zCol, chartType, title, start]);
 
   const png = job?.artifacts.find(a => a.kind === 'png');
+  const points3d: Point3D[] = chartType === 'scatter3d'
+    ? rows.map(r => ({ x: Number(r[xCol]), y: Number(r[yCol]), z: Number(r[zCol]) }))
+        .filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y) && Number.isFinite(pt.z))
+    : [];
 
   return (
     <div className="skill-wrap">
@@ -127,7 +149,7 @@ export default function DataChart() {
         <span className="skill-head-icon"><Icon name="chart" size={20} /></span>
         <div>
           <h1 className="skill-head-title">数据图表</h1>
-          <p className="skill-head-desc">上传 CSV，选择横纵列与图表类型，由后端 matplotlib 渲染出版级 PNG（含中文字体）。</p>
+          <p className="skill-head-desc">上传 CSV，选择列与图表类型，后端 matplotlib 渲染出版级 PNG；3D 散点还可在页面里拖拽旋转查看。</p>
         </div>
       </div>
 
@@ -181,6 +203,14 @@ export default function DataChart() {
                 {CHART_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
               </select>
             </label>
+            {chartType === 'scatter3d' && (
+              <label className="skill-field">
+                <span className="skill-field-label">Z 轴 / 数值列</span>
+                <select className="skill-input" value={zCol} onChange={e => setZCol(e.target.value)}>
+                  {cols.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+            )}
             <label className="skill-field">
               <span className="skill-field-label">标题（可选）</span>
               <input className="skill-input" value={title} placeholder="默认使用文件名" onChange={e => setTitle(e.target.value)} />
@@ -209,6 +239,9 @@ export default function DataChart() {
             {job.status === 'error' && <button className="btn-secondary" type="button" onClick={() => void submit()}>重试</button>}
           </div>
           {job.error && <div className="chat-error">{job.error}</div>}
+          {points3d.length > 0 && (
+            <Rotatable3D points={points3d} labels={{ x: xCol, y: yCol, z: zCol }} />
+          )}
           {running && !png && <div className="chat-notice">正在读取数据并渲染图表……</div>}
           {png && (
             <>

@@ -52,9 +52,13 @@ export default function BlogMarkdown({ text }: { text: string }) {
         if (lines[j].trim() === '```') break;
         body.push(lines[j]);
       }
+      const closed = j < lines.length;
       i = j;                                   // 未闭合时吃到文末，不会把围栏当正文渲染
       const code = body.join('\n');
-      if (lang === 'mermaid') blocks.push(<MermaidBlock key={`b${key++}`} code={code} />);
+      if (lang === 'mermaid' && !closed) {
+        // 流式输出中图还没写完，先占位，避免拿半截语法渲染报错
+        blocks.push(<div key={`b${key++}`} className="mmd-block is-loading">正在绘制逻辑图……</div>);
+      } else if (lang === 'mermaid') blocks.push(<MermaidBlock key={`b${key++}`} code={code} />);
       else blocks.push(<pre key={`b${key++}`} className="blog-md-pre">{code}</pre>);
       continue;
     }

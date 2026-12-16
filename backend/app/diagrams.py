@@ -51,7 +51,17 @@ def _clean_code(raw: str, fmt: str) -> str:
     code = re.sub(r"\s*```$", "", code)
     if fmt == "mermaid":
         code = "\n".join(line.rstrip() for line in code.splitlines()
-                         if not re.match(r"^\s*%%", line))
+                         if not re.match(r"^\s*%%", line)
+                         and not re.match(r"^\s*click\s", line))
+        code = (code.replace("；", ";").replace("：", ":")
+                .replace("【", "[").replace("】", "]")
+                .replace("—>", "-->").replace("→", "-->"))
+        # 节点标签含括号/冒号等特殊字符时加引号，修模型最常见的语法错误
+        def _quote(m):
+            label = m.group(2).strip().strip('"')
+            label = label.replace('"', "'").replace(";", "，")
+            return f'{m.group(1)}["{label}"]'
+        code = re.sub(r'(\b[A-Za-z][\w-]*)\[([^\[\]]+)\]', _quote, code)
         if not _MERMAID_HEAD.search(code):
             return ""
     return code.strip()

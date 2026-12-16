@@ -262,7 +262,7 @@ export default function Library() {
                     </button>
                   )}
                   {['pdf', 'txt', 'md'].includes(f.ext) && (
-                    <Link className="jr-link" href="/skill/lit-guide">导读</Link>
+                    <Link className="jr-link" href="/skill/lit-guide">讲解</Link>
                   )}
                   <button className="jr-link jr-link-danger" type="button" onClick={() => void onDelete(f)}>
                     删除
@@ -325,7 +325,7 @@ export default function Library() {
             <div className="lib-info-actions">
               <a className="jr-link" href={fileDownloadUrl(info.id)} download={info.name}>下载</a>
               {['pdf', 'txt', 'md'].includes(info.ext) && (
-                <Link className="jr-link" href="/skill/lit-guide">导读</Link>
+                <Link className="jr-link" href="/skill/lit-guide">讲解</Link>
               )}
               <button className="jr-link jr-link-danger" type="button" onClick={() => void onDelete(info)}>删除</button>
             </div>

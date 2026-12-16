@@ -10,11 +10,28 @@ import React, { useEffect, useState } from 'react';
 let mermaidSeq = 0;
 let mermaidInit = false;
 
+/** 修模型最常见的 Mermaid 语法错误：全角符号、未加引号的特殊字符标签、click 指令。 */
+export function sanitizeMermaid(raw: string): string {
+  let code = (raw || '').trim()
+    .replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '')
+    .replace(/；/g, ';').replace(/【/g, '[').replace(/】/g, ']')
+    .replace(/—>|→/g, '-->');
+  code = code.split('\n')
+    .filter(l => !/^\s*(%%|click\s)/.test(l))
+    .join('\n');
+  code = code.replace(/\b([A-Za-z][\w-]*)\[([^\[\]]+)\]/g, (_m, id, label) => {
+    const clean = String(label).trim().replace(/^"|"$/g, '')
+      .replace(/"/g, "'").replace(/;/g, '，');
+    return `${id}["${clean}"]`;
+  });
+  return code;
+}
+
 type State = { svg: string } | { error: string } | null;
 
 export default function MermaidBlock({ code, caption }: { code: string; caption?: string }) {
   const [state, setState] = useState<State>(null);
-  const src = (code || '').trim();
+  const src = sanitizeMermaid(code);
 
   useEffect(() => {
     let alive = true;
@@ -32,7 +49,14 @@ export default function MermaidBlock({ code, caption }: { code: string; caption?
           });
           mermaidInit = true;
         }
-        return mermaid.render(`keyan-mmd-${(mermaidSeq += 1)}`, src);
+        return mermaid.render(`keyan-mmd-${(mermaidSeq += 1)}`, src)
+          .catch(() => {
+            // 二次修复：去掉标签里的括号内容再试一次
+            const retry = src.replace(/\["([^"]*)"\]/g,
+              (_m, l) => `["${String(l).replace(/[(（][^)）]*[)）]/g, '')}"]`);
+            if (retry === src) throw new Error('渲染失败');
+            return mermaid.render(`keyan-mmd-${(mermaidSeq += 1)}`, retry);
+          });
       })
       .then(res => { if (alive) setState({ svg: res.svg }); })
       .catch(err => { if (alive) setState({ error: (err as Error)?.message || '渲染失败' }); });

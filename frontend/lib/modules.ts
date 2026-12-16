@@ -180,7 +180,7 @@ export const MODULES: Record<ModuleKey, ModuleConfig> = {
 };
 
 export const MORE_SKILLS = [
-  { id: 'lit-guide', label: '文献导读' },
+  { id: 'lit-guide', label: '文献讲解' },
   { id: 'data-chart', label: '数据图表' },
   { id: 'library', label: '文献库' },
   { id: 'knowledge-front', label: '知识前沿' },
@@ -193,7 +193,7 @@ export const MORE_SKILLS = [
 
 export const JOB_LABELS: Record<string, string> = {
   chat: '研究对话',
-  'lit-guide': '文献导读',
+  'lit-guide': '文献讲解',
   chart: '数据图表',
   'knowledge-front': '知识前沿',
   food: '美食推荐',

@@ -7,7 +7,7 @@ import { Icon } from './Icons';
 
 const KIND_LABELS: Record<string, string> = {
   chat: '对话生成',
-  'lit-guide': '文献导读',
+  'lit-guide': '文献讲解',
   chart: '数据图表',
   'knowledge-front': '知识前沿',
   food: '美食推荐',

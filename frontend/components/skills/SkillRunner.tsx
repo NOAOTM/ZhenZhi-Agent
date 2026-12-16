@@ -6,6 +6,7 @@ import { useJobs } from '../Jobs';
 import { useApp } from '../Shell';
 import ReasoningDropdown from '../ReasoningDropdown';
 import TaskProgressPanel from '../TaskProgressPanel';
+import BlogMarkdown from './blogMarkdown';
 import { Icon } from '../Icons';
 
 type SkillKind = 'lit-guide' | 'knowledge-front' | 'food' | 'inspiration';
@@ -15,8 +16,8 @@ const CFG: Record<SkillKind, {
   topicLabel: string; topicPh: string; extraPh: string;
 }> = {
   'lit-guide': {
-    title: '文献导读', mode: 'doc',
-    desc: '上传文字版 PDF / TXT / MD，或直接粘贴全文，生成七节结构化导读。导读仅依据原文，不引入外部知识。',
+    title: '文献讲解', mode: 'doc',
+    desc: '上传文字版 PDF / TXT / MD，或直接粘贴全文，像组会汇报一样讲清背景、方法、证据与局限，附论证逻辑图，并导出汇报 PPT。讲解仅依据原文，不引入外部知识。',
     topicLabel: '文献全文', topicPh: '粘贴文献全文（至少 40 字）……', extraPh: '',
   },
   'knowledge-front': {
@@ -45,6 +46,7 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
   const [topic, setTopic] = useState('');
   const [extra, setExtra] = useState('');
   const [paste, setPaste] = useState('');
+  const [question, setQuestion] = useState('');
   const [files, setFiles] = useState<FileMeta[]>([]);
   const [fileId, setFileId] = useState<string | null>(null);
   const [level, setLevel] = useState('deep');
@@ -79,7 +81,7 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
         setError('请选择文献库文件，或粘贴至少 40 字的文献全文。');
         return;
       }
-      payload = fileId ? { file_id: fileId, level, model_override: override } : { text: paste, level, model_override: override };
+      payload = fileId ? { file_id: fileId, level, question, model_override: override } : { text: paste, level, question, model_override: override };
     } else {
       if (!topic.trim()) { setError(`请先填写「${cfg.topicLabel}」。`); return; }
       payload = { topic, extra, level, model_override: override };
@@ -90,7 +92,7 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
     } catch (e: any) {
       setError(e?.message || '无法连接后端服务，请确认 scripts\\start.bat 已运行。');
     }
-  }, [cfg, fileId, paste, topic, extra, level, modelOverride, kind, start]);
+  }, [cfg, fileId, paste, question, topic, extra, level, modelOverride, kind, start]);
 
   const onUpload = async (file: File) => {
     setUploading(true);
@@ -161,6 +163,13 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
               value={paste}
               onChange={e => setPaste(e.target.value)}
             />
+            <div className="skill-field-label">讲解侧重 / 想重点问的问题（可选）</div>
+            <input
+              className="skill-input"
+              placeholder="例如：重点讲方法为什么成立、和我们课题的关系"
+              value={question}
+              onChange={e => setQuestion(e.target.value)}
+            />
           </>
         ) : (
           <>
@@ -223,7 +232,9 @@ export default function SkillRunner({ kind }: { kind: SkillKind }) {
             </details>
           )}
           <div className="skill-output">
-            {job.content || (running ? '正在等待模型响应……' : job.status === 'cancelled' ? '任务已取消。' : '')}
+            {job.content
+              ? <BlogMarkdown text={job.content} />
+              : (running ? '正在等待模型响应……' : job.status === 'cancelled' ? '任务已取消。' : '')}
             {running && <span className="streaming-cursor" />}
           </div>
           {job.artifacts.map(a => (

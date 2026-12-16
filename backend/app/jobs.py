@@ -36,7 +36,7 @@ SKILL_SYSTEM = {
         "结论与贡献、局限与存疑、组会可讲要点、听众可能追问（附基于原文的回答要点）、论证逻辑图。"
         "最后一节只放一个 ```mermaid 代码块：flowchart TD，节点不超过 10 个，标签不超过 12 字且"
         "用双引号包裹（如 A[\"研究问题\"] --> B[\"核心方法\"]），标签内禁用括号、冒号、分号。"
-        "不得编造文本中不存在的数据或结论；文本信息不足的项写明「原文未提及」。"),
+        "每节要点写成结论式短句（每条不超过 40 字、每节 2-3 条），详细解释写在要点之后供讲者备注使用；""不得编造文本中不存在的数据或结论；文本信息不足的项写明「原文未提及」。"),
     "knowledge-front": (
         "你是学科前沿博客专栏作者。基于你的模型知识（非实时检索）围绕用户的研究方向撰写 3-4 篇前沿随笔。"
         "输出格式：先一行说明「基于模型知识，非实时文献检索」，随后输出一个 ```json 代码块，内容为 "
@@ -478,8 +478,9 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
                     if rec:
                         figs = await run_in_threadpool(
                             storage.extract_pdf_figures, rec)
-                pptx = await run_in_threadpool(
-                    lambda: ppt_report.build_pptx(content, images=figs))
+                pptx, audit = await run_in_threadpool(
+                    lambda: ppt_report.build_pptx_with_audit(content, images=figs))
+                logger.info("PPT 审计: %s", audit)
                 purl = storage.write_artifact(jid, "report.pptx", pptx)
                 emit(jid, {"type": "artifact", "kind": "pptx",
                            "name": "report.pptx", "url": purl})

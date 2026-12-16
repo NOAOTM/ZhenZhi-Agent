@@ -12,3 +12,8 @@ matplotlib==3.9.3
 markdown>=3.6
 jinja2>=3.1
 weasyprint>=62.0
+
+# nature-paper2ppt 式 PPT：版式/裁图/审计
+python-pptx==1.0.2
+PyMuPDF==1.26.3
+Pillow>=10.0

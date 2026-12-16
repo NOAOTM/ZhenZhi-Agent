@@ -520,14 +520,52 @@ def read_head(path: str, limit_bytes: int) -> tuple[str, bool]:
     return raw.decode("utf-8", errors="replace"), cut
 
 
-def extract_pdf_figures(rec: dict, max_n: int = 4) -> list[dict]:
-    """抽 PDF 内嵌位图作 PPT 文献原图。矢量图无内嵌位图时返回空，不硬凑。
+def extract_pdf_figures(rec: dict, max_n: int = 6) -> list[dict]:
+    """nature-paper2ppt 式抽图：PyMuPDF 按图注定位渲染裁图（矢量图也能抽）。
 
-    过滤小图标/装饰图（<15KB），去重，按页序取最大的 max_n 张。
-    返回 [{data, ext, caption}]，失败静默返回 []（PPT 无图也能生成）。
+    找 Fig./Figure/图 N 图注，裁图注上方区域（扩边保留面板字母/轴/图例），
+    200dpi 渲染；无图注时回退内嵌位图。返回 asset manifest 字段
+    [{data, ext, page, label, caption}]，失败静默 []。
     """
     if rec.get("ext") != "pdf":
         return []
+    try:
+        import re
+        import pymupdf
+        doc = pymupdf.open(str(rec["path"]))
+        found, seen_labels = [], set()
+        cap_re = re.compile(r"(Fig(?:ure)?\.?\s*\d+|图\s*\d+)")
+        for page_no, page in enumerate(doc[:PDF_MAX_PAGES], 1):
+            if len(found) >= max_n:
+                break
+            for block in page.get_text("blocks"):
+                m = cap_re.search(block[4] or "")
+                if not m or len(found) >= max_n:
+                    continue
+                x0, y0, x1, y1 = block[:4]
+                # 图通常在图注上方：向上扩 42% 页高、左右扩边保轴/图例
+                clip = pymupdf.Rect(max(0, x0 - 36), max(0, y0 - page.rect.height * 0.42),
+                                    min(page.rect.width, x1 + 36), y0 - 4)
+                if clip.height < 60 or clip.width < 120:
+                    continue
+                pix = page.get_pixmap(clip=clip, dpi=200)
+                data = pix.tobytes("png")
+                if len(data) < 15_000:
+                    continue
+                label = m.group(1).replace(" ", "").replace("Figure", "Fig.")
+                if label in seen_labels:
+                    continue
+                seen_labels.add(label)
+                found.append({"data": data, "ext": "png", "page": page_no,
+                              "label": label,
+                              "caption": f"文献原图 {label} · 出自《{rec['name']}》"
+                                         f"第 {page_no} 页（PyMuPDF 按图注裁图，"
+                                         "面板/坐标轴/图例保留）"})
+        if found:
+            return found[:max_n]
+    except Exception:
+        pass
+    # 回退：内嵌位图（旧逻辑）
     try:
         import hashlib
         from pypdf import PdfReader

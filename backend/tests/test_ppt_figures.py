@@ -23,8 +23,14 @@ def test_ppt_embeds_figure_formula_and_diagram():
     assert "ppt/media/image1.png" in z.namelist()
     xml = b"".join(z.read(n) for n in z.namelist()
                    if n.startswith("ppt/slides/slide")).decode()
-    for k in ("文献原图", "E = mc^2", "原理解释图", "rightArrow"):
+    for k in ("原文证据图", "关键公式", "原理解释图"):
         assert k in xml
 
 def test_extract_formulas():
     assert ppt_report.extract_formulas("$$a=b+c$$") == ["a=b+c"]
+
+def test_audit_notes_and_media():
+    out, audit = ppt_report.build_pptx_with_audit(
+        MD, images=[{"data": PNG, "ext": "png", "caption": "Fig.1 第2页"}])
+    assert audit["ok"] and audit["notes"] == audit["slides"] >= 5
+    assert audit["media"] >= 1

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import DOMPurify from 'dompurify';
 
 /**
  * Mermaid 逻辑图渲染。mermaid 包很大，所以只在真正出现图示时才动态 import，主包不受影响。
@@ -75,7 +76,7 @@ export default function MermaidBlock({ code, caption }: { code: string; caption?
   return (
     <div className="mmd-block">
       {caption && <div className="mmd-caption">{caption}</div>}
-      <div className="mmd-svg" dangerouslySetInnerHTML={{ __html: state.svg }} />
+      <div className="mmd-svg" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(state.svg, { USE_PROFILES: { svg: true, svgFilters: true } }) }} />
     </div>
   );
 }

@@ -174,4 +174,4 @@ app.include_router(conversations.router)
 app.include_router(prefs.router)
 app.include_router(advanced_research.router)
 app.include_router(image_gen.router)
-app.include_router(openui.router)
+app.include_router(openui.router)  # 2026-12-20 修复：此前漏挂，OpenUI 板块进不去

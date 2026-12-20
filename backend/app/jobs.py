@@ -4,14 +4,14 @@ import io
 import json
 import logging
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db, diagrams, lit_logic, pdf_report, ppt_report, storage
-from .chart_data import formula_rows, read_table
+from . import db, diagrams, lit_pipeline, ppt_report, storage
 from .agent.research_graph import RunCtx, run_research
 from .auth import current_user
 from .config import Settings
@@ -26,7 +26,13 @@ LEVELS = {"instant", "light", "standard", "deep", "research", "ultra"}
 OVERRIDES = {None, "fast", "big"}
 
 SKILL_SYSTEM = {
-    "lit-guide": lit_logic.PROMPT,
+    "lit-guide": (
+        "你是文献讲解专家，像组会汇报人一样讲清这篇文献。仅依据用户提供的文献摘录输出 Markdown，"
+        "依次用二级标题分节：一句话讲清、研究背景与问题、方法拆解（按步骤编号）、关键证据与结果、"
+        "结论与贡献、局限与存疑、组会可讲要点、听众可能追问（附基于原文的回答要点）、论证逻辑图。"
+        "最后一节只放一个 ```mermaid 代码块：flowchart TD，节点不超过 10 个，标签不超过 12 字且"
+        "用双引号包裹（如 A[\"研究问题\"] --> B[\"核心方法\"]），标签内禁用括号、冒号、分号。"
+        "不得编造文本中不存在的数据或结论；文本信息不足的项写明「原文未提及」。"),
     "knowledge-front": (
         "你是学科前沿博客专栏作者。基于你的模型知识（非实时检索）围绕用户的研究方向撰写 3-4 篇前沿随笔。"
         "输出格式：先一行说明「基于模型知识，非实时文献检索」，随后输出一个 ```json 代码块，内容为 "
@@ -84,8 +90,9 @@ STRUCTURED = {
 
 STEP_PLANS = {
     "chat": [("attach", "检索附件"), ("reason", "模型推理"), ("audit", "按需配图")],
-    "lit-guide": [("index", "解析文献"), ("retrieve", "按需检索"),
-                  ("reason", "生成讲解"), ("audit", "按需配图"), ("export", "导出产物")],
+    "lit-guide": [("index", "解析全文"), ("retrieve", "逐块精读抽取"),
+                  ("reason", "聚合复核写讲义"), ("audit", "引用校验"),
+                  ("export", "讲义PDF+PPT校验")],
     "knowledge-front": [("reason", "模型推理"), ("format", "结构化补全"), ("audit", "按需配图"),
                         ("export", "导出产物")],
     "food": [("reason", "模型推理"), ("format", "结构化补全"), ("export", "导出产物")],
@@ -371,25 +378,28 @@ async def _lit_context(jid: str, uid: str, p: dict, tr: StepTracker) -> str:
             raise ValueError(meta["index_error"] or "文件解析失败，请改用文字版 PDF 或粘贴文本")
         tr.finish("index", meta["notice"].replace("✅ ", ""))
         tr.start("retrieve")
-        # 按论证链分阶段取原文（旧逻辑只取≤8段/2600token，模型只能套模板）
-        chunks = await run_in_threadpool(storage.load_chunks, f)
-        body = lit_logic.argument_context(chunks)
-        if not body:
+        query = (p.get("question") or p.get("topic") or
+                 "研究背景 方法 关键技术 实验结果 结论 局限性").strip()
+        picked = await run_in_threadpool(storage.retrieve, f, query, 2600)
+        if not picked:
             tr.fail("retrieve", "没有检索到可用片段")
             raise ValueError("文献没有可检索到的正文片段")
         loc = "页" if f["ext"] == "pdf" else "块"
-        tr.finish("retrieve", f"按论证链分阶段节选（共 {meta['chunks']} 段）")
-        head = f"文献《{f['name']}》共 {meta['pages']} {loc}。"
-        q = (p.get("question") or "").strip()
-        return head + ("\n用户问题：" + q if q else "") + "\n\n" + body
+        tr.finish("retrieve", f"取用 {len(picked)} 段（共 {meta['chunks']} 段）")
+        head = (f"文献《{f['name']}》共 {meta['pages']} {loc}，本次按问题节选 "
+                f"{len(picked)} 段相关原文（非全文）：")
+        body = "\n\n".join(f"〔第 {c.get('page', '?')} {loc}〕\n{c.get('text', '')}" for c in picked)
+        return head + "\n\n" + body
     text = (p.get("text") or "").strip()
     if len(text) < 40:
         raise ValueError("文献文本过短（<40 字），无法讲解；请上传文字版 PDF 或粘贴全文")
     tr.skip("index", "使用粘贴文本")
     tr.start("retrieve")
-    chunks = storage.build_chunks(storage._split_plain(text))
-    tr.finish("retrieve", f"按论证链分阶段节选（共 {len(chunks)} 段）")
-    return "用户粘贴的文献原文。\n\n" + lit_logic.argument_context(chunks)
+    picked = await run_in_threadpool(
+        storage.select_from_text, text, (p.get("question") or "研究背景 方法 结果 结论"), 2600)
+    tr.finish("retrieve", f"取用 {len(picked)} 段")
+    return "用户粘贴的文献原文（按相关性节选）：\n\n" + "\n\n".join(
+        f"〔片段 {i + 1}〕\n{c['text']}" for i, c in enumerate(picked))
 
 
 async def run_doc(jid: str, p: dict, service, kind: str) -> None:
@@ -420,31 +430,6 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
     if not content:
         tr.fail("reason", "模型未返回内容")
         raise ValueError("模型未返回内容")
-
-    if kind == "lit-guide":
-        # 逻辑审计：缺阶段/承接/证据对应时让模型按审计意见修复一轮
-        logic = lit_logic.audit_logic(content)
-        if not logic["ok"]:
-            emit(jid, {"type": "notice",
-                       "message": "逻辑审计未通过，正在按论证链修复讲解结构"})
-            try:
-                res = await service.chat(
-                    "reason",
-                    [{"role": "system", "content": lit_logic.PROMPT},
-                     {"role": "user", "content":
-                      "下面是初稿与逻辑审计意见。保留初稿中源自原文的事实，"
-                      "按审计意见重排章节顺序、补承接句、补证据→结论对应与页码，"
-                      "输出完整修订稿，不要解释。\n审计意见："
-                      + "；".join(i["msg"] for i in logic["issues"])
-                      + "\n\n初稿：\n" + content[:16000]}],
-                    level=level)
-                fixed = (res.get("text") or res.get("content") or "").strip()
-                if fixed and lit_logic.audit_logic(fixed)["ok"]:
-                    content = fixed
-                    emit(jid, {"type": "content", "delta": "\n\n（已按逻辑审计修复结构）"})
-            except Exception as exc:
-                logger.warning("逻辑审计修复失败: %s", exc)
-        logger.info("逻辑审计: %s", lit_logic.audit_logic(content))
 
     spec = STRUCTURED.get(kind)
     if spec:
@@ -484,36 +469,11 @@ async def run_doc(jid: str, p: dict, service, kind: str) -> None:
         done = f"{kind}.md"
         if kind == "lit-guide":
             try:
-                figs = []
-                if p.get("file_id"):
-                    rec = db.get_file(p["file_id"])
-                    if rec:
-                        figs = await run_in_threadpool(
-                            storage.extract_pdf_figures, rec)
-                pptx, audit = await run_in_threadpool(
-                    lambda: ppt_report.build_pptx_with_audit(content, images=figs))
-                logger.info("PPT 审计: %s", audit)
+                pptx = await run_in_threadpool(ppt_report.build_pptx, content)
                 purl = storage.write_artifact(jid, "report.pptx", pptx)
                 emit(jid, {"type": "artifact", "kind": "pptx",
                            "name": "report.pptx", "url": purl})
                 done += " + report.pptx"
-                _la = lit_logic.audit_logic(content)
-                _aurl = storage.write_artifact(
-                    jid, "lit-audit.json",
-                    json.dumps({"logic": _la, "ppt": audit},
-                               ensure_ascii=False, indent=2))
-                emit(jid, {"type": "artifact", "kind": "json",
-                           "name": "lit-audit.json", "url": _aurl})
-                # 多引擎产出：JSON spec（PptxGenJS/openwebui 式）+ Marp Markdown
-                for _name, _data, _kind in (
-                        ("slides.json",
-                         ppt_report.build_slide_spec(content, images=figs), "json"),
-                        ("slides.marp.md",
-                         ppt_report.build_marp_markdown(content), "md")):
-                    _url = storage.write_artifact(jid, _name, _data)
-                    emit(jid, {"type": "artifact", "kind": _kind,
-                               "name": _name, "url": _url})
-                    done += f" + {_name}"
             except Exception as exc:  # PPT 失败不拖垮讲解正文
                 logger.warning("汇报 PPT 生成失败: %s", exc)
                 emit(jid, {"type": "notice", "message": "汇报 PPT 生成失败，讲解正文不受影响"})
@@ -529,27 +489,95 @@ def _num(v: str) -> float | None:
         return None
 
 
+async def run_lit_guide(jid: str, p: dict, service) -> None:
+    """文献流水线：全文逐块精读 → 带引用抽取 → 详细讲义 PDF → PPT → 强制校验。
+
+    2026-12-20 改造（小诺方案）：旧版只按问题节选 2600 字、单次生成，
+    PPT 失败还被吞成一条通知；新版全程流式报进度，产物校验不过直接报错。
+    """
+    uid = db.get_job(jid)["user_id"]
+    tr = StepTracker(jid, "lit-guide")
+    title, path, ext, text = "文献", None, "pdf", None
+    if p.get("file_id"):
+        f = db.get_file(p["file_id"])
+        if not f or f["user_id"] != uid:
+            raise ValueError("文件不存在或已被删除")
+        title = Path(f["name"]).stem or "文献"
+        path, ext = str(f["path"]), f["ext"]
+    else:
+        text = (p.get("text") or p.get("topic") or "").strip()
+        if len(text) < 40:
+            raise ValueError("文献文本过短（<40 字），无法讲解；请上传文字版 PDF 或粘贴全文")
+        title = (p.get("title") or text.splitlines()[0][:40] or "文献").strip()
+    tr.start("index")
+    tr.start("retrieve")
+
+    def _emit(ev: dict) -> None:
+        emit(jid, ev)
+        if ev.get("type") == "notice":
+            tr.beat()
+
+    try:
+        result = await lit_pipeline.run_pipeline(
+            title=title, path=path, ext=ext, text=text, service=service,
+            level=p.get("level", "deep"), emit=_emit,
+            cancelled=lambda: db.cancel_requested(jid))
+    except lit_pipeline.PipelineError as exc:
+        # 校验失败也保留已生成产物供排查，任务仍如实报失败不冒充成功
+        if exc.artifacts:
+            result = exc.artifacts
+            for kind, name, data in (
+                    ("md", "lecture.md", result["lecture_md"]),
+                    ("pdf", "lecture.pdf", result["pdf"]),
+                    ("pptx", "report.pptx", result["pptx"]),
+                    ("json", "summary.json",
+                     json.dumps(result.get("summary", {}),
+                                ensure_ascii=False, indent=2))):
+                url = storage.write_artifact(jid, name, data)
+                emit(jid, {"type": "artifact", "kind": kind,
+                           "name": name, "url": url})
+        tr.fail("export", str(exc)[:120])
+        raise ValueError(str(exc)) from exc
+    if db.cancel_requested(jid):
+        tr.close()
+        return
+    tr.finish("index", f"{result['pages_total']} 页 / {result['blocks_total']} 块")
+    tr.finish("retrieve", f"{result['map_stats']['groups']} 组精读")
+    tr.finish("reason", f"讲义 {len(result['lecture_md'])} 字")
+    tr.finish("audit", f"引用匹配率 {result['cite_stats']['citation_match_rate']:.0%}")
+    tr.start("export")
+    for kind, name, data in (
+            ("md", "lecture.md", result["lecture_md"]),
+            ("pdf", "lecture.pdf", result["pdf"]),
+            ("pptx", "report.pptx", result["pptx"]),
+            ("json", "summary.json",
+             json.dumps(result.get("summary", {}), ensure_ascii=False, indent=2))):
+        url = storage.write_artifact(jid, name, data)
+        emit(jid, {"type": "artifact", "kind": kind, "name": name, "url": url})
+    v = result["verify"]
+    tr.finish("export", f"讲义PDF {v['pdf_pages']}页 + PPT {v['ppt_pages']}页，"
+                        f"校验通过，状态 {result.get('status', 'SUCCESS')}")
+    tr.close(terminal=True)
+    emit(jid, {"type": "done", "model": "", "status": "ok",
+               "pipeline_status": result.get("status", "SUCCESS")})
+
+
 async def run_chart(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "chart")
     tr.start("load")
-    formula = (p.get("formula") or "").strip()
-    f = db.get_file(p.get("file_id", "")) if p.get("file_id") else None
-    if formula and not f:
-        rows = formula_rows(formula, float(p.get("x_min", -5)), float(p.get("x_max", 5)))
-        f = {"name": formula, "ext": "formula"}
-        p = {**p, "x_col": "x", "y_col": "y", "z_col": "z"}
-    elif f:
-        if f["ext"] not in ("csv", "xlsx"):
-            tr.fail("load", "仅支持 CSV/XLSX")
-            raise ValueError("数据图表仅支持 CSV/XLSX 文件")
-        rows = await run_in_threadpool(read_table, str(f["path"]), f["ext"])
-    else:
+    f = db.get_file(p.get("file_id", ""))
+    if not f:
         tr.fail("load", "未找到数据文件")
-        raise ValueError("请先上传 CSV/XLSX 数据文件，或输入公式")
+        raise ValueError("请先上传 CSV 数据文件")
+    if f["ext"] != "csv":
+        tr.fail("load", "仅支持 CSV")
+        raise ValueError("数据图表仅支持 CSV 文件")
+    text, cut = storage.read_head(str(f["path"]), 8 * 1024 * 1024)
+    rows = list(csv.DictReader(io.StringIO(text)))
     if not rows:
-        tr.fail("load", "无数据行")
-        raise ValueError("数据文件无数据行")
-    tr.finish("load", f"{len(rows)} 行")
+        tr.fail("load", "CSV 无数据行")
+        raise ValueError("CSV 无数据行")
+    tr.finish("load", f"{len(rows)} 行" + ("（超大文件已截断前 8MB）" if cut else ""))
     cols = list(rows[0].keys())
     x_col = p.get("x_col") or cols[0]
     y_col = p.get("y_col") or (cols[1] if len(cols) > 1 else cols[0])
@@ -557,16 +585,16 @@ async def run_chart(jid: str, p: dict, service) -> None:
         if c not in cols:
             raise ValueError(f"列不存在：{c}；可用列：{', '.join(cols)}")
     kind = p.get("chart_type", "line")
-    if kind not in {"line", "bar", "scatter", "pie", "scatter3d", "surface3d"}:
+    if kind not in {"line", "bar", "scatter", "pie", "scatter3d"}:
         raise ValueError(f"未知图表类型：{kind}")
     ys = [_num(r[y_col]) for r in rows]
     if any(v is None for v in ys):
         raise ValueError(f"列「{y_col}」含非数值，无法绘图")
     z_col = p.get("z_col") or ""
     zs: list[float] = []
-    if kind in ("scatter3d", "surface3d"):
+    if kind == "scatter3d":
         if z_col not in cols:
-            raise ValueError(f"3D 图需要 Z 列，可用列：{', '.join(cols)}")
+            raise ValueError(f"3D 散点需要 Z 列，可用列：{', '.join(cols)}")
         zs = [_num(r[z_col]) for r in rows]
         if any(v is None for v in zs):
             raise ValueError(f"列「{z_col}」含非数值，无法绘图")
@@ -578,52 +606,29 @@ async def run_chart(jid: str, p: dict, service) -> None:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        # 不能写死 "Noto Sans CJK SC"：fonts-noto-cjk 是 TTC 集合，
-        # matplotlib 只注册其中一个字面（通常是 JP），写死 SC 会
-        # findfont 失败、中文全变豆腐块。先探测实际可用的中文字体，
-        # 再按 font.family=sans-serif + font.sans-serif 列表设置。
-        cjk_font = pdf_report.pick_cjk_font()
-        if cjk_font:
-            plt.rcParams["font.family"] = "sans-serif"
-            plt.rcParams["font.sans-serif"] = [cjk_font, "DejaVu Sans"]
-        else:
-            logger.warning("未找到可用中文字体，图表中文可能出现方块"
-                           "（请安装 fonts-noto-cjk）")
+        # 容器里可能只有 Noto Sans CJK JP（无 SC），写死 SC 会丢中文字形；
+        # 按候选顺序挑第一个实际装了的 CJK 字体（2026-12-16 实例实测）。
+        from matplotlib import font_manager
+        _available = {f.name for f in font_manager.fontManager.ttflist}
+        _cjk = next((n for n in ("Noto Sans CJK SC", "Noto Sans CJK JP",
+                                 "Source Han Sans SC", "Source Han Sans CN",
+                                 "WenQuanYi Micro Hei", "WenQuanYi Zen Hei",
+                                 "Microsoft YaHei", "SimHei")
+                     if n in _available), None)
+        plt.rcParams["font.family"] = ([_cjk] if _cjk else []) + ["DejaVu Sans"]
         plt.rcParams["axes.unicode_minus"] = False
         palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
-        title = p.get("title") or (f"${formula}$" if formula else f["name"])
-        if kind in ("scatter3d", "surface3d"):
-            fig = plt.figure(figsize=(8, 6), dpi=150)
+        title = p.get("title") or f["name"]
+        if kind == "scatter3d":
+            fig = plt.figure(figsize=(7, 5.5), dpi=150)
             ax = fig.add_subplot(111, projection="3d")
             xs3 = [_num(v) for v in xs_raw]
             xs3 = xs3 if all(v is not None for v in xs3) else list(range(len(rows)))
-            order = sorted(range(len(rows)), key=lambda i: xs3[i])
-            ox = [xs3[i] for i in order]; oy = [ys[i] for i in order]
-            oz = [zs[i] for i in order]
-            if kind == "surface3d" and len(rows) >= 4:
-                # 三角剖分曲面：散点数据也能看清地形起伏
-                surf = ax.plot_trisurf(xs3, ys, zs, cmap="viridis",
-                                       alpha=0.85, linewidth=0.1,
-                                       antialiased=True)
-                sc = surf
-            else:
-                sc = ax.scatter(xs3, ys, zs, s=34, c=zs, cmap="viridis",
-                                alpha=0.9, edgecolors="white", linewidths=0.4)
-                ax.plot(ox, oy, oz, color="#b85c79", lw=1.2, alpha=0.7)
-                # 底面投影帮读数
-                zfloor = min(zs) - 0.05 * (max(zs) - min(zs) or 1)
-                ax.scatter(xs3, ys, [zfloor] * len(zs), s=10,
-                           c="gray", alpha=0.35)
-            for i in (oz.index(min(oz)), oz.index(max(oz))):
-                ax.text(ox[i], oy[i], oz[i],
-                        f"  {z_col}={oz[i]:.3g}", fontsize=9, color="#0f2a43")
+            sc = ax.scatter(xs3, ys, zs, s=26, c=zs, cmap="viridis", alpha=0.85)
             ax.set_xlabel(x_col); ax.set_ylabel(y_col); ax.set_zlabel(z_col)
-            ax.set_title(title, fontsize=13)
-            ax.view_init(elev=24, azim=-52)
-            for pane in (ax.xaxis, ax.yaxis, ax.zaxis):
-                pane.pane.set_alpha(0.12)
-            ax.grid(alpha=0.35)
-            fig.colorbar(sc, shrink=0.6, pad=0.08, label=z_col)
+            ax.set_title(title)
+            ax.view_init(elev=22, azim=-55)
+            fig.colorbar(sc, shrink=0.6, label=z_col)
             fig.tight_layout()
             buf = io.BytesIO()
             fig.savefig(buf, format="png")
@@ -752,7 +757,7 @@ def research_title(query: str) -> str:
 
 RUNNERS = {
     "chat": run_chat,
-    "lit-guide": lambda j, p, s: run_doc(j, p, s, "lit-guide"),
+    "lit-guide": run_lit_guide,
     "knowledge-front": lambda j, p, s: run_doc(j, p, s, "knowledge-front"),
     "food": lambda j, p, s: run_doc(j, p, s, "food"),
     "inspiration": lambda j, p, s: run_doc(j, p, s, "inspiration"),

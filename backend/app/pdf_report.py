@@ -17,12 +17,8 @@ A4 = (595.28, 841.89)          # pt
 MARGIN = (56, 62)             # 左右 / 上下
 CJK = re.compile("[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
                  "\u3040-\u30ff\uac00-\ud7af\uff00-\uffef]")
-# 注意：fonts-noto-cjk 是 TTC 集合，matplotlib 只注册其中一个字面
-# （通常是 JP），所以 SC 找不到时必须能退到 JP，字形仍覆盖常用汉字。
-_CJK_FONTS = ["Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans SC",
-              "Source Han Sans SC", "Source Han Sans CN",
-              "Microsoft YaHei", "SimHei", "WenQuanYi Micro Hei",
-              "WenQuanYi Zen Hei", "PingFang SC"]
+_CJK_FONTS = ["Noto Sans CJK SC", "Noto Sans CJK JP", "Source Han Sans SC",
+              "Microsoft YaHei", "SimHei", "WenQuanYi Zen Hei", "PingFang SC"]
 
 _pdf_sem = asyncio.Semaphore(1)
 
@@ -465,8 +461,9 @@ def generate_pdf(markdown_text: str, meta: dict[str, Any],
     """返回 (PDF 字节, 实际引擎)。两条链路都失败时抛 PdfError（中文提示）。"""
     want_weasy = engine in ("auto", "weasyprint")
     if want_weasy:
-        html = build_html(markdown_text, meta)
         try:
+            # build_html 也要在 try 内：缺 jinja2 时旧版直接崩，降级链路走不到
+            html = build_html(markdown_text, meta)
             return _pdf_via_weasyprint(html), "weasyprint"
         except Exception as exc:
             if engine == "weasyprint":

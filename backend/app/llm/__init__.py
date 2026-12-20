@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import AsyncIterator
 
@@ -16,6 +17,7 @@ class OpenAICompatAdapter(LLMAdapter):
     def __init__(self, settings: Settings):
         self.s = settings
         self.client = httpx.AsyncClient(
+            trust_env=False,
             base_url=settings.openai_base_url,
             timeout=httpx.Timeout(settings.request_timeout, connect=10.0),
             headers={"Authorization": f"Bearer {settings.openai_api_key}"},
@@ -24,10 +26,12 @@ class OpenAICompatAdapter(LLMAdapter):
         self.error = None if self.ok else "缺少 OPENAI_API_KEY"
 
     async def chat(self, messages: list[dict], schema: dict | None = None,
-                   stream: bool = False, **opts) -> dict:
+                   stream: bool = False, max_tokens: int | None = None, **opts) -> dict:
         payload = {"model": self.s.openai_model,
                    "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
                    "temperature": self.s.ollama_temperature}
+        if max_tokens:
+            payload["max_tokens"] = int(max_tokens)
         if schema is not None:
             payload["response_format"] = {"type": "json_object"}
         try:
@@ -46,10 +50,47 @@ class OpenAICompatAdapter(LLMAdapter):
             self.error = str(exc)
             raise LLMError(f"openai_compat 调用失败: {exc}")
 
-    async def stream_chat(self, messages: list[dict], **opts) -> AsyncIterator[dict]:
-        result = await self.chat(messages)
-        yield {"type": "content", "delta": result["content"]}
-        yield {"type": "done", "model": result["model"], "status": "openai_compat"}
+    async def stream_chat(self, messages: list[dict],
+                          max_tokens: int | None = None, **opts) -> AsyncIterator[dict]:
+        """真流式：逐 token 转发。此前是等整篇生成完才一次性返回，
+        长文献讲解几分钟内前端 0 字、像卡死（2026-12-17 小诺实测半小时无结果）。"""
+        payload = {"model": self.s.openai_model, "stream": True,
+                   "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
+                   "temperature": self.s.ollama_temperature}
+        if max_tokens:
+            payload["max_tokens"] = int(max_tokens)
+        got = False
+        try:
+            # read 超时 = 相邻数据块间隔上限：模型 90 秒不吐字就判定卡住并降级，
+            # 不再无限等到任务硬超时。
+            timeout = httpx.Timeout(90.0, connect=10.0)
+            async with self.client.stream("POST", "/chat/completions",
+                                          json=payload, timeout=timeout) as r:
+                r.raise_for_status()
+                async for line in r.aiter_lines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        delta = json.loads(data)["choices"][0].get("delta") or {}
+                    except Exception:
+                        continue
+                    if delta.get("reasoning_content"):
+                        got = True
+                        yield {"type": "reasoning", "delta": delta["reasoning_content"]}
+                    if delta.get("content"):
+                        got = True
+                        yield {"type": "content", "delta": delta["content"]}
+        except Exception as exc:
+            self.ok = False
+            self.error = str(exc)
+            raise LLMError(f"openai_compat 流式调用失败: {exc}")
+        if not got:
+            raise LLMError("openai_compat 流式调用无内容返回")
+        yield {"type": "done", "model": self.s.openai_model, "status": "openai_compat"}
 
     def status(self) -> dict:
         return {"adapter": "openai_compat", "model": self.s.openai_model,
@@ -85,7 +126,8 @@ class LLMService:
 
     async def chat(self, task: str, messages: list[dict],
                    schema: dict | None = None, level: str = "standard",
-                   override: str | None = None) -> dict:
+                   override: str | None = None,
+                   max_tokens: int | None = None) -> dict:
         if self.scheduler:
             try:
                 result = await self.scheduler.chat(task, messages, schema, level, override)
@@ -96,7 +138,7 @@ class LLMService:
                 self.degraded_reason = str(exc)
         if self.openai and self.openai.ok:
             try:
-                result = await self.openai.chat(messages, schema)
+                result = await self.openai.chat(messages, schema, max_tokens=max_tokens)
                 logger.warning("已降级到 openai_compat")
                 self.degraded_reason = "本地模型不可用，已切换云端兼容接口"
                 result["degraded_reason"] = self.degraded_reason
@@ -109,7 +151,8 @@ class LLMService:
 
     async def stream(self, task: str, messages: list[dict],
                      level: str = "standard",
-                     override: str | None = None) -> AsyncIterator[dict]:
+                     override: str | None = None,
+                     max_tokens: int | None = None) -> AsyncIterator[dict]:
         if self.scheduler:
             try:
                 got_any = False
@@ -125,7 +168,7 @@ class LLMService:
                 yield {"type": "notice", "message": "本地模型暂不可用，已降级兜底"}
         if self.openai and self.openai.ok:
             try:
-                async for ev in self.openai.stream_chat(messages):
+                async for ev in self.openai.stream_chat(messages, max_tokens=max_tokens):
                     yield ev
                 return
             except LLMError as exc:

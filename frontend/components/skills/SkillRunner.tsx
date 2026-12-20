@@ -17,7 +17,7 @@ const CFG: Record<SkillKind, {
 }> = {
   'lit-guide': {
     title: '文献讲解', mode: 'doc',
-    desc: '上传文字版 PDF / TXT / MD，或直接粘贴全文，像组会汇报一样讲清背景、方法、证据与局限，附论证逻辑图，并导出汇报 PPT。讲解仅依据原文，不引入外部知识。',
+    desc: '上传文字版 PDF / TXT / MD，或直接粘贴全文：全文逐块精读、每条结论带页码原文引用，先生成详细讲义 PDF，再由讲义生成汇报 PPT，产物自动校验页数与引用。讲解仅依据原文，不引入外部知识。',
     topicLabel: '文献全文', topicPh: '粘贴文献全文（至少 40 字）……', extraPh: '',
   },
   'knowledge-front': {

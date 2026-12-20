@@ -9,6 +9,7 @@ import re
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 
 from ..auth import current_user
 from ..config import load_settings
@@ -36,15 +37,8 @@ async def openui_status(request: Request):
     if not _base():
         return {"configured": False, "ok": False,
                 "detail": "未配置 OPENUI_URL，界面生成功能未启用"}
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            r = await client.get(_base() + "/")
-        return {"configured": True, "ok": r.status_code < 500,
-                "status_code": r.status_code}
-    except httpx.HTTPError as exc:
-        return {"configured": True, "ok": False,
-                "detail": f"OpenUI 服务不可达（{type(exc).__name__}），"
-                          "请确认 openui 容器已启动"}
+    # 原生生成不依赖 sidecar，恒可用；sidecar 仅作可选增强
+    return {"configured": True, "ok": True, "native": True}
 
 
 def _rewrite_html(html: str) -> str:
@@ -87,3 +81,35 @@ async def openui_proxy(request: Request, path: str = ""):
     return Response(content=content, status_code=upstream.status_code,
                     headers=out_headers,
                     media_type=upstream.headers.get("content-type"))
+
+
+class GenerateIn(BaseModel):
+    prompt: str = Field(min_length=2, max_length=2000)
+
+
+@router.post("/api/openui/generate")
+async def openui_generate(body: GenerateIn, request: Request):
+    """原生界面生成：不再依赖 sidecar 子路径代理（其前端路由在
+    /api/openui/proxy/ 下匹配不到路由而 404）。由项目自身模型生成
+    单文件 HTML，前端以 sandbox iframe 预览，可导出代码。"""
+    current_user(request)
+    service = request.app.state.llm
+    messages = [
+        {"role": "system", "content":
+         "你是界面生成器。只输出一个完整的单文件 HTML 文档，不要解释、"
+         "不要 markdown 围栏。内联 CSS，禁止外部资源与网络请求，"
+         "中文界面，布局专业清晰，含标题、卡片、表格或图表占位。"},
+        {"role": "user", "content": body.prompt},
+    ]
+    try:
+        res = await service.chat("format", messages, level="instant")
+    except Exception as exc:
+        logger.warning("界面生成失败: %s", exc)
+        raise HTTPException(502, "界面生成失败，请稍后重试或简化描述")
+    html = (res.get("text") or res.get("content") or "").strip()
+    html = re.sub(r"^```(?:html)?\s*|\s*```$", "", html)
+    if "<html" not in html.lower():
+        html = ("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+                "<style>body{font-family:sans-serif;padding:24px}</style></head>"
+                f"<body>{html}</body></html>")
+    return {"html": html, "model": res.get("model")}

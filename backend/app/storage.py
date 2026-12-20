@@ -14,7 +14,8 @@ ALLOWED_EXT = {"pdf", "txt", "md", "csv", "json", "tex", "docx", "xlsx", "png", 
 TEXT_EXT = {"txt", "md", "csv", "json", "tex"}
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp"}
 MAX_UPLOAD = 5 * 1024 ** 3
-PDF_MAX_PAGES = 30
+PDF_MAX_PAGES = 120
+FIGURE_SCAN_PAGES = 60
 CHUNK_TOKENS = 2000
 CHUNK_OVERLAP = 150
 
@@ -239,6 +240,10 @@ def _docx_text(path: str) -> str:
 def read_document(path: str, ext: str) -> tuple[list[str], bool]:
     """返回 (每页/每段文本列表, 是否被截断)。PDF 取前 PDF_MAX_PAGES 页。"""
     if ext == "pdf":
+        from .lit_pipeline import mineru_parse
+        mined = mineru_parse(path)  # DeepSeek方案：MinerU优先，缺失回退pypdf
+        if mined:
+            return mined[:PDF_MAX_PAGES], len(mined) > PDF_MAX_PAGES
         from pypdf import PdfReader
         reader = PdfReader(path)
         total = len(reader.pages)
@@ -520,7 +525,7 @@ def read_head(path: str, limit_bytes: int) -> tuple[str, bool]:
     return raw.decode("utf-8", errors="replace"), cut
 
 
-def extract_pdf_figures(rec: dict, max_n: int = 6) -> list[dict]:
+def extract_pdf_figures(rec: dict, max_n: int = 10) -> list[dict]:
     """nature-paper2ppt 式抽图：PyMuPDF 按图注定位渲染裁图（矢量图也能抽）。
 
     找 Fig./Figure/图 N 图注，裁图注上方区域（扩边保留面板字母/轴/图例），
@@ -534,8 +539,11 @@ def extract_pdf_figures(rec: dict, max_n: int = 6) -> list[dict]:
         import pymupdf
         doc = pymupdf.open(str(rec["path"]))
         found, seen_labels = [], set()
-        cap_re = re.compile(r"(Fig(?:ure)?\.?\s*\d+|图\s*\d+)")
-        for page_no, page in enumerate(doc[:PDF_MAX_PAGES], 1):
+        # 图注锚定：只认块首的 Figure N. / Fig. N. / 图N，避免正文
+        # 首次引用 Fig.1 时就把正文上方区域误裁成图、页码也错位。
+        cap_re = re.compile(
+            r"^\s*(Figure\s*\d+|Fig\.\s*\d+|图\s*\d+)\s*[.。:：]")
+        for page_no, page in enumerate(doc[:FIGURE_SCAN_PAGES], 1):
             if len(found) >= max_n:
                 break
             for block in page.get_text("blocks"):
@@ -552,7 +560,7 @@ def extract_pdf_figures(rec: dict, max_n: int = 6) -> list[dict]:
                 data = pix.tobytes("png")
                 if len(data) < 15_000:
                     continue
-                label = m.group(1).replace(" ", "").replace("Figure", "Fig.")
+                label = re.sub(r"\s+", "", m.group(1)).replace("Figure", "Fig.")
                 if label in seen_labels:
                     continue
                 seen_labels.add(label)
@@ -562,7 +570,10 @@ def extract_pdf_figures(rec: dict, max_n: int = 6) -> list[dict]:
                                          f"第 {page_no} 页（PyMuPDF 按图注裁图，"
                                          "面板/坐标轴/图例保留）"})
         if found:
-            return found[:max_n]
+            def _num(f):
+                m = re.search(r"\d+", f.get("label") or "")
+                return int(m.group()) if m else 999
+            return sorted(found, key=_num)[:max_n]
     except Exception:
         pass
     # 回退：内嵌位图（旧逻辑）
@@ -571,7 +582,7 @@ def extract_pdf_figures(rec: dict, max_n: int = 6) -> list[dict]:
         from pypdf import PdfReader
         reader = PdfReader(str(rec["path"]))
         seen, found = set(), []
-        for page_no, page in enumerate(reader.pages[:PDF_MAX_PAGES], 1):
+        for page_no, page in enumerate(reader.pages[:FIGURE_SCAN_PAGES], 1):
             try:
                 imgs = list(page.images)
             except Exception:

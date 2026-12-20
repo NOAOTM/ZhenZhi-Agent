@@ -90,3 +90,26 @@ def formula_rows(expr,x_min=-5,x_max=5,points=300):
         if math.isfinite(y): rows.append({'x':str(x),'y':str(y),'z':str(y)})
     if len(rows)<2: raise ValueError('公式在给定区间无有效数值')
     return rows
+
+def formula_surface_rows(expr,x_min=-5,x_max=5,y_min=-5,y_max=5,points=36):
+    """二元公式 z=f(x,y) 网格采样（3D 曲面用），跳过无定义点。"""
+    rows=[]
+    for i in range(points):
+        x=x_min+(x_max-x_min)*i/(points-1)
+        for j in range(points):
+            y=y_min+(y_max-y_min)*j/(points-1)
+            try: z=eval_formula(expr,x,y)
+            except Exception: continue
+            if math.isfinite(z): rows.append({'x':str(x),'y':str(y),'z':str(z)})
+    if len(rows)<9: raise ValueError('公式在给定区域无足够有效数值')
+    return rows
+
+def numeric_columns(rows):
+    """返回全部数值列名（至少 80% 行可转数值），供自动选轴/多序列。"""
+    if not rows: return []
+    cols=[]
+    for c in rows[0]:
+        vals=[r.get(c) for r in rows]
+        ok=sum(1 for v in vals if _is_num(v))
+        if ok>=max(2,int(len(vals)*0.8)): cols.append(c)
+    return cols

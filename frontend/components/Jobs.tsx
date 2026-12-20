@@ -53,7 +53,7 @@ export function JobsProvider({ children }: { children: React.ReactNode }) {
     if (typeof ev.seq === 'number') seqRef.current[id] = ev.seq;
     switch (ev.type) {
       case 'meta':
-        patch(id, j => ({ ...j, conversationId: ev.conversation_id }));
+        patch(id, j => ({ ...j, conversationId: ev.conversation_id, kind: ev.kind || j.kind }));
         break;
       case 'reasoning':
         patch(id, j => ({ ...j, reasoning: j.reasoning + ev.delta }));

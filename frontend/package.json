@@ -8,7 +8,10 @@
     "start": "next start"
   },
   "dependencies": {
+    "@excalidraw/excalidraw": "^0.18.1",
     "@marp-team/marp-core": "^4.0.0",
+    "dompurify": "^3.5.1",
+    "echarts": "^6.1.0",
     "mermaid": "^11.17.2",
     "next": "14.2.21",
     "pptxgenjs": "^3.12.0",

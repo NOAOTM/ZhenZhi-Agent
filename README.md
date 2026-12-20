@@ -129,3 +129,13 @@ scripts/    start/stop/logs/reset/doctor
 - 深度分析依赖第三方 Tavily（需自行注册取 key）与本机/容器内的 sd-cpp 服务，两者都是可选项：任一缺失时对应功能如实降级，其余功能不受影响。
 - 报告 PDF 依赖系统字体与 Cairo/Pango（镜像已装 `fonts-noto-cjk` 等）；若 WeasyPrint 加载失败会自动改用 matplotlib 排版，字体观感略有差异。
 - 额度「300万」与在线客服为界面展示元素，无计费/客服后端。
+## 文献流水线（2026-12-20 轻量落地版）
+
+文献讲解走 `backend/app/lit_pipeline.py`：全文逐页分栏解析分块（双栏排序/去断词，block_id+页码）
+→ 逐块 Map 结构化抽取（每条结论强制 page+quote+block_id，引用子串校验）
+→ 九维度 Reduce + critique 覆盖复核 → LLM 合成中文讲义（维度讲解/公式解释/逻辑链）→ WeasyPrint PDF
+（缺失自动降级 matplotlib）→ 由讲义大纲映射 PPT → verify_artifacts 强制
+校验（PDF ≥10 页 >50KB、PPT ≥8 页 >30KB、引用匹配率 ≥95%、中文占比≥30%、碎片句门禁），不过直接报错。
+Docling/GROBID 因实例磁盘不足未装，用 pypdf 轻量替代；LLM 是唯一正式路径，
+模型不可用/mock 时任务明确报错标未完成，不生成英文碎片讲义冒充。OpenUI 需 `docker compose --profile openui up -d openui`
+单独启用，见 deploy/openui/README.md。

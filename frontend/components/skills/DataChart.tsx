@@ -5,6 +5,7 @@ import { FileMeta, artifactUrl, fileDownloadUrl, listFiles, uploadFile } from '@
 import { useJobs } from '../Jobs';
 import { Icon } from '../Icons';
 import Rotatable3D, { Point3D } from './Rotatable3D';
+import EChartsPreview from './EChartsPreview';
 
 const CHART_TYPES = [
   { id: 'line', label: '折线图' },
@@ -242,6 +243,7 @@ export default function DataChart() {
             {job.status === 'error' && <button className="btn-secondary" type="button" onClick={() => void submit()}>重试</button>}
           </div>
           {job.error && <div className="chat-error">{job.error}</div>}
+          <EChartsPreview rows={rows} xCol={xCol} yCol={yCol} chartType={chartType} />
           {points3d.length > 0 && (
             <Rotatable3D points={points3d} labels={{ x: xCol, y: yCol, z: zCol }} />
           )}

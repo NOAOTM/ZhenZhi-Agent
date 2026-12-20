@@ -59,7 +59,7 @@ def test_argument_context_covers_stages():
         "equation formula defined", "result find parameter space",
         "figure fig. 2 shown plotted", "conclusion summary conclude",
         "limitation future outlook open"])]
-    ctx = lit_logic.argument_context(chunks)
+    ctx = lit_logic.argument_context(chunks, budget_tokens=300)
     for st in lit_logic.STAGE_NAMES:
         assert st in ctx, st
     assert "〔第" in ctx

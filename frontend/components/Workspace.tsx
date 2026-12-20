@@ -320,7 +320,7 @@ export default function Workspace({ config }: { config: ModuleConfig }) {
       ) : (
         <>
           <ChatView messages={messages} streaming={!!streaming}
-                    reportLive={panelJob?.kind === 'research'} />
+                    reportLive={panelJob?.kind === 'research' || panelJob?.kind === 'lit-guide'} />
           {liveNotice && <div className="chat-notice" style={{ maxWidth: 'var(--composer-max-w)', margin: '0 auto', width: '100%' }}>{liveNotice}</div>}
           {liveError && (
             <div className="chat-error" style={{ maxWidth: 'var(--composer-max-w)', margin: '0 auto', width: '100%' }}>

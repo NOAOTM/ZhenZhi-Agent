@@ -1567,3 +1567,8 @@ async def run_pipeline(*, title: str, path: str | None = None, ext: str = "pdf",
          f"引用匹配率 {report['citation_match_rate']:.0%}，"
          f"中文覆盖率 {report.get('chinese_ratio', 0):.0%}，状态 {status}")
     return result
+
+
+def mineru_parse(path: str):
+    # MinerU-compatible entry: no MinerU installed, use PyMuPDF column-aware pages; None on failure so storage falls back to pypdf.
+    return _pymupdf_pages(path)

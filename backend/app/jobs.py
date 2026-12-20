@@ -325,9 +325,9 @@ async def run_chat(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "chat")
 
     file_ids = [x for x in (p.get("file_ids") or []) if isinstance(x, str)]
-    excerpt, notes, names = await _attach_block(uid, file_ids, message, 1400, tr)
+    excerpt, notes, names = await _attach_block(uid, file_ids, message, 6000, tr)
 
-    user_text = message + (f"\n\n{excerpt}" if excerpt else "")
+    user_text = message + (f"\n\n【附件文献内容已随本消息提供，以下为系统从上传PDF检索注入的正文摘录，请直接基于它回答，不要声称未收到附件】\n{excerpt}" if excerpt else "")
     messages = [{"role": "system", "content": build_system_prompt(module, uid)}]
     messages += history
     messages.append({"role": "user", "content": user_text})

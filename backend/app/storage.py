@@ -505,16 +505,26 @@ def select_from_text(text: str, query: str, budget_tokens: int = 2000) -> list[d
 
 def excerpts(rec: dict, query: str, budget_tokens: int = 1600) -> str:
     meta = ensure_meta(rec)
+    limit = max(3000, int(budget_tokens) * 3)
+    sep = chr(10) + chr(10)
     if meta["index_status"] != "ok":
-        raise ValueError(meta["index_error"] or f"「{rec['name']}」无法解析")
+        pages, _ = read_document(rec["path"], meta.get("ext") or "pdf")
+        text = sep.join(pages)[:limit]
+        if text.strip():
+            return "【附件正文摘录】" + chr(10) + text
+        raise ValueError(meta["index_error"] or "附件索引失败")
     picked = retrieve(rec, query, budget_tokens)
     if not picked:
-        raise ValueError(f"「{rec['name']}」没有可检索到的正文片段")
-    unit = "页" if meta["ext"] == "pdf" else "块"
-    return "\n\n".join(
-        f"〔{rec['name']} · 第 {c.get('page', '?')} {unit}〕\n{c.get('text', '')}"
-        for c in picked)
-
+        pages, _ = read_document(rec["path"], meta.get("ext") or "pdf")
+        text = sep.join(pages)[:limit]
+        if text.strip():
+            return "【附件正文摘录】" + chr(10) + text
+        raise ValueError("附件未检索到可引用片段")
+    unit = "页" if meta["ext"] == "pdf" else "段"
+    parts = []
+    for c in picked:
+        parts.append("【" + rec["name"] + " · 第" + str(c.get("page", "?")) + unit + "】" + chr(10) + c.get("text", ""))
+    return sep.join(parts)[:limit]
 
 def read_head(path: str, limit_bytes: int) -> tuple[str, bool]:
     """按字节上限读取（CSV 绘图用），返回 (文本, 是否被截断)。"""

@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { FileMeta, deleteFile, extractFile, fileDownloadUrl, listFiles, uploadFile } from '@/lib/api';
+import { FileMeta, deleteFile, extractFile, fileDownloadUrl, listFiles, uploadFile, getFrontier, FrontierPaper } from '@/lib/api';
 import { Icon } from '../Icons';
 import { Modal } from '../Modals';
 import './library.css';
@@ -39,6 +39,32 @@ function typeIcon(ext: string): string {
   if (['csv', 'xlsx', 'json'].includes(ext)) return 'chart';
   if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) return 'figure';
   return 'doc';
+}
+
+
+const FRONTIER_CATS: [string, string][] = [["hep-th","高能理论"],["hep-ph","高能唯象"],["gr-qc","引力与宇宙学"],["quant-ph","量子物理"],["cond-mat","凝聚态理论"],["astro-ph","天体物理"]];
+function FrontierPapers() {
+  const [cat, setCat] = useState("hep-th");
+  const [papers, setPapers] = useState<FrontierPaper[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  useEffect(() => { let live = true; setLoading(true); setErr("");
+    getFrontier(cat).then(d => { if (live) { setPapers(d.papers); if (d.errors.length && !d.papers.length) setErr(d.errors[0]); } })
+      .catch(e => { if (live) setErr(String(e)); }).finally(() => { if (live) setLoading(false); });
+    return () => { live = false; }; }, [cat]);
+  return (<section className="jr-frontier">
+    <div className="jr-frontier-head"><h2>前沿论文 · 理论物理</h2><span>arXiv / PRL / PRD / Nature / Science 最新发表（免费公开 API）</span></div>
+    <div className="jr-frontier-cats">{FRONTIER_CATS.map(([k, label]) => (
+      <button key={k} className={cat === k ? "active" : ""} onClick={() => setCat(k)}>{label} {k}</button>))}</div>
+    {loading ? <p className="jr-frontier-msg">正在拉取最新论文…</p> : err && !papers.length ? <p className="jr-frontier-msg">拉取失败：{err}</p> : (
+    <div className="jr-frontier-list">{papers.map((paper, i) => (
+      <article key={i} className="jr-frontier-item">
+        <div className="jr-frontier-meta"><span>{paper.source}</span><time>{paper.published}</time></div>
+        <a href={paper.url} target="_blank" rel="noreferrer">{paper.title}</a>
+        {paper.authors.length > 0 && <p className="jr-frontier-authors">{paper.authors.join(", ")}</p>}
+        {paper.abstract && <p className="jr-frontier-abs">{paper.abstract}</p>}
+      </article>))}</div>)}
+  </section>);
 }
 
 export default function Library() {
@@ -193,6 +219,7 @@ export default function Library() {
         </div>
       </section>
 
+      <FrontierPapers />
       <div className="jr-subnav">
         <div className="jr-sort-tabs" role="tablist" aria-label="排序方式">
           {SORT_TABS.map(s => (

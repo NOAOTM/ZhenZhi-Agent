@@ -15,6 +15,7 @@ from .config import load_settings
 from .llm import make_service
 from . import jobs
 from .auth import admin_router, router as auth_router, hash_password
+from .routes import frontier as frontier_routes  # noqa
 from .routes import advanced_research, conversations, files, misc, openui, prefs, structured
 
 logging.basicConfig(
@@ -164,6 +165,7 @@ async def health():
     return JSONResponse(status_code=200 if ok else 503, content=payload)
 
 
+app.include_router(frontier_routes.router, prefix="/api")
 app.include_router(jobs.router)
 app.include_router(auth_router)
 app.include_router(admin_router)

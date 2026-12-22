@@ -884,19 +884,26 @@ def _check_llm_result(res) -> dict:
 
 
 _LLM_CONCURRENCY = max(1, int(os.environ.get("LIT_LLM_CONCURRENCY", "1")))  # 本地单实例串行，云端可env调高
-_RATE_LIMIT = re.compile(r"\b429\b|rate.?limit|too many requests|限流|频率",
-                         re.I)
+RATE_LIMIT = re.compile(r"\b(429|500|502|503|504)\b|rate.?limit|too many requests|timeout|timed out|temporarily|overloaded|unavailable|gateway", re.I)
 
 
-async def _chat_with_retry(service, task, messages, **kwargs):
-    """service.chat 包装：429/限流退避后重试 1 次，其余错误直接抛。"""
-    try:
-        return await service.chat(task, messages, **kwargs)
-    except Exception as exc:
-        if not _RATE_LIMIT.search(str(exc)):
-            raise
-        await asyncio.sleep(2.0)
-        return await service.chat(task, messages, **kwargs)
+async def chat_with_retry(service, task, messages, **kwargs):
+    # Retry recoverable gateway errors (free NIM often returns 504 under
+    # concurrent long requests); retrying only 429 lost the whole pipeline.
+    delays = (5.0, 15.0, 30.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            res = await service.chat(task, messages, **kwargs)
+            # LLMService degrades gateway errors (e.g. NIM 504) to a mock
+            # result instead of raising; treat that as retryable too.
+            if attempt < len(delays) and isinstance(res, dict) and res.get("status") == "mock":
+                await asyncio.sleep(delays[attempt])
+                continue
+            return res
+        except Exception as exc:
+            if attempt >= len(delays) or not RATE_LIMIT.search(str(exc)):
+                raise
+            await asyncio.sleep(delays[attempt])
 
 
 _MAP_SYSTEM = (

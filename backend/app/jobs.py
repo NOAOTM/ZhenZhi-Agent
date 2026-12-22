@@ -153,6 +153,7 @@ class StepTracker:
         # 历史平均耗时（指数平滑，样本≥3 才采信），优先于写死的 GUESS
         self.hist = db.step_stats()
         self.last_beat = 0.0
+        self.sub: dict[str, dict] = {}
         for sid, name in self.plan:
             emit(jid, self._step(sid, "pending"))
 
@@ -162,7 +163,7 @@ class StepTracker:
                 "status": status, "stepIndex": [s for s, _ in self.plan].index(sid) + 1,
                 "stepTotal": self.total,
                 "elapsed": round(elapsed, 1) if elapsed is not None else None,
-                "message": message}
+                "message": message, "done": (self.sub.get(sid) or {}).get("done"), "total": (self.sub.get(sid) or {}).get("total"), "error": (self.sub.get(sid) or {}).get("error")}
 
     def _estimate(self, sid: str) -> float:
         return self.costs.get(sid) or self.hist.get(sid) or self.GUESS.get(sid, 3.0)
@@ -171,7 +172,8 @@ class StepTracker:
         finished = sum(1 for st in self.state.values() if st in ("done", "skipped", "error"))
         frac = 0.0
         if self.cur and self.state.get(self.cur) == "running":
-            frac = min(0.9, (time.monotonic() - self.tc) / max(1.0, self._estimate(self.cur)))
+            sub = self.sub.get(self.cur)
+            frac = (min(sub["done"] / sub["total"], 1.0) if sub and sub["total"] else min(0.9, (time.monotonic() - self.tc) / max(1.0, self._estimate(self.cur))))
         idx = next((i for i, (sid, _) in enumerate(self.plan)
                     if self.state[sid] == "running"), finished)
         eta = sum(self._estimate(sid) for sid, st in self.state.items() if st == "pending")
@@ -232,6 +234,17 @@ class StepTracker:
         if self.cur == sid:
             self.cur = None
         emit(self.jid, self._step(sid, "error", cost, message))
+        self._push()
+
+    def subprogress(self, sid: str, done: int, total: int, message: str = "", error: str | None = None) -> None:
+        if sid not in self.state:
+            return
+        self.sub[sid] = {"done": done, "total": total, "message": message, "error": error}
+        if self.cur != sid:
+            self.cur = sid
+            self.tc = time.monotonic()
+        self.state[sid] = "running"
+        emit(self.jid, self._step(sid, "running", 0.0, message))
         self._push()
 
     def beat(self) -> None:
@@ -514,7 +527,9 @@ async def run_lit_guide(jid: str, p: dict, service) -> None:
 
     def _emit(ev: dict) -> None:
         emit(jid, ev)
-        if ev.get("type") == "notice":
+        if ev.get("type") == "progress":
+            tr.subprogress(ev.get("step") or "retrieve", int(ev.get("done") or 0), int(ev.get("total") or 0), ev.get("message") or "", ev.get("error"))
+        elif ev.get("type") == "notice":
             tr.beat()
 
     try:

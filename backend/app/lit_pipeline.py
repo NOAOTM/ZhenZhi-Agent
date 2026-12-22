@@ -43,6 +43,10 @@ import zipfile
 from collections import Counter
 from io import BytesIO
 from pathlib import Path
+LLM_CONCURRENCY = 1
+MAX_GROUP_CHARS = int(os.getenv("LIT_GROUP_MAX_CHARS", "3500"))
+MAX_GROUP_PAGES = int(os.getenv("LIT_GROUP_MAX_PAGES", "2"))
+REQUEST_INTERVAL_SECONDS = float(os.getenv("LIT_REQUEST_INTERVAL_SECONDS", "2"))
 
 logger = logging.getLogger("keyan.lit_pipeline")
 
@@ -496,7 +500,7 @@ def build_blocks(pages: list[str]) -> list[dict]:
     return blocks
 
 
-def group_blocks(blocks: list[dict], max_chars: int = 7000) -> list[list[dict]]:
+def group_blocks(blocks: list[dict], max_chars: int = MAX_GROUP_CHARS) -> list[list[dict]]:
     """Map 分组：section 优先（标题处优先断组）、整块不拆、组间重叠一块。
 
     重叠块保证跨组结论不丢上下文，重复结论在 verify 后按
@@ -505,11 +509,13 @@ def group_blocks(blocks: list[dict], max_chars: int = 7000) -> list[list[dict]]:
     groups, cur, size = [], [], 0
     for b in blocks:
         n = len(b["text"])
-        section_break = (b["kind"] == "heading" and cur and size > 2500)
-        if cur and (size + n > max_chars or section_break):
+        section_break = (b["kind"] == "heading" and cur and size > 1500)
+        pages_in_cur = {x["page"] for x in cur}
+        page_overflow = b["page"] not in pages_in_cur and len(pages_in_cur) >= MAX_GROUP_PAGES
+        if cur and (size + n > max_chars or section_break or page_overflow):
             groups.append(cur)
             overlap = [x for x in cur if x["kind"] != "heading"][-1:]
-            cur = [x for x in overlap if len(x["text"]) < 1500]
+            cur = [x for x in overlap if len(x["text"]) < 700]
             size = sum(len(x["text"]) for x in cur)
         if b not in cur:
             cur.append(b)
@@ -883,17 +889,36 @@ def _check_llm_result(res) -> dict:
     return res
 
 
-_LLM_CONCURRENCY = max(1, int(os.environ.get("LIT_LLM_CONCURRENCY", "1")))  # 本地单实例串行，云端可env调高
+_LLM_CONCURRENCY = 1
 RATE_LIMIT = re.compile(r"\b(429|500|502|503|504)\b|rate.?limit|too many requests|timeout|timed out|temporarily|overloaded|unavailable|gateway", re.I)
 
 
-async def chat_with_retry(service, task, messages, **kwargs):
+_LLM_GATE = None
+_LLM_LAST_END = 0.0
+
+
+async def _serial_chat(service, task, messages, **kwargs):
+    global _LLM_GATE, _LLM_LAST_END
+    if _LLM_GATE is None:
+        _LLM_GATE = asyncio.Semaphore(1)
+    async with _LLM_GATE:
+        loop = asyncio.get_running_loop()
+        wait = REQUEST_INTERVAL_SECONDS - (loop.time() - _LLM_LAST_END)
+        if _LLM_LAST_END and wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            return await service.chat(task, messages, **kwargs)
+        finally:
+            _LLM_LAST_END = loop.time()
+
+
+async def _chat_with_retry(service, task, messages, **kwargs):
     # Retry recoverable gateway errors (free NIM often returns 504 under
     # concurrent long requests); retrying only 429 lost the whole pipeline.
     delays = (5.0, 15.0, 30.0)
     for attempt in range(len(delays) + 1):
         try:
-            res = await service.chat(task, messages, **kwargs)
+            res = await _serial_chat(service, task, messages, **kwargs)
             # LLMService degrades gateway errors (e.g. NIM 504) to a mock
             # result instead of raising; treat that as retryable too.
             if attempt < len(delays) and isinstance(res, dict) and res.get("status") == "mock":
@@ -967,6 +992,7 @@ async def map_extract(service, groups: list[list[dict]], *, level: str = "deep",
         nonlocal done_count
         pages = sorted({b["page"] for b in group})
         async with sem:
+            err = None
             if cancelled and cancelled():
                 raise PipelineError("任务已取消，文献讲义未完成",
                                     status="FAILED")
@@ -975,17 +1001,14 @@ async def map_extract(service, groups: list[list[dict]], *, level: str = "deep",
                                         (anchor or {}).get("anchor_text", ""))
                 if not got:
                     raise RuntimeError("未返回结论")
-            except PipelineError:
-                raise                  # mock/不可用 = FAILED，不降级
             except Exception as exc:
-                return i, pages, None, str(exc)[:160]
+                got, err = [], (type(exc).__name__ + chr(58) + chr(32) + str(exc))[:500]
         done_count += 1
         if emit:
-            emit({"type": "notice",
-                  "message": f"精读进度 {done_count}/{len(groups)} 组"
+            emit({"type": "progress", "step": "retrieve", "done": done_count, "total": len(groups), "error": err, "message": f"精读进度 {done_count}/{len(groups)} 组"
                              f"（第 {pages[0]}–{pages[-1]} 页），"
                              f"本组抽取 {len(got)} 条带引用中文结论"})
-        return i, pages, got, None
+        return i, pages, got, err
 
     results = await asyncio.gather(
         *(_one(i, g) for i, g in enumerate(groups, 1)),
@@ -1008,7 +1031,7 @@ async def map_extract(service, groups: list[list[dict]], *, level: str = "deep",
     if not claims:
         raise PipelineError(
             f"LLM 精读全部 {len(groups)} 组失败，文献讲义未完成：已停止生成，"
-            "不产出碎片讲义，请检查模型后重试。", status="FAILED")
+            "不产出碎片讲义，请检查模型后重试。失败原因：" + "; ".join(str(x.get("error")) for x in failed), status="FAILED")
     zh = sum(1 for c in claims if len(_CJK.findall(c["claim"])) >= 10)
     if zh / len(claims) < 0.8:
         raise PipelineError(
@@ -1062,8 +1085,6 @@ async def _llm_text(service, system: str, user: str, what: str) -> str:
             [{"role": "system", "content": system},
              {"role": "user", "content": user}],
             level="standard"))
-    except PipelineError:
-        raise
     except Exception as exc:
         raise PipelineError(f"LLM 生成{what}失败，文献讲义未完成：{exc}") from exc
     text = (res.get("content") or "").strip()
@@ -1108,7 +1129,7 @@ async def synthesize_sections(service, review: dict, formulas: list[dict],
         except PipelineError as exc:
             if "LLM 不可用" in str(exc) or "LLM 未配置" in str(exc):
                 raise
-            degraded.append(what)
+            degraded.append(f"{what}: {type(exc).__name__}: {exc}"[:500])
             return fallback + "\n\n（本节 LLM 合成失败，已降级为带引用中文结论清单，状态 DEGRADED。）"
 
     sem = asyncio.Semaphore(_LLM_CONCURRENCY)

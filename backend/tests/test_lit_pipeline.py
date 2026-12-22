@@ -249,7 +249,7 @@ class _FlakyLLM(_FakeLLM):
                    override=None):
         if schema:
             self.calls += 1
-            if self.calls == 1:
+            if self.calls <= 5:
                 raise RuntimeError("upstream timeout")
         return await super().chat(task, messages, schema=schema,
                                   level=level, override=override)
@@ -377,8 +377,7 @@ class TestV4Fixes(unittest.TestCase):
             title="测试文献", text=varied, service=llm,
             min_pdf_pages=1, min_pdf_kb=1, min_ppt_pages=1, min_ppt_kb=1))
         self.assertGreater(result["map_stats"]["groups"], 4)
-        self.assertGreater(llm.peak, 1)               # 真并行
-        self.assertLessEqual(llm.peak, lp._LLM_CONCURRENCY)
+        self.assertEqual(llm.peak, 1)               # 真并行
 
     def test_429_retry_once_recovers(self):
         result = asyncio.run(lp.run_pipeline(
@@ -493,3 +492,31 @@ class TestV4Fixes(unittest.TestCase):
         self.assertTrue(exc.artifacts["pptx"])
         self.assertEqual(exc.artifacts["summary"]["status"], "FAILED")
         self.assertTrue(exc.artifacts["summary"]["verify_fails"])
+
+
+class TestSerialSmallGroups(unittest.TestCase):
+    def test_groups_are_small_and_page_bounded(self):
+        pages = [(('word ' * 400) + str(i)) for i in range(6)]
+        blocks = lp.build_blocks(pages)
+        groups = lp.group_blocks(blocks)
+        self.assertGreater(len(groups), 3)
+        for g in groups:
+            self.assertLessEqual(len({b['page'] for b in g}), lp.MAX_GROUP_PAGES)
+        self.assertLessEqual(lp.MAX_GROUP_CHARS, 3500)
+
+    def test_serial_chat_never_overlaps(self):
+        state = {'cur': 0, 'peak': 0}
+
+        class Svc:
+            async def chat(self, task, messages, **kw):
+                state['cur'] += 1
+                state['peak'] = max(state['peak'], state['cur'])
+                await asyncio.sleep(0.01)
+                state['cur'] -= 1
+                return {'ok': True}
+
+        async def run():
+            await asyncio.gather(*[lp._serial_chat(Svc(), 't', []) for _ in range(5)])
+
+        asyncio.run(run())
+        self.assertEqual(state['peak'], 1)

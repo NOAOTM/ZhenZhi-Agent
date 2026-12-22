@@ -1127,7 +1127,7 @@ async def synthesize_sections(service, review: dict, formulas: list[dict],
         try:
             return await _llm_text(service, system, user, what)
         except PipelineError as exc:
-            if "LLM 不可用" in str(exc) or "LLM 未配置" in str(exc):
+            if "LLM未配置" in str(exc):
                 raise
             degraded.append(f"{what}: {type(exc).__name__}: {exc}"[:500])
             return fallback + "\n\n（本节 LLM 合成失败，已降级为带引用中文结论清单，状态 DEGRADED。）"
@@ -1146,9 +1146,9 @@ async def synthesize_sections(service, review: dict, formulas: list[dict],
                          "作者的后续工作。")
         body = "\n".join(
             f"- 结论（第{c['page']}页）：{c['claim']}\n  原文引用：{c['quote']}"
-            for c in items[:10])
+            for c in items[:6])
         fallback = "\n".join(f"- {c['claim']}（第 {c['page']} 页）"
-                               for c in items[:10])
+                               for c in items[:6])
         text = await _guarded(
             _DIM_SYSTEM,
             f"{(anchor or {}).get('anchor_text', '')}\n\n维度：{dim}\n{body}",

@@ -340,6 +340,21 @@ async def run_chat(jid: str, p: dict, service) -> None:
     file_ids = [x for x in (p.get("file_ids") or []) if isinstance(x, str)]
     excerpt, notes, names = await _attach_block(uid, file_ids, message, 6000, tr)
 
+    # 文献deep流水线分流: Agent上传文献+生成PPT/讲义/详细解析意图 -> 走文献流水线返回下载文件
+    _intent_kw = ("ppt","PPT","幻灯","课件","讲义","详细解析","详细讲解","深度解析","生成报告","汇报")
+    if file_ids and any(k in message for k in _intent_kw):
+        shown = message + ("\\n" + "\\n".join(f"[附件: {n}]" for n in names) if names else "")
+        db.add_message(cid, "user", shown)
+        emit(jid, {"type": "meta", "conversation_id": cid, "notes": ["已识别为文献深度解析请求，正在读取全文生成讲义PDF与PPT，进度见下方步骤…"]})
+        await run_lit_guide(jid, {"file_id": file_ids[0], "level": "deep", "module": module}, service)
+        reply = ("✅ 文献深度解析完成，已生成详细讲义与PPT（右侧产物区也可下载）：\\n\\n"
+                 f"- 📄 详细讲义PDF：[lecture.pdf](/api/artifacts/{jid}/lecture.pdf)\\n"
+                 f"- 📊 汇报PPT：[report.pptx](/api/artifacts/{jid}/report.pptx)\\n"
+                 f"- 📝 讲义Markdown：[lecture.md](/api/artifacts/{jid}/lecture.md)\\n"
+                 f"- 🧾 自审摘要：[summary.json](/api/artifacts/{jid}/summary.json)")
+        db.add_message(cid, "assistant", reply)
+        emit(jid, {"type": "content", "delta": reply})
+        return
     user_text = message + (f"\n\n【附件文献内容已随本消息提供，以下为系统从上传PDF检索注入的正文摘录，请直接基于它回答，不要声称未收到附件】\n{excerpt}" if excerpt else "")
     messages = [{"role": "system", "content": build_system_prompt(module, uid)}]
     messages += history
@@ -577,6 +592,13 @@ async def run_lit_guide(jid: str, p: dict, service) -> None:
                "pipeline_status": result.get("status", "SUCCESS")})
 
 
+def num(v):
+    try:
+        return float(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 async def run_chart(jid: str, p: dict, service) -> None:
     tr = StepTracker(jid, "chart")
     tr.start("load")
@@ -600,14 +622,14 @@ async def run_chart(jid: str, p: dict, service) -> None:
         if c not in cols:
             raise ValueError(f"列不存在：{c}；可用列：{', '.join(cols)}")
     kind = p.get("chart_type", "line")
-    if kind not in {"line", "bar", "scatter", "pie", "scatter3d"}:
+    if kind not in {"line", "bar", "scatter", "pie", "scatter3d","surface3d","bar3d","line3d","contour3d"}:
         raise ValueError(f"未知图表类型：{kind}")
     ys = [_num(r[y_col]) for r in rows]
     if any(v is None for v in ys):
         raise ValueError(f"列「{y_col}」含非数值，无法绘图")
     z_col = p.get("z_col") or ""
     zs: list[float] = []
-    if kind == "scatter3d":
+    if kind in ("scatter3d","surface3d","bar3d","line3d","contour3d"):
         if z_col not in cols:
             raise ValueError(f"3D 散点需要 Z 列，可用列：{', '.join(cols)}")
         zs = [_num(r[z_col]) for r in rows]
@@ -634,6 +656,10 @@ async def run_chart(jid: str, p: dict, service) -> None:
         plt.rcParams["axes.unicode_minus"] = False
         palette = ["#3b82f6", "#2e7d5b", "#b85c79", "#2a9d8f", "#b45309", "#6b7280"]
         title = p.get("title") or f["name"]
+        if kind in ("scatter3d","surface3d","bar3d","line3d","contour3d"):
+            from .chart_render import render_3d
+            xs3=list(xs_num); xs3=xs3 if all(v is not None for v in xs3) else list(range(len(rows)))
+            return render_3d(kind, xs3, ys, zs, title, x_col, y_col, z_col)
         if kind == "scatter3d":
             fig = plt.figure(figsize=(7, 5.5), dpi=150)
             ax = fig.add_subplot(111, projection="3d")

@@ -62,7 +62,8 @@ function FrontierPapers() {
         <div className="jr-frontier-meta"><span>{paper.source}</span><time>{paper.published}</time></div>
         <a href={paper.url} target="_blank" rel="noreferrer">{paper.title}</a>
         {paper.authors.length > 0 && <p className="jr-frontier-authors">{paper.authors.join(", ")}</p>}
-        {paper.abstract && <p className="jr-frontier-abs">{paper.abstract}</p>}
+        {paper.summary_zh && <p style={{margin:"6px 0",padding:"8px 10px",background:"#f0f7ff",borderRadius:8,fontSize:13,lineHeight:1.6}}><b>中文一句话摘要：</b>{paper.summary_zh}<span style={{color:"#889",fontSize:11}}>（{paper.summary_label||"基于摘要原文"}）</span></p>}
+                {paper.abstract && <p className="jr-frontier-abs">{paper.abstract}</p>}
       </article>))}</div>)}
   </section>);
 }

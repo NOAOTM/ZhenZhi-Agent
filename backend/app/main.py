@@ -177,3 +177,9 @@ app.include_router(prefs.router)
 app.include_router(advanced_research.router)
 app.include_router(image_gen.router)
 app.include_router(openui.router)  # 2026-12-20 修复：此前漏挂，OpenUI 板块进不去
+
+# real-source feeds (DeepSeek review, low-risk additive)
+from .routes.realfeed import router as _realfeed_router
+app.include_router(_realfeed_router)
+from .routes.enhance import router as enhance_router
+app.include_router(enhance_router)

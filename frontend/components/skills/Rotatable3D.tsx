@@ -8,8 +8,8 @@ export interface Point3D { x: number; y: number; z: number }
  * 可旋转 3D 散点图：纯 Canvas 投影（无 three.js 依赖，包体不膨胀）。
  * 拖拽旋转（yaw/pitch）、滚轮缩放、双击复位；点按深度排序绘制，颜色随 Z 值。
  */
-export default function Rotatable3D({ points, labels }: {
-  points: Point3D[];
+export default function Rotatable3D({ points, mode, labels }: {
+  points: Point3D[]; mode?: string;
   labels: { x: string; y: string; z: string };
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -46,7 +46,7 @@ export default function Rotatable3D({ points, labels }: {
       const rz = x * sy + z * cy;
       const ry = y * cp - rz * sp;
       const depth = y * sp + rz * cp;
-      return { sx: w / 2 + rx * scale, sy: h / 2 - ry * scale, depth, z };
+      return { sx: w / 2 + rx * scale, sy: h / 2 - ry * scale, depth, z, x: p.x, y: p.y };
     };
 
     // 坐标轴（原点为数据中心，轴向随旋转）
@@ -74,6 +74,11 @@ export default function Rotatable3D({ points, labels }: {
     axis({ x: mid('x'), y: mid('y'), z: max('z') }, labels.z, '#b85c79');
 
     const projected = points.map(project).sort((a, b) => a.depth - b.depth);
+    const ordered = points.map(project);
+    ctx.lineWidth = 1.6;
+    if (mode === 'line3d' && ordered.length > 1) { ctx.strokeStyle = '#7c3aed'; ctx.beginPath(); ordered.forEach((q,i)=> i?ctx.lineTo(q.sx,q.sy):ctx.moveTo(q.sx,q.sy)); ctx.stroke(); }
+    if (mode === 'bar3d') { ordered.forEach(q=>{ const base=project({x:q.x,y:q.y,z:-1}); ctx.strokeStyle='rgba(124,58,237,0.75)'; ctx.lineWidth=7; ctx.beginPath(); ctx.moveTo(base.sx,base.sy); ctx.lineTo(q.sx,q.sy); ctx.stroke(); }); ctx.lineWidth=1.6; }
+    if (mode === 'surface3d' || mode === 'contour3d') { const ux=Array.from(new Set(ordered.map(q=>q.x))).sort((a,b)=>a-b); const uy=Array.from(new Set(ordered.map(q=>q.y))).sort((a,b)=>a-b); const at=(x:number,y:number)=>ordered.find(q=>q.x===x&&q.y===y); ctx.strokeStyle= mode==='contour3d' ? 'rgba(14,165,233,0.8)' : 'rgba(124,58,237,0.45)'; ux.forEach(x=>{ctx.beginPath(); uy.forEach((y,i)=>{const q=at(x,y); if(q) i?ctx.lineTo(q.sx,q.sy):ctx.moveTo(q.sx,q.sy);}); ctx.stroke();}); uy.forEach(y=>{ctx.beginPath(); ux.forEach((x,i)=>{const q=at(x,y); if(q) i?ctx.lineTo(q.sx,q.sy):ctx.moveTo(q.sx,q.sy);}); ctx.stroke();}); }
     for (const p of projected) {
       const t = (p.z + 1) / 2;
       ctx.fillStyle = `hsl(${260 - t * 180}, 65%, ${38 + t * 18}%)`;
@@ -84,7 +89,7 @@ export default function Rotatable3D({ points, labels }: {
     ctx.fillStyle = '#6b7280';
     ctx.font = '12px sans-serif';
     ctx.fillText('拖拽旋转 · 滚轮缩放 · 双击复位', 10, h - 10);
-  }, [points, labels, view]);
+  }, [points, labels, view, mode]);
 
   useEffect(draw, [draw]);
 

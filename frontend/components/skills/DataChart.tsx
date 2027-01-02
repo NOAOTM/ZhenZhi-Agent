@@ -13,6 +13,9 @@ const CHART_TYPES = [
   { id: 'scatter', label: '散点图' },
   { id: 'pie', label: '饼图' },
   { id: 'scatter3d', label: '3D 散点（可旋转）' },
+  { id: 'bar3d', label: '3D 柱状图' },
+  { id: 'line3d', label: '3D 线图/轨迹' },
+  { id: 'contour3d', label: '3D 等高线图' },
   { id: 'surface3d', label: '3D 曲面地形图' },
 ];
 
@@ -141,7 +144,7 @@ export default function DataChart() {
   }, [fileId, cols, xCol, yCol, zCol, chartType, title, formula, start]);
 
   const png = job?.artifacts.find(a => a.kind === 'png');
-  const points3d: Point3D[] = chartType === 'scatter3d'
+  const points3d: Point3D[] = ['scatter3d','surface3d','bar3d','line3d','contour3d'].includes(chartType)
     ? rows.map(r => ({ x: Number(r[xCol]), y: Number(r[yCol]), z: Number(r[zCol]) }))
         .filter(pt => Number.isFinite(pt.x) && Number.isFinite(pt.y) && Number.isFinite(pt.z))
     : [];
@@ -207,7 +210,7 @@ export default function DataChart() {
                 {CHART_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
               </select>
             </label>
-            {(chartType === 'scatter3d' || chartType === 'surface3d') && (
+            {(['scatter3d','surface3d','bar3d','line3d','contour3d'].includes(chartType) || chartType === 'surface3d') && (
               <label className="skill-field">
                 <span className="skill-field-label">Z 轴 / 数值列</span>
                 <select className="skill-input" value={zCol} onChange={e => setZCol(e.target.value)}>
@@ -245,7 +248,7 @@ export default function DataChart() {
           {job.error && <div className="chat-error">{job.error}</div>}
           <EChartsPreview rows={rows} xCol={xCol} yCol={yCol} chartType={chartType} />
           {points3d.length > 0 && (
-            <Rotatable3D points={points3d} labels={{ x: xCol, y: yCol, z: zCol }} />
+            <Rotatable3D mode={chartType} points={points3d} labels={{ x: xCol, y: yCol, z: zCol }} />
           )}
           {running && !png && <div className="chat-notice">正在读取数据并渲染图表……</div>}
           {png && (

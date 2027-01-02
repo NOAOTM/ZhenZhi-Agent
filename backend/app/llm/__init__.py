@@ -29,7 +29,8 @@ class OpenAICompatAdapter(LLMAdapter):
                    stream: bool = False, max_tokens: int | None = None, **opts) -> dict:
         payload = {"model": self.s.openai_model,
                    "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
-                   "temperature": self.s.ollama_temperature}
+                   "temperature": self.s.ollama_temperature,
+                   "chat_template_kwargs": {"enable_thinking": False}}
         if max_tokens:
             payload["max_tokens"] = int(max_tokens)
         if schema is not None:
@@ -38,12 +39,22 @@ class OpenAICompatAdapter(LLMAdapter):
             r = await self.client.post("/chat/completions", json=payload)
             r.raise_for_status()
             msg = r.json()["choices"][0]["message"]
-            result = {"role": "assistant", "content": msg.get("content", ""),
+            result = {"role": "assistant", "content": msg.get("content") or "",
                       "reasoning": msg.get("reasoning_content", ""),
                       "model": self.s.openai_model, "status": "openai_compat"}
             if schema is not None:
                 import json
-                result["data"] = json.loads(result["content"])
+                try:
+                    result["data"] = json.loads(result["content"])
+                except Exception:
+                    import re
+                    bs=chr(92); c=re.sub(bs+bs+'(?![%s/bfnrtu])'%(chr(34)+bs+bs), bs+bs, result['content'])
+                    try:
+                        result["data"] = json.loads(c)
+                    except Exception:
+                        i=c.rfind("},")
+                        if i<0: raise
+                        result["data"] = json.loads(c[:i+1]+"]")
             return result
         except Exception as exc:
             self.ok = False

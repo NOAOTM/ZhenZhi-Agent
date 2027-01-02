@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { ProfilePanel } from '@/components/EnhancePanels';
 import { fetchPrefs, Prefs, savePrefs } from '@/lib/api';
 import { Icon } from '@/components/Icons';
 
@@ -55,7 +56,7 @@ export default function PrefsPage() {
   }
 
   return (
-    <div className="prefs-page">
+    <div className="prefs-page"><ProfilePanel />
       <div className="prefs-eyebrow">个人研究空间</div>
       <h1 className="prefs-title">工作台偏好</h1>
       <div className="prefs-sub">这些设置会用于之后创建的研究任务，任务内仍可单独调整。</div>

@@ -522,5 +522,5 @@ export async function listImages(limit = 24): Promise<GeneratedImage[]> {
 export async function deleteImage(id: string): Promise<void> {
   await jsonOrThrow(await fetch(`${API_BASE}/api/images/${id}`, { method: 'DELETE' }));
 }
-export interface FrontierPaper { title: string; abstract: string; authors: string[]; published: string; source: string; url: string; }
+export interface FrontierPaper { title: string; abstract: string; summary_zh?: string; summary_source?: string; summary_label?: string; summary_model?: string; authors: string[]; published: string; source: string; url: string; }
 export async function getFrontier(category: string): Promise<{ major: string; category: string; categories: Record<string,string>; papers: FrontierPaper[]; errors: string[] }> { return jsonOrThrow(await fetch(API_BASE + "/api/frontier?category=" + encodeURIComponent(category), { cache: "no-store" })); }

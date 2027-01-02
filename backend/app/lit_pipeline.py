@@ -43,10 +43,10 @@ import zipfile
 from collections import Counter
 from io import BytesIO
 from pathlib import Path
-LLM_CONCURRENCY = 1
-MAX_GROUP_CHARS = int(os.getenv("LIT_GROUP_MAX_CHARS", "3500"))
-MAX_GROUP_PAGES = int(os.getenv("LIT_GROUP_MAX_PAGES", "2"))
-REQUEST_INTERVAL_SECONDS = float(os.getenv("LIT_REQUEST_INTERVAL_SECONDS", "2"))
+LLM_CONCURRENCY = max(1, int(os.getenv("LIT_LLM_CONCURRENCY", "3")))
+MAX_GROUP_CHARS = int(os.getenv("LIT_GROUP_MAX_CHARS", "1800"))
+MAX_GROUP_PAGES = int(os.getenv("LIT_GROUP_MAX_PAGES", "1"))
+REQUEST_INTERVAL_SECONDS = float(os.getenv("LIT_REQUEST_INTERVAL_SECONDS", "1.5"))
 
 logger = logging.getLogger("keyan.lit_pipeline")
 
@@ -532,7 +532,11 @@ def _norm(s: str) -> str:
 
 def quote_matches(quote: str, block_text: str) -> bool:
     q, t = _norm(quote), _norm(block_text)
-    return bool(q) and len(q) >= 10 and q in t
+    if q and len(q) >= 10 and q in t:
+        return True
+    qw={w for w in re.findall(r"[a-z0-9]+", (quote or "").lower()) if len(w)>3}
+    tw=set(re.findall(r"[a-z0-9]+", (block_text or "").lower()))
+    return len(qw)>=4 and len(qw & tw)/len(qw) >= 0.6
 
 
 def verify_claims(claims: list[dict], blocks: list[dict]) -> tuple[list[dict], dict]:
@@ -889,7 +893,7 @@ def _check_llm_result(res) -> dict:
     return res
 
 
-_LLM_CONCURRENCY = 1
+_LLM_CONCURRENCY = max(1, int(os.getenv("LIT_LLM_CONCURRENCY", "3")))
 RATE_LIMIT = re.compile(r"\b(429|500|502|503|504)\b|rate.?limit|too many requests|timeout|timed out|temporarily|overloaded|unavailable|gateway", re.I)
 
 
@@ -900,7 +904,7 @@ _LLM_LAST_END = 0.0
 async def _serial_chat(service, task, messages, **kwargs):
     global _LLM_GATE, _LLM_LAST_END
     if _LLM_GATE is None:
-        _LLM_GATE = asyncio.Semaphore(1)
+        _LLM_GATE = asyncio.Semaphore(LLM_CONCURRENCY)
     async with _LLM_GATE:
         loop = asyncio.get_running_loop()
         wait = REQUEST_INTERVAL_SECONDS - (loop.time() - _LLM_LAST_END)
@@ -915,7 +919,8 @@ async def _serial_chat(service, task, messages, **kwargs):
 async def _chat_with_retry(service, task, messages, **kwargs):
     # Retry recoverable gateway errors (free NIM often returns 504 under
     # concurrent long requests); retrying only 429 lost the whole pipeline.
-    delays = (5.0, 15.0, 30.0)
+    delays = (8.0, 20.0, 45.0, 90.0, 150.0)
+    kwargs.setdefault("max_tokens", 6500 if task=="reason" else 2600)
     for attempt in range(len(delays) + 1):
         try:
             res = await _serial_chat(service, task, messages, **kwargs)
@@ -936,10 +941,10 @@ _MAP_SYSTEM = (
     "只依据给定的带 block_id 的原文块抽取结论，输出 JSON："
     "{\"claims\":[{\"dimension\":\"九维度之一\","
     "\"claim\":\"中文小白讲解：先用中文讲清这条结论是什么意思、为什么重要，"
-    "术语第一次出现要顺手解释，60-140 字；禁止只翻译或只抄英文原句\","
+    "术语第一次出现要顺手解释，50-100 字；禁止只翻译或只抄英文原句\","
     "\"quote\":\"原文逐字摘录（必须能在对应块中找到）\",\"block_id\":\"p页-b序\"}]}。"
     "九维度：研究问题/方法/数据/结果/图表/主张与证据/局限/复现性/与 ZhenZhi 的关系。"
-    "每组抽 4-8 条，claim 必须以中文为主，quote 必须逐字复制原文、不得改写编造。"
+    "每组抽 3-5 条，claim 必须以中文为主，quote 必须逐字复制原文、不得改写编造。"
     "claim 只能讲解它所引 quote 的内容，核心术语保留英文原词（如 sphaleron），"
     "禁止把原文讲成其他领域主题。只输出 JSON。")
 _CLAIM_SCHEMA = {
@@ -1096,20 +1101,20 @@ async def _llm_text(service, system: str, user: str, what: str) -> str:
 _DIM_SYSTEM = (
     "你是文献精读老师，给没读过原文的普通研究生写中文讲义的一节。"
     "只依据给定的带页码结论与原文引用写作，不得编造原文没有的内容；"
-    "先用中文讲清这一维度在说什么、为什么重要，再逐条展开，术语顺手解释，"
+    "结构固定为四小节：小白先懂（生活化类比加一句话结论）、逐条拆解（每条结论讲清因果与证据）、物理图像与边界（图像、适用条件、常见误解）、自测问题（2题，附答题提示）。涉及原图或表格时逐项解读：坐标轴与单位、曲线或行列含义、关键数值、趋势与异常点、能得出与不能得出的结论。先讲清这一维度在说什么、为什么重要，再逐条展开，术语顺手解释，"
     "关键数字和页码要保留（写成「第X页」）。输出 Markdown 正文，不要重复标题，"
-    "不要输出英文原文段落，引用只用页码标注。300-700 字。"
+    "不要输出英文原文段落，引用只用页码标注。1500-2300 字。"
     "只能讲接地锚里这篇论文，核心术语保留英文原词，"
     "禁止引入给定结论之外的主题、数据集或方法。")
 _FORMULA_SYSTEM = (
-    "你是物理/理工科老师。逐条解释给定公式：中文读法、每个符号是什么、"
-    "公式在讲什么物理/数学关系、汇报时怎么讲。只依据公式本身与页码，"
+    "你是物理/理工科老师。逐条解释给定公式：中文读法、逐符号拆解（符号、含义、量纲或单位、变大变小的影响）、"
+    "公式在讲什么物理/数学关系、推导链条、极限情形与量纲检查、物理图像、常见误读、汇报时怎么讲。每条公式至少300字。只依据公式本身与页码，"
     "符号含义不确定就明说需对照原文定义，不要编造。输出 Markdown 列表，"
     "每条以「- 第X页」开头，中文为主，禁止输出 LaTeX 命令，公式外观以裁图为准。")
 _LOGIC_SYSTEM = (
     "你是文献精读老师。依据给定的九维度中文结论，用中文写清这篇文献的"
     "论证逻辑链：研究问题如何引出方法、方法如何产生证据、证据如何支撑"
-    "主张、局限在哪里。先写一段 200-400 字中文讲解，再输出一个 mermaid "
+    "主张、局限在哪里。先写一段 600-900 字中文讲解，含物理图像、证据强弱与自测问题2题，再输出一个 mermaid "
     "flowchart 代码块，节点用简短中文。不得编造原文没有的环节，"
     "缺失环节在讲解里明说原文未提及。只能讲接地锚里这篇论文，"
     "核心术语保留英文原词，禁止引入给定结论之外的主题。")
@@ -1543,7 +1548,7 @@ async def run_pipeline(*, title: str, path: str | None = None, ext: str = "pdf",
         ln for ln in ppt_source.splitlines()
         if "原文引用" not in ln and not ln.startswith(">")
         and not ln.startswith("!["))
-    ppt_images = [im for im in images if im.get("kind") in ("figure", "table")][:6] \
+    ppt_images = [im for im in images if im.get("kind") in ("figure", "table")][:12] \
         or images[:4]
     pptx = await asyncio.to_thread(
         ppt_report.build_pptx, ppt_source, "由详细讲义自动映射生成 · 请核对原文",

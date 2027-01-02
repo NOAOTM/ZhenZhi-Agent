@@ -175,6 +175,10 @@ def build_storyboard(ir):
                        "notes": ("本章问题：" + "；".join(ch["questions"]) +
                                  "。讲稿要点：" + ch["goal"])[:400],
                        "source": "讲义章节：" + ch["title"]})
+    for ch in ir["chapters"]:
+        qs=ch.get("questions") or []
+        bl=[str(b) for b in (ch.get("blocks") or [])][:4]
+        slides.append({"kind":"bullets","title":ch["title"]+"：证据与问题","bullets":([f"要点：{b[:90]}" for b in bl]+[f"思考：{q}" for q in qs[:2]]) or ["结合讲义对应章节复核证据链"],"notes":"来源："+",".join(str(x) for x in ch.get("claim_ids") or [])})
     for p in ir["appendices"]["pitfalls"][:3]:
         slides.append({"type": "pitfall", "title": "坑：易错点",
                        "bullets": [p["text"][:80]], "notes": p["text"][:300],

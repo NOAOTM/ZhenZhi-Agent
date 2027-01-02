@@ -1,0 +1,5 @@
+FROM ubuntu:26.04
+WORKDIR /app
+COPY sd-bin/ /app/bin/
+RUN chmod +x /app/bin/sd-server
+ENTRYPOINT ["/app/bin/sd-server"]

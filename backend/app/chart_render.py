@@ -209,3 +209,50 @@ def render_formula(expr, x_min=-5.0, x_max=5.0, y_min=None, y_max=None):
     fig.tight_layout()
     buf = io.BytesIO(); fig.savefig(buf, format="png"); plt.close(fig)
     return buf.getvalue()
+
+
+def render_3d(kind, xs, ys, zs, title="", xlabel="x", ylabel="y", zlabel="z"):
+    """多种3D立体图: scatter3d/surface3d/bar3d/line3d/contour3d, 返回PNG bytes。"""
+    if kind == "surface3d":
+        return render_surface(xs, ys, zs, title, xlabel, ylabel, zlabel)
+    plt = _setup()
+    fig = plt.figure(figsize=(8.5, 6.2), dpi=170)
+    ax = fig.add_subplot(111, projection="3d")
+    if kind == "bar3d":
+        ux = sorted(set(xs)); uy = sorted(set(ys))
+        xi = {v:i for i,v in enumerate(ux)}; yi = {v:i for i,v in enumerate(uy)}
+        dx = 0.55; dy = 0.55
+        z0 = [min(0.0, z) for z in zs]; dz = [abs(z) for z in zs]
+        colors = [PALETTE[(xi[x]+yi[y]) % len(PALETTE)] for x,y in zip(xs,ys)]
+        ax.bar3d([xi[x]-dx/2 for x in xs], [yi[y]-dy/2 for y in ys], z0, dx, dy, dz, color=colors, alpha=0.88, shade=True)
+        ax.set_xticks(range(len(ux))); ax.set_xticklabels([f"{v:g}" for v in ux])
+        ax.set_yticks(range(len(uy))); ax.set_yticklabels([f"{v:g}" for v in uy])
+    elif kind == "line3d":
+        ax.plot(xs, ys, zs, color=PALETTE[0], lw=2.4, marker="o", ms=4, markerfacecolor=PALETTE[1])
+        ax.scatter(xs[:1], ys[:1], zs[:1], s=90, color="#2ca02c", label="起点")
+        ax.scatter(xs[-1:], ys[-1:], zs[-1:], s=90, color="#d62728", label="终点")
+        ax.legend(frameon=False)
+    elif kind == "contour3d":
+        ux = sorted(set(xs)); uy = sorted(set(ys))
+        grid = {(x,y): z for x,y,z in zip(xs,ys,zs)}
+        if len(ux) >= 2 and len(uy) >= 2 and len(grid) == len(ux)*len(uy):
+            X = [[x for x in ux] for _ in uy]; Y = [[y for _ in ux] for y in uy]
+            Z = [[grid[(x,y)] for x in ux] for y in uy]
+            import numpy as np; X,Y,Z=np.array(X),np.array(Y),np.array(Z); cs = ax.contour(X, Y, Z, levels=14, cmap=SEQUENTIAL_CMAP, linewidths=1.2)
+            ax.clabel(cs, fontsize=8, fmt="%.2g")
+            ax.plot_surface(X, Y, Z, cmap=SEQUENTIAL_CMAP, alpha=0.28, linewidth=0)
+        else:
+            ax.tricontour(xs, ys, zs, levels=14, cmap=SEQUENTIAL_CMAP, linewidths=1.2)
+            ax.plot_trisurf(xs, ys, zs, cmap=SEQUENTIAL_CMAP, alpha=0.25, linewidth=0)
+    else:  # scatter3d
+        sc = ax.scatter(xs, ys, zs, c=zs, cmap=SEQUENTIAL_CMAP, s=55, alpha=0.9, edgecolors="white", linewidths=0.4)
+        cbar = fig.colorbar(sc, shrink=0.6, pad=0.08, label=zlabel); cbar.outline.set_visible(False)
+    ax.set_xlabel(xlabel, fontsize=STYLE["labelsize"]); ax.set_ylabel(ylabel, fontsize=STYLE["labelsize"]); ax.set_zlabel(zlabel, fontsize=STYLE["labelsize"])
+    if title: ax.set_title(title, fontsize=STYLE["titlesize"], fontweight="bold", loc="left")
+    ax.tick_params(labelsize=STYLE["tick_labelsize"], colors="#333333")
+    ax.view_init(elev=24, azim=-52)
+    for pane in (ax.xaxis, ax.yaxis, ax.zaxis):
+        pane.pane.set_alpha(0.08); pane.pane.set_edgecolor("#cccccc")
+    fig.tight_layout()
+    buf = io.BytesIO(); fig.savefig(buf, format="png"); plt.close(fig)
+    return buf.getvalue()

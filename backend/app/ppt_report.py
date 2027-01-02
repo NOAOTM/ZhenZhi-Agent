@@ -98,7 +98,7 @@ def parse_sections(markdown: str) -> tuple[str, list[tuple[str, list[str]]], lis
             parts = re.split(r"(?<=[。；;])", item) if len(item) > 90 else [item]
             cur_items.extend(p.strip()[:160] for p in parts if p.strip())
     flush()
-    return title, sections[:14], chain[:12]
+    return title, sections[:24], chain[:12]
 
 
 def _slide_xml(title: str, bullets: list[str], *, cover: bool = False,
@@ -244,13 +244,13 @@ def build_pptx(markdown: str, subtitle: str = "",
     title, sections, chain = parse_sections(markdown)
     slides = [_slide_xml(title, [], cover=True, subtitle=subtitle)]
     for name, items in sections:
-        for i in range(0, len(items), 6):
-            suffix = "" if i == 0 else "（续）"
-            slides.append(_slide_xml(f"{name}{suffix}", items[i:i + 6]))
+        for i in range(0, len(items), 12):
+            suffix = ["：问题与方法","：公式与推导","：结果与数据","：结论与疑问"][min(i//12,3)]
+            slides.append(_slide_xml(f"{name}{suffix}", items[i:i + 12]))
     if chain:
         slides.append(_slide_xml("论证逻辑图", [" → ".join(chain)]))
     image_slides: dict[int, bytes] = {}
-    for im in (images or [])[:6]:
+    for im in (images or [])[:12]:
         png = im.get("png")
         if not png:
             continue

@@ -183,7 +183,6 @@ export const MORE_SKILLS = [
   { id: 'lit-guide', label: '文献讲解' },
   { id: 'data-chart', label: '数据图表' },
   { id: 'library', label: '文献库' },
-  { id: 'knowledge-front', label: '知识前沿' },
   { id: 'my-ps', label: '我的PS' },
   { id: 'inspiration', label: '灵感前沿' },
   { id: 'food', label: '美食推荐' },
